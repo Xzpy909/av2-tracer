@@ -3,7 +3,7 @@
 use super::segmentation::{Segmentation, MAX_SEGMENTS};
 use super::sequence::{Choice, SequenceHeader};
 use crate::bits::BitReader;
-use crate::error::Result;
+use crate::error::{DecodeError, Result};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Quantization {
@@ -39,6 +39,9 @@ impl Quantization {
         let tools = &sequence.transform;
         let bits = if sequence.info.bit_depth == 8 { 8 } else { 9 };
         let base_index = r.bits(bits)? as usize;
+        if base_index > max_index(sequence.info.bit_depth) {
+            return Err(DecodeError::Invalid("a quantizer index is too large"));
+        }
         let mut dc = [0; 3];
         let mut ac = [0; 3];
         if tools.frame_y_dc {

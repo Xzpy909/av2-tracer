@@ -121,6 +121,7 @@ impl Tile<'_> {
                 block.info.segment = self.read_segment(block)?;
             }
             block.lossless = self.header.quantization.lossless[usize::from(block.info.segment)];
+            self.read_filter_choices(block);
             self.read_quantizer_change();
             self.read_luma_mode(block);
         } else {

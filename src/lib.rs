@@ -1,6 +1,6 @@
 //! An AV2 video decoder in pure Rust, with no dependencies and no unsafe code.
 //!
-//! This is work in progress: for now it decodes intra frames without filters.
+//! This is work in progress: for now it decodes intra frames.
 //!
 //! [`Decoder`] takes the packets of a video and gives frames. For files that hold nothing but AV2,
 //! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets.
@@ -34,6 +34,7 @@ mod block;
 mod cdf;
 mod decoder;
 mod error;
+mod filter;
 mod frame;
 mod grid;
 mod header;

@@ -8,6 +8,11 @@ use av2_tracer::{DecodeError, Decoder, Frame, StreamReader};
 /// The name of each video, its data, and the checksum of what the reference decoder makes of it.
 pub const VIDEOS: &[(&str, &[u8], u64)] = &[
     ("cropped.ivf", include_bytes!("../data/cropped.ivf"), 0x363e_eff6_afb0_63b4),
+    ("filters-10-bits.ivf", include_bytes!("../data/filters-10-bits.ivf"), 0x77a0_df71_22f2_199a),
+    ("filters-422.ivf", include_bytes!("../data/filters-422.ivf"), 0x367c_682f_eb88_d07d),
+    ("filters-444.ivf", include_bytes!("../data/filters-444.ivf"), 0xa7aa_223b_80f1_8414),
+    ("filters-tiles.ivf", include_bytes!("../data/filters-tiles.ivf"), 0x411e_c9d7_c507_16e3),
+    ("frame-filters.ivf", include_bytes!("../data/frame-filters.ivf"), 0xb51f_f8d3_0413_5655),
     ("intra.ivf", include_bytes!("../data/intra.ivf"), 0x1ac9_1d70_130b_687d),
     (
         "intra-10-bits-422.ivf",
@@ -17,6 +22,11 @@ pub const VIDEOS: &[(&str, &[u8], u64)] = &[
     ("intra-444.ivf", include_bytes!("../data/intra-444.ivf"), 0x8c2f_30c1_957b_79d9),
     ("large-blocks.ivf", include_bytes!("../data/large-blocks.ivf"), 0x9ed1_8d57_a080_9f2e),
     ("lossless.ivf", include_bytes!("../data/lossless.ivf"), 0xd999_3a4b_9dca_5e96),
+    (
+        "lossless-segments.ivf",
+        include_bytes!("../data/lossless-segments.ivf"),
+        0x73f0_2521_4289_15cf,
+    ),
     ("monochrome.ivf", include_bytes!("../data/monochrome.ivf"), 0x4ab9_cff8_0d75_4fa9),
     (
         "prediction-matrices.ivf",

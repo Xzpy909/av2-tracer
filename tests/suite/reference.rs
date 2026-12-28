@@ -10,6 +10,15 @@ fn run(program: &str, arguments: &[&str]) {
     assert!(output.status.success(), "{program} {arguments:?}: {message}");
 }
 
+/// Options that turn a filter off.
+const FILTERS: [&str; 5] = [
+    "--enable-deblocking=0",
+    "--enable-cdef=0",
+    "--enable-ccso=0",
+    "--enable-gdf=0",
+    "--enable-restoration=0",
+];
+
 /// Encodes a generated video, and compares the frames of both decoders.
 fn compare(name: &str, format: &str, options: &[&str]) {
     let folder = env!("CARGO_TARGET_TMPDIR");
@@ -30,11 +39,6 @@ fn compare(name: &str, format: &str, options: &[&str]) {
         "--lag-in-frames=0",
         "--kf-max-dist=0",
         "--enable-intrabc=0",
-        "--enable-deblocking=0",
-        "--enable-cdef=0",
-        "--enable-ccso=0",
-        "--enable-gdf=0",
-        "--enable-restoration=0",
     ];
     let depth = ["--bit-depth=10", "--input-bit-depth=10"];
     let depth = if format.ends_with("10le") { &depth[..] } else { &[] };
@@ -75,6 +79,15 @@ fn tools() {
         ("tiles", &["--qp=100", "--tile-columns=1", "--sb-size=64"]),
         ("few-tools", &["--qp=80", "--enable-ibp=0", "--enable-cctx=0", "--enable-fsc=0"]),
         ("reduced", &["--qp=80", "--reduced-tx-type-set=1", "--reduced-tx-part-set=1"]),
+        ("no-filters", &["--qp=100", FILTERS[0], FILTERS[1], FILTERS[2], FILTERS[3], FILTERS[4]]),
+        ("deblocking", &["--qp=180", FILTERS[1], FILTERS[2], FILTERS[3], FILTERS[4]]),
+        ("directions", &["--qp=180", FILTERS[0], FILTERS[2], FILTERS[3], FILTERS[4]]),
+        ("sample-offsets", &["--qp=180", FILTERS[0], FILTERS[1], FILTERS[3], FILTERS[4]]),
+        ("guided", &["--qp=180", FILTERS[0], FILTERS[1], FILTERS[2], FILTERS[4]]),
+        (
+            "restoration",
+            &["--qp=120", "--cpu-used=1", FILTERS[0], FILTERS[1], FILTERS[2], FILTERS[3]],
+        ),
         ("fixed-probabilities", &["--qp=80", "--cdf-update-mode=0"]),
     ];
     for (name, options) in settings {

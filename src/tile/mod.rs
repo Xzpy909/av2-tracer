@@ -1,19 +1,24 @@
 //! Decodes tiles, the parts of a frame that do not depend on each other.
 
 mod coefficients;
+mod filters;
 mod modes;
 mod palette;
 mod partition;
 mod residual;
 mod transforms;
 
-use crate::block::{BlockInfo, BlockSize, ChromaInfo, Mode, TxSize, TxType};
+use crate::block::{
+    BlockInfo, BlockQuantizer, BlockSize, ChromaInfo, Mode, TxInfo, TxSize, TxType,
+};
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
 use crate::header::{size_in_units, ChromaLayout, FrameHeader, SequenceHeader};
 use crate::predict::Prediction;
 use crate::symbol::SymbolDecoder;
+use filters::FilterBank;
+pub(crate) use filters::{count_units, FilterChoices, UnitFilter};
 use modes::ChromaFromLuma;
 use partition::PartitionState;
 use std::ops::Range;
@@ -32,8 +37,11 @@ pub(crate) struct FrameContext<'a> {
 /// The decoded parts of a frame. Positions are in units of four luma samples, except for planes.
 pub(crate) struct Decoded {
     pub planes: Vec<Grid<u16>>,
-    blocks: Grid<BlockInfo>,
-    chroma: Grid<ChromaInfo>,
+    pub blocks: Grid<BlockInfo>,
+    pub chroma: Grid<ChromaInfo>,
+    /// The transforms of luma and of chroma, in units of four samples of these planes.
+    pub transforms: [Grid<TxInfo>; 2],
+    pub filters: FilterChoices,
 }
 
 impl Decoded {
@@ -51,6 +59,9 @@ impl Decoded {
             planes: (0..layout.planes()).map(plane).collect(),
             blocks: Grid::new(rows, columns, BlockInfo::default()),
             chroma: Grid::new(rows, columns, ChromaInfo::default()),
+            transforms: [(0, 0), layout.shifts()]
+                .map(|(x, y)| Grid::new(rows >> y, columns >> x, TxInfo::default())),
+            filters: FilterChoices::new(sequence, header),
         }
     }
 }
@@ -230,6 +241,8 @@ pub(crate) struct Tile<'a> {
     levels: Box<coefficients::Levels>,
     prediction: Box<Prediction>,
     residual: Box<[i32; 32 * 32]>,
+    /// The last filters for loop restoration in each plane.
+    filter_banks: [FilterBank; 3],
 }
 
 impl<'a> Tile<'a> {
@@ -270,6 +283,7 @@ impl<'a> Tile<'a> {
             levels: Default::default(),
             prediction: Box::new([0; 64 * 64]),
             residual: Box::new([0; 32 * 32]),
+            filter_banks: [false, true, true].map(FilterBank::new),
         }
     }
 
@@ -336,7 +350,9 @@ impl<'a> Tile<'a> {
     /// Decodes a block and stores what later blocks need to know about it.
     fn decode_block(&mut self, mut block: Block) -> Result<()> {
         self.read_modes(&mut block)?;
+        let quantizer = self.block_quantizer(&block);
         if block.tree != Tree::Chroma {
+            block.info.quantizer = quantizer;
             if block.info.palette_size > 0 {
                 self.read_color_map(&block)?;
             }
@@ -347,6 +363,7 @@ impl<'a> Tile<'a> {
             let info = ChromaInfo {
                 is_smooth: block.from_luma.is_none() && block.chroma_mode.is_smooth(),
                 from_luma: block.from_luma.is_some(),
+                quantizer,
             };
             let rows = chroma.row..chroma.row + chroma.size.rows();
             let columns = chroma.column..chroma.column + chroma.size.columns();
@@ -356,6 +373,16 @@ impl<'a> Tile<'a> {
         }
         self.decode_samples(&block);
         Ok(())
+    }
+
+    fn block_quantizer(&self, block: &Block) -> BlockQuantizer {
+        let index = self.header.quantization.segment_index(
+            self.quantizer_index,
+            self.sequence,
+            &self.header.segmentation,
+            block.info.segment,
+        );
+        BlockQuantizer { index: index as u16, lossless: block.lossless }
     }
 
     fn store_luma_info(&mut self, block: &Block) {

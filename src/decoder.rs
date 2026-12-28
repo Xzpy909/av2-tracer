@@ -3,6 +3,7 @@
 use crate::bits::BitReader;
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
+use crate::filter::filter_frame;
 use crate::frame::{Frame, Picture};
 use crate::header::{FrameHeader, KnownHeaders, MultiFrameHeader, SequenceHeader, StreamInfo};
 use crate::obu::{read_obu, Obu, ObuKind};
@@ -185,8 +186,9 @@ impl Current {
         Ok(())
     }
 
-    /// Gives the frame, if it is one to show.
-    fn finish(self) -> Option<Frame> {
+    /// Runs the filters and gives the frame, if it is one to show.
+    fn finish(mut self) -> Option<Frame> {
+        filter_frame(&self.sequence, &self.header, &mut self.decoded);
         let picture = Picture {
             size: self.header.size,
             bit_depth: self.sequence.info.bit_depth,

@@ -75,6 +75,9 @@ impl Tile<'_> {
             self.decode_partition(part, Tree::Luma)?;
             return self.decode_partition(part, Tree::Chroma);
         }
+        if size.width() == self.header.superblock_size && size.width() == size.height() {
+            self.read_restoration(row, column, tree);
+        }
         let partition = self.read_partition(&part, tree);
         self.update_partition_state(&part, tree, partition);
 

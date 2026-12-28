@@ -60,6 +60,25 @@ impl<'a> BitReader<'a> {
         Ok((value << 1) - short + self.bits(1)?)
     }
 
+    /// A number below `limit`. Those close to `expected` take the fewest bits.
+    pub fn near(&mut self, limit: i32, expected: i32, bits: u32) -> Result<i32> {
+        let mut start = 0;
+        let mut width = bits;
+        let distance = loop {
+            if limit <= start + (3 << width) {
+                break start + self.below((limit - start) as u32)? as i32;
+            }
+            if !self.flag()? {
+                break start + self.bits(width)? as i32;
+            }
+            // The first two steps have the same size, and then it doubles.
+            let is_first = start == 0;
+            start += 1 << width;
+            width += u32::from(!is_first);
+        };
+        Ok(undo_distance(distance, limit, expected))
+    }
+
     /// A number whose length is given by the zero bits in front of it.
     pub fn variable_length(&mut self) -> Result<u32> {
         let mut zeros = 0;
@@ -83,6 +102,25 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Finds a number below `limit` from how far it is from the expected one. Steps in both directions
+/// take turns while that is possible.
+pub(crate) fn undo_distance(distance: i32, limit: i32, expected: i32) -> i32 {
+    let undo = |expected| {
+        if distance > 2 * expected {
+            distance
+        } else if distance % 2 == 1 {
+            expected - (distance + 1) / 2
+        } else {
+            expected + distance / 2
+        }
+    };
+    if 2 * expected <= limit {
+        undo(expected)
+    } else {
+        limit - 1 - undo(limit - 1 - expected)
+    }
+}
+
 /// Reads a number stored in groups of seven bits. Gives the number and the bytes after it.
 pub(crate) fn leb128(data: &[u8]) -> Result<(usize, &[u8])> {
     let mut value = 0u64;
@@ -101,6 +139,17 @@ pub(crate) fn leb128(data: &[u8]) -> Result<(usize, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_near_another() {
+        let numbers = |limit, expected| {
+            (0..limit).map(|i| undo_distance(i, limit, expected)).collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(8, 2), [2, 1, 3, 0, 4, 5, 6, 7]);
+        assert_eq!(numbers(8, 6), [6, 7, 5, 4, 3, 2, 1, 0]);
+        // Two steps of 8, and then five or six bits for the rest.
+        assert_eq!(BitReader::new(&[0b1100_0110]).near(64, 0, 3), Ok(19));
+    }
 
     #[test]
     fn numbers_below_a_limit() {

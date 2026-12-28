@@ -1,11 +1,16 @@
 //! Headers of the video and of frames.
 
+mod filters;
 mod multi;
 mod quant;
 mod segmentation;
 mod sequence;
 mod tiles;
 
+pub(crate) use filters::{
+    coefficient_count, filter_set, has_coefficient, Filters, GuidedFilter, Restoration,
+    RestorationKind, WienerFilter, WIENER_RANGES,
+};
 pub(crate) use multi::MultiFrameHeader;
 pub(crate) use quant::{max_index, Quantization, MATRIX_NONE};
 pub(crate) use segmentation::Segmentation;
@@ -66,6 +71,7 @@ pub(crate) struct FrameHeader {
     pub tiles: TileInfo,
     pub quantization: Quantization,
     pub segmentation: Segmentation,
+    pub filters: Filters,
     /// Transforms can be smaller than their block.
     pub select_transform_size: bool,
     /// Which transform types to leave out.
@@ -203,9 +209,11 @@ impl FrameHeader {
             }
         };
         quantization.parse_segments(r, sequence, &segmentation)?;
+        let mut filters = Filters::default();
         let mut select_transform_size = false;
         if !quantization.all_lossless {
-            check_filters(r, sequence, multi)?;
+            let base_index = quantization.base_index;
+            filters = Filters::parse(r, sequence, multi, superblock_size, &tiles, base_index)?;
             select_transform_size = r.flag()?;
         }
         let reduced_transforms = r.small(2)?;
@@ -222,6 +230,7 @@ impl FrameHeader {
             tiles,
             quantization,
             segmentation,
+            filters,
             select_transform_size,
             reduced_transforms,
         })
@@ -234,45 +243,4 @@ fn parse_choice(r: &mut BitReader, choice: Choice) -> Result<bool> {
         Choice::On => Ok(true),
         Choice::PerFrame => r.flag(),
     }
-}
-
-/// Reads whether the frame uses filters. None of them is there yet.
-fn check_filters(
-    r: &mut BitReader,
-    sequence: &SequenceHeader,
-    multi: Option<&MultiFrameHeader>,
-) -> Result<()> {
-    let deblocking = match multi.and_then(|multi| multi.deblocking) {
-        Some(edges) => edges[0] || edges[1],
-        None => r.bits(2)? != 0,
-    };
-    if deblocking {
-        return Err(DecodeError::Unsupported("the deblocking filter"));
-    }
-    let filters = &sequence.filters;
-    if filters.guided && (sequence.single_picture || r.flag()?) {
-        return Err(DecodeError::Unsupported("the guided detail filter"));
-    }
-    if filters.cdef && (sequence.single_picture || r.flag()?) {
-        return Err(DecodeError::Unsupported("the directional enhancement filter"));
-    }
-    if filters.restoration {
-        for plane in 0..sequence.info.layout.planes() {
-            let kinds = filters.restoration_kinds[usize::from(plane > 0)];
-            let kinds = kinds.iter().filter(|&&allowed| allowed).count() as u32;
-            // None, one of the kinds, or a choice for each unit.
-            let choices = 1 + kinds + u32::from(kinds > 1);
-            if r.below(choices)? != 0 {
-                return Err(DecodeError::Unsupported("loop restoration"));
-            }
-        }
-    }
-    if filters.sample_offset && (sequence.single_picture || r.flag()?) {
-        for _ in 0..sequence.info.layout.planes() {
-            if r.flag()? {
-                return Err(DecodeError::Unsupported("cross-component sample offset"));
-            }
-        }
-    }
-    Ok(())
 }

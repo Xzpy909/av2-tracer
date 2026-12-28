@@ -4,7 +4,7 @@ use super::coefficients::diagonal_order;
 use super::modes::ChromaFromLuma;
 use super::transforms::LINE_ANGLES;
 use super::{Accumulate, Block, ChromaBlock, Tile, Tree, TxPart};
-use crate::block::{wide_angle, BlockSize, Mode, TxClass, TxSize, TxType};
+use crate::block::{wide_angle, BlockSize, Mode, TxClass, TxInfo, TxSize, TxType};
 use crate::header::{max_index, MATRIX_NONE};
 use crate::predict::{self, Around, Direction, FromLuma, LumaReference, Method};
 use crate::transform::{self, Scale, Secondary};
@@ -110,6 +110,7 @@ impl Tile<'_> {
             self.add_residual(block, 0, (column, row), part.size);
         }
         self.mark_decoded(0, (column, row), part.size);
+        self.store_transform(0, (column, row), part.size);
     }
 
     /// Decodes the color planes of a part of a block. The place and size are in units of four
@@ -160,6 +161,9 @@ impl Tile<'_> {
             }
             self.rotate_chroma(size);
         }
+        if steps.read && planes[0] == 1 {
+            self.store_transform(1, (x, y), size);
+        }
         for &plane in planes {
             if steps.predict {
                 self.predict_chroma(block, chroma, plane, (x, y), inner, size);
@@ -180,6 +184,23 @@ impl Tile<'_> {
     fn mark_decoded(&mut self, plane: usize, place: (usize, usize), size: TxSize) {
         let (x, y) = self.place_in_superblock(plane, place);
         self.decoded_units[plane].mark(x, y, size.columns(), size.rows());
+    }
+
+    /// Remembers a transform for the filters.
+    fn store_transform(&mut self, plane: usize, (x, y): (usize, usize), size: TxSize) {
+        let info = TxInfo {
+            width: size.width() as u8,
+            height: size.height() as u8,
+            is_first_row: false,
+            is_first_column: false,
+            is_zero: self.coefficients[plane].count == 0,
+        };
+        let transforms = &mut self.output.transforms[plane];
+        for i in 0..size.rows() {
+            let row = transforms.row_mut(y + i, x..x + size.columns());
+            row.fill(TxInfo { is_first_row: i == 0, ..info });
+            row[0].is_first_column = true;
+        }
     }
 
     fn place_in_superblock(&self, plane: usize, (x, y): (usize, usize)) -> (usize, usize) {
