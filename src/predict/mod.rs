@@ -1,10 +1,12 @@
 //! Predicts blocks from the samples around them.
 
+mod copy;
 mod directional;
 mod edges;
 mod from_luma;
 mod matrix;
 
+pub(crate) use copy::{adapt_brightness, copy_block, Copy};
 pub(crate) use directional::Direction;
 pub(crate) use edges::Around;
 pub(crate) use from_luma::{predict_from_luma, FromLuma, LumaReference};

@@ -86,7 +86,7 @@ impl Block {
             has_above,
             has_left,
             chroma,
-            info: BlockInfo { size, ..Default::default() },
+            info: BlockInfo { size, column: column as u16, ..Default::default() },
             lossless: false,
             line: 0,
             second_line: false,
@@ -111,22 +111,33 @@ impl Tile<'_> {
             if comes_first {
                 block.info.segment = self.read_segment(block)?;
             }
-            if self.header.intra_block_copy && is_small && size != BlockSize::B64X64 {
-                let cdf = &mut self.cdfs.modes.intrabc[0];
-                if self.symbols.flag(cdf) {
-                    return Err(DecodeError::Unsupported("intra block copy"));
-                }
+            let block_copy =
+                self.header.block_copy.filter(|_| is_small && size != BlockSize::B64X64);
+            let is_copy = block_copy.is_some() && {
+                let context = self.neighbors(block).filter(|info| info.vector.is_some()).count();
+                self.symbols.flag(&mut self.cdfs.modes.intrabc[context])
+            };
+            if is_copy {
+                block.info.skip = self.read_skip(block);
             }
             if !comes_first {
                 block.info.segment = self.read_segment(block)?;
             }
             block.lossless = self.header.quantization.lossless[usize::from(block.info.segment)];
             self.read_filter_choices(block);
-            self.read_quantizer_change();
-            self.read_luma_mode(block);
+            self.read_quantizer_change(block);
+            match block_copy.filter(|_| is_copy) {
+                Some(settings) => {
+                    self.index_can_change = false;
+                    self.read_block_copy(block, settings);
+                    return Ok(());
+                }
+                None => self.read_luma_mode(block),
+            }
         } else {
-            // The luma part was decoded earlier.
-            block.info = self.output.blocks[(block.row, block.column)];
+            // The luma part was decoded earlier. It can be a copy, but this part is not.
+            let info = self.output.blocks[(block.row, block.column)];
+            block.info = BlockInfo { skip: false, vector: None, is_adapted: false, ..info };
             block.lossless = self.header.quantization.lossless[usize::from(block.info.segment)];
         }
         self.index_can_change = false;
@@ -178,6 +189,9 @@ impl Tile<'_> {
             },
             _ => 0,
         };
+        if block.info.skip && !self.header.quantization.lossless.contains(&true) {
+            return Ok(expected);
+        }
         let cdfs = &mut self.cdfs.modes;
         let is_high =
             self.sequence.max_segments > 8 && self.symbols.flag(&mut cdfs.seg_id_ext_flag[context]);
@@ -194,11 +208,23 @@ impl Tile<'_> {
         }
     }
 
-    fn read_quantizer_change(&mut self) {
+    /// Reads whether a copied block has no coefficients.
+    fn read_skip(&mut self, block: &Block) -> bool {
+        let segmentation = &self.header.segmentation;
+        if segmentation.before_skip && segmentation.segments[usize::from(block.info.segment)].skip {
+            return true;
+        }
+        let context = self.all_neighbors(block).filter(|info| info.skip).count();
+        self.symbols.flag(&mut self.cdfs.modes.skip[context])
+    }
+
+    fn read_quantizer_change(&mut self, block: &Block) {
         const SMALL: usize = 7;
         let Some(shift) = self.header.quantization.block_change_shift else { return };
         let mut index = self.quantizer_index as i32;
-        if self.index_can_change {
+        let is_whole = block.size.width() == self.header.superblock_size
+            && block.size.height() == self.header.superblock_size;
+        if self.index_can_change && !(is_whole && block.info.skip) {
             let mut size = self.symbols.symbol(&mut self.cdfs.modes.delta_q);
             if size == SMALL {
                 let bits = self.symbols.bits(3) + 1;

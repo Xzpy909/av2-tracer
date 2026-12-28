@@ -14,7 +14,7 @@ pub(crate) use filters::{
 pub(crate) use multi::MultiFrameHeader;
 pub(crate) use quant::{max_index, Quantization, MATRIX_NONE};
 pub(crate) use segmentation::Segmentation;
-pub(crate) use sequence::{Choice, SequenceHeader};
+pub(crate) use sequence::{CandidateOrder, Choice, SequenceHeader};
 pub use sequence::{ChromaLayout, StreamInfo};
 pub(crate) use tiles::{size_in_units, TileInfo, TileSettings};
 
@@ -57,6 +57,15 @@ impl FrameSize {
     }
 }
 
+/// How blocks can be copied from the same frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlockCopy {
+    /// How many bits there can be for the choice of an expected vector.
+    pub choice_bits: usize,
+    /// Whether all vectors point to whole samples.
+    pub whole_samples: bool,
+}
+
 /// The header of a frame. For now this can only be an intra frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FrameHeader {
@@ -65,7 +74,7 @@ pub(crate) struct FrameHeader {
     /// The width of a superblock: 64 or 128.
     pub superblock_size: usize,
     pub screen_content: bool,
-    pub intra_block_copy: bool,
+    pub block_copy: Option<BlockCopy>,
     /// Whether probabilities adapt to the symbols read so far.
     pub adapt_cdfs: bool,
     pub tiles: TileInfo,
@@ -173,17 +182,19 @@ impl FrameHeader {
             return Err(DecodeError::Invalid("a frame is larger than the header allows"));
         }
         let screen_content = parse_choice(r, sequence.screen_content)?;
-        if screen_content {
-            parse_choice(r, sequence.integer_motion)?;
-        }
-        let intra_block_copy = r.flag()?;
-        if intra_block_copy {
+        let whole_samples = screen_content && parse_choice(r, sequence.integer_motion)?;
+        let mut block_copy = None;
+        if r.flag()? {
+            // How far vectors can go. Streams have to follow that, but decoders need not check it.
             if r.flag()? {
                 r.flag()?;
             }
-            if fields.block_vector_count && r.flag()? {
-                r.below(2)?;
+            let mut choice_bits = sequence.motion.block_vector_bits;
+            if sequence.motion.block_vector_bits_can_change && r.flag()? {
+                let other = r.below(2)? as usize + 1;
+                choice_bits = other + usize::from(other >= choice_bits);
             }
+            block_copy = Some(BlockCopy { choice_bits, whole_samples });
         }
         let adapt_cdfs = !r.flag()?;
 
@@ -225,7 +236,7 @@ impl FrameHeader {
             size: FrameSize::new(size, sequence),
             superblock_size,
             screen_content,
-            intra_block_copy,
+            block_copy,
             adapt_cdfs,
             tiles,
             quantization,

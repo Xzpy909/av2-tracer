@@ -1,7 +1,7 @@
 //! The settings of the filters that run after all tiles are decoded.
 
 use super::multi::MultiFrameHeader;
-use super::sequence::SequenceHeader;
+use super::sequence::{Choice, SequenceHeader};
 use super::tiles::TileInfo;
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
@@ -41,6 +41,8 @@ pub(crate) struct Cdef {
     pub damping: u32,
     /// At most eight, from which each square of 64x64 samples chooses one.
     pub strengths: Vec<CdefStrength>,
+    /// Whether to filter blocks without coefficients too.
+    pub filters_skipped: bool,
 }
 
 /// The primary and the secondary strength for luma and for chroma.
@@ -187,10 +189,11 @@ impl Cdef {
         }
         let damping = r.bits(2)? + 3;
         let count = r.bits(3)? + 1;
-        if sequence.filters.cdef_skip_choice {
-            // For blocks without coefficients. Only those of other frames can say that they are.
-            r.flag()?;
-        }
+        let filters_skipped = match sequence.filters.cdef_skipped {
+            Choice::Off => false,
+            Choice::On => true,
+            Choice::PerFrame => r.flag()?,
+        };
         let mut read = || -> Result<(i32, i32)> {
             let primary = if r.flag()? { 0 } else { r.bits(4)? as i32 };
             let secondary = r.bits(2)? as i32;
@@ -204,7 +207,7 @@ impl Cdef {
             }
             strengths.push(strength);
         }
-        Ok(Some(Cdef { damping, strengths }))
+        Ok(Some(Cdef { damping, strengths, filters_skipped }))
     }
 }
 

@@ -6,6 +6,7 @@
 use crate::tables::coeff_cdfs::COEFFS;
 use crate::tables::filters::FILTERS;
 use crate::tables::mode_cdfs::{MODES, REDUCED_TX_PARTITION_TYPE};
+use crate::tables::vector_cdfs::VECTORS;
 
 /// Symbols that describe blocks. The names are those of the syntax elements in the
 /// specification.
@@ -36,6 +37,10 @@ pub(crate) struct ModeCdfs {
     pub use_dip: [[u16; 3]; 3],
     pub dip_mode: [u16; 7],
     pub intrabc: [[u16; 3]; 3],
+    pub intrabc_mode: [u16; 3],
+    pub intrabc_precision: [u16; 3],
+    pub morph_pred: [[u16; 3]; 3],
+    pub skip: [[u16; 3]; 6],
     pub segment_id: [[u16; 9]; 3],
     pub segment_id_ext: [[u16; 9]; 3],
     pub seg_id_ext_flag: [[u16; 3]; 3],
@@ -58,10 +63,36 @@ pub(crate) struct ModeCdfs {
     pub is_long_side_dct: [[u16; 3]; 2],
     pub intra_tx_type_set1: [[u16; 8]; 3],
     pub intra_tx_type_set2: [[u16; 3]; 3],
+    pub inter_tx_type_long: [[[u16; 5]; 4]; 3],
+    pub inter_tx_type_set1: [[[u16; 3]; 2]; 3],
+    pub inter_tx_type_set2: [[u16; 3]; 3],
+    pub inter_tx_type_set3: [[[u16; 3]; 4]; 3],
+    pub inter_tx_type_set4: [[[u16; 5]; 4]; 3],
+    pub inter_tx_type_index_set1: [[u16; 9]; 3],
+    pub inter_tx_type_index_set2: [[u16; 9]; 3],
+    pub inter_tx_type_offset_set1: [[u16; 9]; 3],
+    pub inter_tx_type_offset_set2: [[u16; 5]; 3],
+    pub lossless_inter_tx_type: [u16; 3],
     pub sec_tx_type: [[[u16; 5]; 5]; 2],
     pub most_probable_stx_set: [u16; 8],
     pub most_probable_stx_set_adst: [u16; 5],
     pub cctx_type: [u16; 8],
+}
+
+/// Symbols that say how a motion vector differs from the expected one. The numbers after `shell`
+/// stand for the precision of the vector.
+#[derive(Clone)]
+pub(crate) struct VectorCdfs {
+    pub joint_shell_set: [u16; 3],
+    pub joint_shell3_class0: [u16; 8],
+    pub joint_shell3_class1: [u16; 8],
+    pub joint_shell5_class0: [u16; 9],
+    pub joint_shell5_class1: [u16; 9],
+    pub shell_offset_low_class: [[u16; 3]; 2],
+    pub shell_offset_class2: [u16; 3],
+    pub shell_offset_other_class: [[u16; 3]; 16],
+    pub col_mv_greater: [[u16; 3]; 2],
+    pub col_mv_index: [[u16; 3]; 4],
 }
 
 /// Symbols of transform coefficients.
@@ -122,6 +153,8 @@ pub(crate) struct Cdfs {
     pub modes: ModeCdfs,
     pub coeffs: CoeffCdfs,
     pub filters: FilterCdfs,
+    /// For blocks that copy from the same frame.
+    pub block_vectors: VectorCdfs,
 }
 
 impl Cdfs {
@@ -137,6 +170,11 @@ impl Cdfs {
         if reduced_partitions {
             modes.tx_partition_type = REDUCED_TX_PARTITION_TYPE;
         }
-        Cdfs { modes, coeffs: COEFFS[set].clone(), filters: FILTERS.clone() }
+        Cdfs {
+            modes,
+            coeffs: COEFFS[set].clone(),
+            filters: FILTERS.clone(),
+            block_vectors: VECTORS.clone(),
+        }
     }
 }

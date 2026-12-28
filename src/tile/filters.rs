@@ -111,6 +111,9 @@ impl Tile<'_> {
 
     fn read_cdef_choice(&mut self, block: &Block) {
         let Some(cdef) = &self.header.filters.cdef else { return };
+        if block.info.skip && !cdef.filters_skipped {
+            return;
+        }
         let (row, column) = (block.row / CDEF_UNITS, block.column / CDEF_UNITS);
         if self.output.filters.cdef[(row, column)].is_some() {
             return;

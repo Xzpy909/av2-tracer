@@ -9,3 +9,4 @@ pub(crate) mod quantizer;
 pub(crate) mod sizes;
 pub(crate) mod symbols;
 pub(crate) mod transforms;
+pub(crate) mod vector_cdfs;

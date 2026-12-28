@@ -321,8 +321,9 @@ pub(crate) fn wide_angle(mode: Mode, size: TxSize, angle: i32) -> (Mode, i32) {
 
 /// The transforms that turn coefficients into samples: first the vertical, then the horizontal
 /// one. `Flip` stands for a sine transform with reversed output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TxType {
+    #[default]
     DctDct,
     AdstDct,
     DctAdst,
@@ -396,6 +397,21 @@ pub(crate) struct BlockInfo {
     pub segment: u8,
     pub palette_size: u8,
     pub quantizer: BlockQuantizer,
+    /// Whether the block has no coefficients. Only copied blocks can say that.
+    pub skip: bool,
+    /// Where the block is copied from, if it is a copy.
+    pub vector: Option<Vector>,
+    /// Whether the copy is adapted to the brightness around the block.
+    pub is_adapted: bool,
+    /// Where the block starts, in units of four samples.
+    pub column: u16,
+}
+
+/// A motion vector, in eighths of a luma sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Vector {
+    pub y: i32,
+    pub x: i32,
 }
 
 impl Default for BlockInfo {
@@ -411,6 +427,10 @@ impl Default for BlockInfo {
             segment: 0,
             palette_size: 0,
             quantizer: BlockQuantizer::default(),
+            skip: false,
+            vector: None,
+            is_adapted: false,
+            column: 0,
         }
     }
 }
@@ -440,6 +460,7 @@ pub(crate) struct TxInfo {
     pub is_first_column: bool,
     /// Whether the transform has no coefficients.
     pub is_zero: bool,
+    pub kind: TxType,
 }
 
 #[cfg(test)]

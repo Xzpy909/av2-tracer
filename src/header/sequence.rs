@@ -89,8 +89,29 @@ pub(crate) struct FrameFields {
     pub references: u32,
     pub short_refresh_flags: bool,
     pub monotonic_output: bool,
-    /// Whether frames can change how many earlier block vectors are candidates.
-    pub block_vector_count: bool,
+}
+
+/// When to move the best candidate for a motion vector to the front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CandidateOrder {
+    Unchanged,
+    /// Only if there are many candidates next to the block.
+    Constrained,
+    Sorted,
+}
+
+/// Tools for blocks that are copied from somewhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MotionTools {
+    /// The last few vectors are candidates for the next blocks.
+    pub vector_bank: bool,
+    pub candidate_order: CandidateOrder,
+    /// How many bits there can be for the choice of a candidate when a block is a copy from the
+    /// same frame, and whether frames can change that.
+    pub block_vector_bits: usize,
+    pub block_vector_bits_can_change: bool,
+    /// Copied blocks can be adapted to the brightness around them.
+    pub adapted_brightness: bool,
 }
 
 /// How blocks can be split.
@@ -127,6 +148,7 @@ pub(crate) struct TransformTools {
     pub skip_coding: bool,
     pub intra_identity: bool,
     pub intra_secondary: bool,
+    pub inter_secondary: bool,
     pub chroma_dct_only: bool,
     pub reduced_partitions: bool,
     pub cross_chroma: bool,
@@ -150,8 +172,8 @@ pub(crate) struct FilterTools {
     /// Whether filters use samples of other tiles.
     pub across_tiles: bool,
     pub cdef: bool,
-    /// Frames say whether CDEF is for blocks without coefficients too.
-    pub cdef_skip_choice: bool,
+    /// Whether CDEF is for blocks without coefficients too.
+    pub cdef_skipped: Choice,
     pub guided: bool,
     pub guided_unit_is_superblock: bool,
     pub restoration: bool,
@@ -181,6 +203,7 @@ pub(crate) struct SequenceHeader {
     pub segments: Option<SegmentFeatures>,
     pub segments_can_change: bool,
     pub intra: IntraTools,
+    pub motion: MotionTools,
     pub screen_content: Choice,
     pub integer_motion: Choice,
     pub transform: TransformTools,
@@ -268,7 +291,7 @@ impl SequenceHeader {
             cross_component: r.flag()?,
             bidirectional: r.flag()?,
         };
-        parse_inter_tools(r, single_picture, &mut fields)?;
+        let motion = MotionTools::parse(r, single_picture, &mut fields)?;
         let mut screen_content = Choice::PerFrame;
         let mut integer_motion = Choice::PerFrame;
         if !single_picture {
@@ -311,6 +334,7 @@ impl SequenceHeader {
             segments,
             segments_can_change,
             intra,
+            motion,
             screen_content,
             integer_motion,
             transform,
@@ -383,69 +407,84 @@ impl PartitionTools {
     }
 }
 
-/// Reads the settings for inter frames. Only some of them matter for the headers of intra frames.
-fn parse_inter_tools(r: &mut BitReader, single: bool, fields: &mut FrameFields) -> Result<()> {
-    const MAX_VECTORS: u32 = 6;
-    const MAX_BLOCK_VECTORS: u32 = 4;
-    if single {
-        r.flag()?; // Bank of motion vectors
-        skip_candidate_order(r)?;
-        r.below(MAX_BLOCK_VECTORS - 1)?;
-        fields.block_vector_count = r.flag()?;
-        r.flag()?; // Brightness changes
-        fields.references = 2;
-        return Ok(());
-    }
-    let motion_modes = r.bits(4)?;
-    if motion_modes != 0 {
+impl MotionTools {
+    /// Reads the settings for inter frames. Blocks that are copied from the same frame use some of
+    /// them too.
+    fn parse(r: &mut BitReader, single: bool, fields: &mut FrameFields) -> Result<Self> {
+        const MAX_VECTORS: u32 = 6;
+        const MAX_BLOCK_VECTORS: u32 = 4;
+        if single {
+            fields.references = 2;
+            return Ok(MotionTools {
+                vector_bank: r.flag()?,
+                candidate_order: parse_candidate_order(r)?,
+                block_vector_bits: r.below(MAX_BLOCK_VECTORS - 1)? as usize + 1,
+                block_vector_bits_can_change: r.flag()?,
+                adapted_brightness: r.flag()?,
+            });
+        }
+        let motion_modes = r.bits(4)?;
+        if motion_modes != 0 {
+            r.flag()?;
+        }
+        if motion_modes & DELTA_WARP != 0 {
+            r.flag()?;
+        }
+        r.flag()?; // Masks
+        if r.flag()? {
+            r.flag()?;
+        }
+        fields.order_hint_bits = r.bits(4)? + 1;
+        let vector_bank = r.flag()?;
+        let candidate_order = parse_candidate_order(r)?;
+        r.flag()?; // Explicit reference frames
+        fields.references = if r.flag()? { r.bits(4)? + 1 } else { 8 };
+        fields.long_term_id_bits = r.bits(3)?;
+        r.below(MAX_VECTORS - 1)?;
         r.flag()?;
+        let block_vector_bits = r.below(MAX_BLOCK_VECTORS - 1)? as usize + 1;
+        let block_vector_bits_can_change = r.flag()?;
+        r.bits(2)?; // Compounds from the same frame
+        let interpolated_frames = r.flag()?;
+        let mut shows_interpolated = false;
+        if interpolated_frames {
+            shows_interpolated = !r.flag()?;
+            r.flag()?;
+        }
+        r.flag()?; // Motion trajectories
+        let adapted_brightness = r.flag()?;
+        r.bits(2)?; // Weights and implicit masks
+        if r.flag()? && shows_interpolated {
+            r.flag()?;
+        }
+        let optical_flow = r.bits(2)?;
+        let refinement = r.flag()?;
+        if interpolated_frames && (optical_flow != 0 || refinement) {
+            r.flag()?;
+        }
+        r.bits(5)?; // Partial updates, precision of motion vectors and global motion
+        fields.short_refresh_flags = r.flag()?;
+        Ok(MotionTools {
+            vector_bank,
+            candidate_order,
+            block_vector_bits,
+            block_vector_bits_can_change,
+            adapted_brightness,
+        })
     }
-    if motion_modes & DELTA_WARP != 0 {
-        r.flag()?;
-    }
-    r.flag()?; // Masks
-    if r.flag()? {
-        r.flag()?;
-    }
-    fields.order_hint_bits = r.bits(4)? + 1;
-    r.flag()?; // Bank of motion vectors
-    skip_candidate_order(r)?;
-    r.flag()?; // Explicit reference frames
-    fields.references = if r.flag()? { r.bits(4)? + 1 } else { 8 };
-    fields.long_term_id_bits = r.bits(3)?;
-    r.below(MAX_VECTORS - 1)?;
-    r.flag()?;
-    r.below(MAX_BLOCK_VECTORS - 1)?;
-    fields.block_vector_count = r.flag()?;
-    r.bits(2)?; // Compounds from the same frame
-    let interpolated_frames = r.flag()?;
-    let mut shows_interpolated = false;
-    if interpolated_frames {
-        shows_interpolated = !r.flag()?;
-        r.flag()?;
-    }
-    r.bits(4)?; // Motion trajectories, brightness changes, weights and implicit masks
-    if r.flag()? && shows_interpolated {
-        r.flag()?;
-    }
-    let optical_flow = r.bits(2)?;
-    let refinement = r.flag()?;
-    if interpolated_frames && (optical_flow != 0 || refinement) {
-        r.flag()?;
-    }
-    r.bits(5)?; // Partial updates, precision of motion vectors and global motion
-    fields.short_refresh_flags = r.flag()?;
-    Ok(())
 }
 
 /// The flag for warping with a difference, in the group of flags for motion modes.
 const DELTA_WARP: u32 = 1 << 1;
 
-fn skip_candidate_order(r: &mut BitReader) -> Result<()> {
-    if !r.flag()? {
-        r.flag()?;
-    }
-    Ok(())
+fn parse_candidate_order(r: &mut BitReader) -> Result<CandidateOrder> {
+    Ok(if r.flag()? {
+        CandidateOrder::Unchanged
+    } else if r.flag()? {
+        CandidateOrder::Constrained
+    } else {
+        CandidateOrder::Sorted
+    })
 }
 
 impl TransformTools {
@@ -454,7 +493,7 @@ impl TransformTools {
         let skip_coding = r.flag()?;
         let intra_identity = skip_coding || r.flag()?;
         let intra_secondary = r.flag()?;
-        r.flag()?; // Secondary transforms in inter blocks
+        let inter_secondary = r.flag()?;
         let chroma_dct_only = !monochrome && r.flag()?;
         if !single_picture {
             r.flag()?; // Transforms for inter blocks
@@ -473,6 +512,7 @@ impl TransformTools {
             skip_coding,
             intra_identity,
             intra_secondary,
+            inter_secondary,
             chroma_dct_only,
             reduced_partitions,
             cross_chroma,
@@ -521,12 +561,20 @@ impl FilterTools {
         }
         let sample_offset = r.flag()?;
         let offset_unit_is_superblock = sample_offset && r.flag()?;
-        let cdef_skip_choice = single_picture || !r.flag()? && !r.flag()?;
+        let cdef_skipped = if single_picture {
+            Choice::PerFrame
+        } else if r.flag()? {
+            Choice::On
+        } else if r.flag()? {
+            Choice::Off
+        } else {
+            Choice::PerFrame
+        };
         let deblocking_bits = r.bits(2)? + 2;
         Ok(FilterTools {
             across_tiles,
             cdef,
-            cdef_skip_choice,
+            cdef_skipped,
             guided,
             guided_unit_is_superblock,
             restoration,

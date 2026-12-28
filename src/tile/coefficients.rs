@@ -84,6 +84,11 @@ impl Tile<'_> {
         (x, y): (usize, usize),
         size: TxSize,
     ) {
+        if block.info.skip {
+            self.skip_coefficients(plane, (x, y), size);
+            return;
+        }
+        let is_copy = block.info.vector.is_some();
         let is_skip_coded = block.info.skip_coding && block.tree != Tree::Chroma;
         let (shift_x, shift_y) = self.shifts(plane);
         // Contexts ignore what is outside the frame.
@@ -106,13 +111,13 @@ impl Tile<'_> {
             } else {
                 usize::from(above_levels.min(4) + left_levels.min(4) + 3) >> 1
             };
-            let kind = usize::from(is_skip_coded);
+            let kind = usize::from(is_skip_coded || is_copy);
             self.symbols.flag(&mut cdfs.txb_skip[kind][size_context][context])
         } else {
             let mut context = usize::from(above_levels | collect(above_signs) != 0)
                 + usize::from(left_levels | collect(left_signs) != 0);
             if plane == 1 {
-                let kind = usize::from(is_skip_coded);
+                let kind = usize::from(is_skip_coded || is_copy);
                 self.symbols.flag(&mut cdfs.txb_skip[kind][size_context][context + 6])
             } else {
                 let area = 1 << (size.width_log2() + size.height_log2());
@@ -143,16 +148,16 @@ impl Tile<'_> {
                 0 => 0,
                 _ => 2,
             };
-            let count = self.read_count(plane, size);
+            let count = self.read_count(if plane > 0 { 2 } else { usize::from(is_copy) }, size);
             let mut coefficients = std::mem::take(&mut self.coefficients[plane]);
             coefficients.count = count;
             if plane == 0 {
                 self.read_transform_type(block, size, &mut coefficients);
             } else {
-                coefficients.kind = self.chroma_transform_type(block, size);
+                coefficients.kind = self.chroma_transform_type(block, (x, y), size);
                 coefficients.secondary = None;
                 if plane == 1 {
-                    let has_rotation = count != 1 && self.can_rotate_chroma(block);
+                    let has_rotation = (count != 1 || is_copy) && self.can_rotate_chroma(block);
                     let cdf = &mut self.cdfs.modes.cctx_type;
                     self.chroma_rotation = if has_rotation { self.symbols.symbol(cdf) } else { 0 };
                 }
@@ -165,7 +170,7 @@ impl Tile<'_> {
             let is_identity = coefficients.kind == TxType::Identity;
             (level_sum, dc_sign) = if is_identity
                 && plane == 0
-                && is_skip_coded
+                && (is_skip_coded || is_copy)
                 && self.sequence.transform.skip_coding
             {
                 self.levels.signs[..(coded.height() + 1) * STRIDE].fill(0);
@@ -185,11 +190,21 @@ impl Tile<'_> {
         self.left.dc_signs[plane][y..][..size.rows()].fill(dc_sign);
     }
 
-    /// Reads the number of coefficients up to the last one that is not zero.
-    fn read_count(&mut self, plane: usize, size: TxSize) -> usize {
+    /// Goes on without coefficients for a transform.
+    fn skip_coefficients(&mut self, plane: usize, (x, y): (usize, usize), size: TxSize) {
+        self.coefficients[plane].count = 0;
+        self.chroma_rotation = 0;
+        self.above.levels[plane][x..][..size.columns()].fill(0);
+        self.above.dc_signs[plane][x..][..size.columns()].fill(0);
+        self.left.levels[plane][y..][..size.rows()].fill(0);
+        self.left.dc_signs[plane][y..][..size.rows()].fill(0);
+    }
+
+    /// Reads the number of coefficients up to the last one that is not zero. The context is 0 for
+    /// luma, 1 for luma in copied blocks and 2 for chroma.
+    fn read_count(&mut self, context: usize, size: TxSize) -> usize {
         let coded = size.coded();
         let cdfs = &mut self.cdfs.coeffs;
-        let context = if plane > 0 { 2 } else { 0 };
         let symbols = &mut self.symbols;
         // The class of a number is about its base two logarithm.
         let mut class = match coded.width_log2() + coded.height_log2() - 4 {

@@ -1,12 +1,19 @@
 //! The small videos in `tests/data`.
 //!
-//! They show pictures that FFmpeg generates, such as `testsrc2` and `mandelbrot`, encoded with the
-//! AV2 reference software.
+//! They show pictures that FFmpeg generates, such as `testsrc2` and `mandelbrot`, or that look like
+//! screens with text. All of them are encoded with the AV2 reference software.
 
 use av2_tracer::{DecodeError, Decoder, Frame, StreamReader};
 
 /// The name of each video, its data, and the checksum of what the reference decoder makes of it.
 pub const VIDEOS: &[(&str, &[u8], u64)] = &[
+    ("copies.ivf", include_bytes!("../data/copies.ivf"), 0x2dcb_af31_24ee_8228),
+    ("copies-10-bits.ivf", include_bytes!("../data/copies-10-bits.ivf"), 0xe511_7ac1_ec8f_02ef),
+    ("copies-444.ivf", include_bytes!("../data/copies-444.ivf"), 0x636d_0305_37f7_2d5a),
+    ("copies-lossless.ivf", include_bytes!("../data/copies-lossless.ivf"), 0x00ed_072e_9a32_0748),
+    ("copies-ordered.ivf", include_bytes!("../data/copies-ordered.ivf"), 0xf6af_dea0_4e7f_c6bb),
+    ("copies-segments.ivf", include_bytes!("../data/copies-segments.ivf"), 0x919c_5387_9fed_eacd),
+    ("copies-skipped.ivf", include_bytes!("../data/copies-skipped.ivf"), 0x9d8a_6a5a_249d_5223),
     ("cropped.ivf", include_bytes!("../data/cropped.ivf"), 0x363e_eff6_afb0_63b4),
     ("filters-10-bits.ivf", include_bytes!("../data/filters-10-bits.ivf"), 0x77a0_df71_22f2_199a),
     ("filters-422.ivf", include_bytes!("../data/filters-422.ivf"), 0x367c_682f_eb88_d07d),
