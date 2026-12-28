@@ -1,7 +1,7 @@
 //! Decides when to show frames that are not shown at once.
 
 use crate::frame::Frame;
-use crate::header::Slots;
+use crate::header::{Slot, Slots};
 use std::sync::Arc;
 
 impl Slots {
@@ -19,11 +19,11 @@ impl Slots {
 
     /// Shows the frame of a slot, which can be in other slots too.
     fn show(&mut self, index: usize, shown: &mut Vec<Frame>) {
-        let Some(frame) = self.slots[index].as_ref().map(|slot| slot.frame.clone()) else { return };
+        let Some(Slot { frame, grain, .. }) = self.slots[index].clone() else { return };
         for slot in self.slots.iter_mut().flatten() {
             slot.is_waiting &= !Arc::ptr_eq(&slot.frame, &frame);
         }
-        shown.push(Frame { picture: frame.picture.clone() });
+        shown.push(Frame::new(&frame.picture, grain.as_ref()));
     }
 
     /// Shows all waiting frames that come before `order`, or simply all of them.

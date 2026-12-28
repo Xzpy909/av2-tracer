@@ -1,7 +1,8 @@
 //! Decoded frames.
 
+use crate::grain::add_grain;
 use crate::grid::Grid;
-use crate::header::{ChromaLayout, FrameSize};
+use crate::header::{ChromaLayout, FrameSize, Grain};
 use std::sync::Arc;
 
 /// The samples of a frame.
@@ -21,6 +22,14 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn new(picture: &Arc<Picture>, grain: Option<&Grain>) -> Self {
+        let picture = match grain {
+            Some(grain) => Arc::new(add_grain(picture, grain)),
+            None => picture.clone(),
+        };
+        Frame { picture }
+    }
+
     /// The width in samples of the first plane.
     pub fn width(&self) -> usize {
         let size = &self.picture.size;

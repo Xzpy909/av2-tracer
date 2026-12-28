@@ -1,6 +1,6 @@
 //! An AV2 video decoder in pure Rust, with no dependencies and no unsafe code.
 //!
-//! This is work in progress: film grain and videos with several layers are missing.
+//! This is work in progress: videos with several layers are missing.
 //!
 //! [`Decoder`] takes the packets of a video and gives frames. For files that hold nothing but AV2,
 //! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets.
@@ -40,6 +40,7 @@ mod decoder;
 mod error;
 mod filter;
 mod frame;
+mod grain;
 mod grid;
 mod header;
 mod motion;

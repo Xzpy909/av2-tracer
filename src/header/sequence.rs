@@ -19,6 +19,16 @@ pub enum ChromaLayout {
 }
 
 impl ChromaLayout {
+    pub(crate) fn parse(r: &mut BitReader) -> Result<Self> {
+        match r.variable_length()? {
+            0 => Ok(ChromaLayout::Yuv420),
+            1 => Ok(ChromaLayout::Monochrome),
+            2 => Ok(ChromaLayout::Yuv444),
+            3 => Ok(ChromaLayout::Yuv422),
+            _ => Err(DecodeError::Unsupported("an unknown chroma format")),
+        }
+    }
+
     /// By how many bits the luma width and height are shifted to get the size of a color plane.
     ///
     /// Monochrome video counts as 4:2:0 here.
@@ -300,13 +310,7 @@ impl SequenceHeader {
         let single_picture = r.flag()?;
         let level = r.small(5)?;
         let high_tier = level > 3 && !single_picture && r.flag()?;
-        let layout = match r.variable_length()? {
-            0 => ChromaLayout::Yuv420,
-            1 => ChromaLayout::Monochrome,
-            2 => ChromaLayout::Yuv444,
-            3 => ChromaLayout::Yuv422,
-            _ => return Err(DecodeError::Unsupported("an unknown chroma format")),
-        };
+        let layout = ChromaLayout::parse(r)?;
         let bit_depth = match r.variable_length()? {
             0 => 10,
             1 => 8,

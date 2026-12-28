@@ -15,6 +15,28 @@ pub const VIDEOS: &[(&str, &[u8], u64)] = &[
     ("copies-segments.ivf", include_bytes!("../data/copies-segments.ivf"), 0x919c_5387_9fed_eacd),
     ("copies-skipped.ivf", include_bytes!("../data/copies-skipped.ivf"), 0x9d8a_6a5a_249d_5223),
     ("cropped.ivf", include_bytes!("../data/cropped.ivf"), 0x363e_eff6_afb0_63b4),
+    ("film-grain.ivf", include_bytes!("../data/film-grain.ivf"), 0x3999_87e4_21c2_12b0),
+    (
+        "film-grain-10-bits-422.ivf",
+        include_bytes!("../data/film-grain-10-bits-422.ivf"),
+        0x29c0_fe26_d720_dce3,
+    ),
+    ("film-grain-444.ivf", include_bytes!("../data/film-grain-444.ivf"), 0xd5c7_7d76_c19c_c70e),
+    (
+        "film-grain-cropped.ivf",
+        include_bytes!("../data/film-grain-cropped.ivf"),
+        0x2bdb_be3c_52b1_365f,
+    ),
+    (
+        "film-grain-monochrome.ivf",
+        include_bytes!("../data/film-grain-monochrome.ivf"),
+        0xfa33_59ca_569d_b3ea,
+    ),
+    (
+        "film-grain-odd-size.ivf",
+        include_bytes!("../data/film-grain-odd-size.ivf"),
+        0xba3c_7436_68d6_b303,
+    ),
     ("filters-10-bits.ivf", include_bytes!("../data/filters-10-bits.ivf"), 0x77a0_df71_22f2_199a),
     ("filters-422.ivf", include_bytes!("../data/filters-422.ivf"), 0x367c_682f_eb88_d07d),
     ("filters-444.ivf", include_bytes!("../data/filters-444.ivf"), 0xa7aa_223b_80f1_8414),

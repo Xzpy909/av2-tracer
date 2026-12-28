@@ -21,14 +21,15 @@ In development, but most AV2 videos can be decoded. What works:
 - Intra block copy, which videos of screens use
 - Lossless videos, palettes, segments, quantization matrices and tiles
 - All filters: deblocking, CDEF, CCSO, the guided detail filter and loop restoration
+- Film grain, which is added to the frames that are shown
 
-Every pixel is the same as with the reference software in 270 test videos made for this
+Every pixel is the same as with the reference software in 340 test videos made for this
 project. Damaged videos give errors, and never a panic.
 
 What is missing gives an error that says so:
 
-- Film grain, quantization matrices sent with the video, videos with several layers, and bridge
-  frames, which are smaller copies of other frames
+- Quantization matrices sent with the video, videos with several layers, and bridge frames, which
+  are smaller copies of other frames
 
 ## Use
 

@@ -137,3 +137,16 @@ fn inter_tools() {
         compare_frames(name, "yuv420p", 5, options);
     }
 }
+
+#[test]
+#[ignore = "needs the reference software"]
+fn film_grain() {
+    for format in FORMATS {
+        compare_frames("grain", format, 2, &["--qp=200", "--film-grain-test=1"]);
+    }
+    for test in 2..=16 {
+        let option = format!("--film-grain-test={test}");
+        let options = ["--qp=200", "--cpu-used=9", &option];
+        compare_frames(&format!("grain-{test}"), "yuv420p", 1, &options);
+    }
+}
