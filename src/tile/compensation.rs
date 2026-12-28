@@ -511,8 +511,8 @@ impl<'a> Tile<'a> {
             let start = self.start(number, part, expected[list], false);
             let start = (start.0 - (4 << 10), start.1 - (4 << 10));
             let size = (width + 2 * RANGE, height + 2 * RANGE);
-            let layer = &mut self.layers[list];
-            interpolate(&source, start, (1 << 10, 1 << 10), size, BILINEAR, SINGLE, layer);
+            let buffers = (&mut *self.filtered_rows, &mut self.layers[list]);
+            interpolate(&source, start, (1 << 10, 1 << 10), size, BILINEAR, SINGLE, buffers);
         }
         let [first, second] = &*self.layers;
         let difference = |y: i32, x: i32| {
@@ -602,7 +602,7 @@ impl<'a> Tile<'a> {
                     source.area = areas[list];
                 }
                 let start = self.start(number, part, given.vectors[list], false);
-                let layer = &mut self.layers[list];
+                let buffers = (&mut *self.filtered_rows, &mut self.layers[list]);
                 interpolate(
                     &source,
                     start,
@@ -610,7 +610,7 @@ impl<'a> Tile<'a> {
                     (width, height),
                     BILINEAR,
                     SINGLE,
-                    layer,
+                    buffers,
                 );
             }
             if plan.is_between() && self.are_layers_similar(width, height) {
@@ -741,8 +741,8 @@ impl<'a> Tile<'a> {
                     }
                     let start = (first.0 + j as i32 * step.0, first.1 + i as i32 * step.1);
                     let size = (inner.width, inner.height);
-                    let layer = &mut self.layers[list];
-                    interpolate(&source, start, step, size, plan.filter, shift, layer);
+                    let buffers = (&mut *self.filtered_rows, &mut self.layers[list]);
+                    interpolate(&source, start, step, size, plan.filter, shift, buffers);
                 }
 
                 let max = (1 << bit_depth) - 1;

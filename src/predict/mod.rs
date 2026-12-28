@@ -15,7 +15,9 @@ pub(crate) use edges::Around;
 pub(crate) use flow::{Changes, Gradients};
 pub(crate) use from_luma::{predict_from_luma, FromLuma, LumaReference};
 pub(crate) use masks::{fill_difference, fill_wedge, intra_weight, weight_at, Mask, MASK_STRIDE};
-pub(crate) use motion::{interpolate, warp_small_square, warp_square, Area, Layer, Scale, Source};
+pub(crate) use motion::{
+    interpolate, warp_small_square, warp_square, Area, Layer, Rows, Scale, Source, MAX_ROWS,
+};
 
 use crate::block::Mode;
 use crate::grid::Grid;
