@@ -414,6 +414,39 @@ pub(crate) struct Vector {
     pub x: i32,
 }
 
+impl Vector {
+    pub fn is_zero(self) -> bool {
+        self == Vector::default()
+    }
+}
+
+/// How precise vectors are, as a number that is higher for more precise ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Precision(pub u8);
+
+impl Precision {
+    pub const FOUR: Self = Precision(1);
+    pub const WHOLE: Self = Precision(3);
+    pub const HALF: Self = Precision(4);
+    pub const QUARTER: Self = Precision(5);
+    pub const EIGHTH: Self = Precision(6);
+
+    /// How many of the lowest bits of a vector are always zero.
+    pub fn zero_bits(self) -> u32 {
+        u32::from(Self::EIGHTH.0 - self.0)
+    }
+}
+
+/// How to get samples between those of a reference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InterpolationFilter {
+    #[default]
+    Regular,
+    Smooth,
+    Sharp,
+    Bilinear,
+}
+
 impl Default for BlockInfo {
     fn default() -> Self {
         BlockInfo {

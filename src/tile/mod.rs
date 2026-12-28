@@ -15,7 +15,8 @@ use crate::block::{
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
-use crate::header::{size_in_units, ChromaLayout, FrameHeader, SequenceHeader};
+use crate::header::{size_in_units, ChromaLayout, FrameHeader, SequenceHeader, Slot};
+use crate::motion::{SavedMotion, SavedVectors};
 use crate::predict::Prediction;
 use crate::symbol::SymbolDecoder;
 use filters::FilterBank;
@@ -44,10 +45,12 @@ pub(crate) struct Decoded {
     /// The transforms of luma and of chroma, in units of four samples of these planes.
     pub transforms: [Grid<TxInfo>; 2],
     pub filters: FilterChoices,
+    /// The motion in squares of 8x8 luma samples, for later frames.
+    pub motion: SavedMotion,
 }
 
 impl Decoded {
-    pub fn new(sequence: &SequenceHeader, header: &FrameHeader) -> Self {
+    pub fn new(sequence: &SequenceHeader, header: &FrameHeader, references: &[Slot]) -> Self {
         // Blocks can reach over the end of the frame, but not over the end of a superblock.
         let units = MAX_BLOCK_UNITS;
         let rows = size_in_units(header.size.height).next_multiple_of(units);
@@ -63,7 +66,8 @@ impl Decoded {
             chroma: Grid::new(rows, columns, ChromaInfo::default()),
             transforms: [(0, 0), layout.shifts()]
                 .map(|(x, y)| Grid::new(rows >> y, columns >> x, TxInfo::default())),
-            filters: FilterChoices::new(sequence, header),
+            filters: FilterChoices::new(sequence, header, references),
+            motion: Grid::new(rows / 2, columns / 2, SavedVectors::default()),
         }
     }
 }
@@ -291,7 +295,8 @@ impl<'a> Tile<'a> {
         }
     }
 
-    pub fn decode(mut self) -> Result<()> {
+    /// Decodes the tile. This gives the probabilities at its end.
+    pub fn decode(mut self) -> Result<Box<Cdfs>> {
         let step = self.header.superblock_size / 4;
         let largest = if step == 16 { BlockSize::B64X64 } else { BlockSize::B128X128 };
         let planes = self.layout.planes();
@@ -314,7 +319,7 @@ impl<'a> Tile<'a> {
         if self.symbols.is_exhausted() {
             return Err(DecodeError::Invalid("a tile is cut off"));
         }
-        Ok(())
+        Ok(self.cdfs)
     }
 
     /// By how many bits luma positions are shifted for a plane.

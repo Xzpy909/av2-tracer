@@ -154,6 +154,8 @@ pub(crate) struct TileInfo {
     pub number_bits: u32,
     /// The number of bytes that hold the size of a tile.
     pub size_bytes: usize,
+    /// The tile whose probabilities are kept for later frames, if they are not averaged.
+    pub kept: Option<usize>,
 }
 
 /// What the sequence header says about tiles.
@@ -163,9 +165,22 @@ pub(crate) struct TileSettings<'a> {
     pub known: Option<&'a TileLayout>,
     pub can_change: bool,
     pub average_cdfs: bool,
+    /// Whether the tiles have no data of their own.
+    pub is_empty: bool,
 }
 
 impl TileInfo {
+    /// A single tile.
+    pub fn single(size: (usize, usize)) -> Self {
+        TileInfo {
+            column_starts: vec![0, size_in_units(size.0)],
+            row_starts: vec![0, size_in_units(size.1)],
+            number_bits: 0,
+            size_bytes: 0,
+            kept: Some(0),
+        }
+    }
+
     pub fn parse(
         r: &mut BitReader,
         size: (usize, usize),
@@ -189,10 +204,15 @@ impl TileInfo {
             row_starts: starts(&layout.rows, height),
             number_bits: layout.columns_log2 + layout.rows_log2,
             size_bytes: 0,
+            kept: (!settings.average_cdfs).then_some(0),
         };
-        if tiles.count() > 1 {
+        if tiles.count() > 1 && !settings.is_empty {
             if !settings.average_cdfs {
-                r.bits(tiles.number_bits)?; // The tile whose statistics are kept
+                let kept = r.bits(tiles.number_bits)? as usize;
+                if kept >= tiles.count() {
+                    return Err(DecodeError::Invalid("a tile does not exist"));
+                }
+                tiles.kept = Some(kept);
             }
             tiles.size_bytes = r.bits(2)? as usize + 1;
         }

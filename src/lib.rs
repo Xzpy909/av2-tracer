@@ -38,13 +38,16 @@ mod filter;
 mod frame;
 mod grid;
 mod header;
+mod motion;
 mod obu;
+mod output;
 mod predict;
 mod stream;
 mod symbol;
 mod tables;
 mod tile;
 mod transform;
+mod warp;
 
 pub use decoder::{read_info, Decoder};
 pub use error::DecodeError;

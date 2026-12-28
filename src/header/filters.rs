@@ -1,6 +1,7 @@
 //! The settings of the filters that run after all tiles are decoded.
 
 use super::multi::MultiFrameHeader;
+use super::references::Slot;
 use super::sequence::{Choice, SequenceHeader};
 use super::tiles::TileInfo;
 use crate::bits::BitReader;
@@ -16,6 +17,8 @@ pub(crate) struct Filters {
     /// What to add to the quantizer index for the strength of the deblocking filter: at vertical
     /// and horizontal edges in luma, then in U and in V.
     pub deblocking: [Option<i32>; 4],
+    /// Whether to deblock between parts of a block that have different vectors.
+    pub deblocks_parts: bool,
     pub guided: Option<GuidedFilter>,
     pub cdef: Option<Cdef>,
     /// For each plane.
@@ -96,25 +99,41 @@ pub(crate) struct SampleOffsets {
     pub bands_log2: u32,
     /// What to add, by band and by how the two neighbors differ.
     pub offsets: Vec<[[i8; 3]; 3]>,
+    /// The number of the reference that says where to use the offsets, if tiles do not.
+    pub units_from: Option<usize>,
+}
+
+/// What the settings of filters depend on.
+pub(crate) struct FilterContext<'a> {
+    pub sequence: &'a SequenceHeader,
+    pub multi: Option<&'a MultiFrameHeader>,
+    pub superblock_size: usize,
+    pub tiles: &'a TileInfo,
+    pub base_index: usize,
+    pub is_inter: bool,
+    /// The references whose settings can be used again.
+    pub references: &'a [&'a Slot],
 }
 
 impl Filters {
-    pub fn parse(
-        r: &mut BitReader,
-        sequence: &SequenceHeader,
-        multi: Option<&MultiFrameHeader>,
-        superblock_size: usize,
-        tiles: &TileInfo,
-        base_index: usize,
-    ) -> Result<Self> {
+    pub fn parse(r: &mut BitReader, context: &FilterContext) -> Result<Self> {
+        let FilterContext { sequence, multi, superblock_size, tiles, .. } = *context;
+        let deblocks_parts = context.is_inter && sequence.motion.deblocks_parts && r.flag()?;
         let deblocking = parse_deblocking(r, sequence, multi)?;
         let guided = GuidedFilter::parse(r, sequence, superblock_size, tiles)?;
         let cdef = Cdef::parse(r, sequence)?;
-        let restoration = parse_restoration(r, sequence, superblock_size, base_index)?;
+        let restoration = parse_restoration(r, context)?;
         check_units(&restoration, sequence, tiles)?;
-        let (offset_unit_log2, sample_offsets) =
-            parse_sample_offsets(r, sequence, superblock_size, tiles)?;
-        Ok(Filters { deblocking, guided, cdef, restoration, sample_offsets, offset_unit_log2 })
+        let (offset_unit_log2, sample_offsets) = parse_sample_offsets(r, context)?;
+        Ok(Filters {
+            deblocking,
+            deblocks_parts,
+            guided,
+            cdef,
+            restoration,
+            sample_offsets,
+            offset_unit_log2,
+        })
     }
 }
 
@@ -213,10 +232,10 @@ impl Cdef {
 
 fn parse_restoration(
     r: &mut BitReader,
-    sequence: &SequenceHeader,
-    superblock_size: usize,
-    base_index: usize,
+    context: &FilterContext,
 ) -> Result<[Option<Restoration>; 3]> {
+    const COUNTS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+    let FilterContext { sequence, superblock_size, references, .. } = *context;
     let mut planes = [None, None, None];
     if !sequence.filters.restoration {
         return Ok(planes);
@@ -224,6 +243,7 @@ fn parse_restoration(
     let layout = sequence.info.layout;
     let mut has_frame_filters = [false; 3];
     let mut classes = 0;
+    let mut known_filters = [const { None }; 3];
     for plane in 0..layout.planes() {
         let allowed = sequence.filters.restoration_kinds[usize::from(plane > 0)];
         let kinds = [
@@ -237,8 +257,16 @@ fn parse_restoration(
         };
         let kind = kinds[choice];
         has_frame_filters[plane] = kind != RestorationKind::Classified && r.flag()?;
-        if has_frame_filters[plane] && plane == 0 {
-            classes = r.bits(3)? as usize;
+        if has_frame_filters[plane] {
+            if !references.is_empty() && r.flag()? {
+                let slot = read_reference(r, references)?;
+                known_filters[plane] = frame_filters(slot, plane).next().cloned();
+                if known_filters[plane].is_none() {
+                    return Err(DecodeError::Invalid("a reference has no filters"));
+                }
+            } else if plane == 0 {
+                classes = r.bits(3)? as usize;
+            }
         }
         planes[plane] = Some(Restoration { kind, unit_size: 0, frame_filters: None });
     }
@@ -263,21 +291,44 @@ fn parse_restoration(
     let chroma_size = read_size(planes[1].is_some() || planes[2].is_some())?;
     let sizes = [luma_size, chroma_size >> shift_x.max(shift_y)];
 
-    let set = filter_set(base_index);
+    let set = filter_set(context.base_index);
     for (plane, restoration) in planes.iter_mut().enumerate() {
         let Some(restoration) = restoration else { continue };
         restoration.unit_size = sizes[usize::from(plane > 0)];
         if has_frame_filters[plane] {
-            const COUNTS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
-            let (count, choices) = if plane == 0 { (COUNTS[classes], classes) } else { (1, 0) };
-            let has_known = sequence.filters.restoration_kinds[0][0];
-            restoration.frame_filters = Some(FrameFilters {
-                filters: parse_frame_filters(r, plane > 0, count, has_known)?,
-                choices: &MERGED_CLASSES[set][choices],
-            });
+            let filters = match known_filters[plane].take() {
+                Some(filters) => filters,
+                None => {
+                    let count = if plane == 0 { COUNTS[classes] } else { 1 };
+                    let has_known = sequence.filters.restoration_kinds[0][0];
+                    let with_order = references.iter().filter(|slot| slot.order.is_some());
+                    let earlier = with_order.flat_map(|slot| frame_filters(slot, plane));
+                    let earlier: Vec<_> = earlier.flatten().copied().collect();
+                    parse_frame_filters(r, plane > 0, count, earlier, has_known)?
+                }
+            };
+            let choice = COUNTS.iter().position(|&count| count == filters.len()).unwrap_or(0);
+            restoration.frame_filters =
+                Some(FrameFilters { filters, choices: &MERGED_CLASSES[set][choice] });
         }
     }
     Ok(planes)
+}
+
+/// Reads the number of one of the references.
+fn read_reference<'a>(r: &mut BitReader, references: &[&'a Slot]) -> Result<&'a Slot> {
+    let bits = references.len().next_power_of_two().ilog2();
+    let index = r.bits(bits)? as usize;
+    references.get(index).copied().ok_or(DecodeError::Invalid("a reference does not exist"))
+}
+
+/// The filters that a reference used for a plane. Color planes can use those of the other one.
+fn frame_filters(slot: &Slot, plane: usize) -> impl Iterator<Item = &Vec<WienerFilter>> {
+    let planes = [Some(plane), (plane > 0).then(|| 3 - plane)];
+    let restoration = &slot.frame.filters.restoration;
+    let filters =
+        |plane: usize| Some(&restoration[plane].as_ref()?.frame_filters.as_ref()?.filters);
+    planes.into_iter().flatten().filter_map(filters)
 }
 
 /// Checks that units do not reach over the end of a tile, and are not lower than the rows that
@@ -357,23 +408,54 @@ fn parse_frame_filters(
     r: &mut BitReader,
     is_chroma: bool,
     count: usize,
+    mut earlier: Vec<WienerFilter>,
     has_known: bool,
 ) -> Result<Vec<WienerFilter>> {
+    const TOTAL: usize = 64;
+    let max_earlier = match (has_known, is_chroma) {
+        (true, true) => TOTAL - count,
+        (true, false) => TOTAL - count - 16,
+        (false, _) => 16 - count,
+    };
+    earlier.truncate(max_earlier);
     // Filters from three groups: those of this frame, of earlier frames, and the known ones.
-    let known = if is_chroma || !has_known { 0 } else { 64 - count };
+    let known = if is_chroma || !has_known { 0 } else { TOTAL - count - earlier.len() };
+    let starts = [0, count, count + earlier.len()];
+    let most = |counts: [usize; 3]| {
+        let second = usize::from(counts[1] > counts[0]);
+        if counts[2] > counts[second] {
+            2
+        } else {
+            second
+        }
+    };
     let mut references = Vec::new();
-    let mut hits = [0; 2];
+    let mut hits = [0; 3];
     for i in 0..count {
-        // Without earlier frames, there are only two groups.
-        let guess = if i == 0 { known > 1 } else { hits[1] > hits[0] };
-        let is_known = if known > 0 { r.flag()? != guess } else { false };
-        let (start, group) = if is_known { (count, known) } else { (0, i + 1) };
-        let mut reference = start;
-        if group > 1 {
-            reference += r.near(group as i32, group as i32 / 2, 4)? as usize;
+        let sizes = [i + 1, earlier.len(), known];
+        let guess = match i {
+            0 if earlier.len() > 2 => 1,
+            0 => most(sizes),
+            _ => most(hits),
+        };
+        let mut others = (0..3).filter(|&group| group != guess && sizes[group] > 0);
+        let group = match (others.next(), others.next()) {
+            (Some(first), Some(second)) if r.flag()? => {
+                if r.flag()? {
+                    second
+                } else {
+                    first
+                }
+            }
+            (Some(first), None) if r.flag()? => first,
+            _ => guess,
+        };
+        let mut reference = starts[group];
+        if sizes[group] > 1 {
+            reference += r.near(sizes[group] as i32, sizes[group] as i32 / 2, 4)? as usize;
         }
         references.push(reference);
-        hits[usize::from(is_known)] += 1;
+        hits[group] += 1;
     }
     let mut is_merged = Vec::new();
     for _ in 0..count {
@@ -384,8 +466,11 @@ fn parse_frame_filters(
     for (reference, is_merged) in references.into_iter().zip(is_merged) {
         let mut filter = match reference.checked_sub(1) {
             None => [0; 18],
-            Some(earlier) if reference < count => filters[earlier],
-            Some(_) => known_filter(reference - count),
+            Some(last) if reference < count => filters[last],
+            Some(_) => match earlier.get(reference - count) {
+                Some(filter) => *filter,
+                None => known_filter(reference - count - earlier.len()),
+            },
         };
         if !is_merged {
             let mut length = 0;
@@ -435,10 +520,9 @@ type AllSampleOffsets = [Option<SampleOffsets>; 3];
 
 fn parse_sample_offsets(
     r: &mut BitReader,
-    sequence: &SequenceHeader,
-    superblock_size: usize,
-    tiles: &TileInfo,
+    context: &FilterContext,
 ) -> Result<(usize, AllSampleOffsets)> {
+    let FilterContext { sequence, superblock_size, tiles, references, .. } = *context;
     let tools = &sequence.filters;
     let mut planes = [None, None, None];
     if !tools.sample_offset {
@@ -451,10 +535,31 @@ fn parse_sample_offsets(
         (start_bits(tiles).trailing_zeros() as usize + 2).clamp(6, 8)
     };
     if sequence.single_picture || r.flag()? {
-        for plane in &mut planes[..sequence.info.layout.planes()] {
-            if r.flag()? {
-                *plane = Some(SampleOffsets::parse(r)?);
+        for (i, plane) in planes[..sequence.info.layout.planes()].iter_mut().enumerate() {
+            if !r.flag()? {
+                continue;
             }
+            let (mut reuses_offsets, mut reuses_units) = (false, false);
+            if !references.is_empty() {
+                (reuses_offsets, reuses_units) = (r.flag()?, r.flag()?);
+            }
+            let mut known = None;
+            let mut units_from = None;
+            if reuses_offsets || reuses_units {
+                let bits = references.len().next_power_of_two().ilog2();
+                let index = r.bits(bits)? as usize;
+                let slot = references.get(index);
+                known = slot.and_then(|slot| slot.frame.filters.sample_offsets[i].as_ref());
+                if known.is_none() {
+                    return Err(DecodeError::Invalid("a reference has no sample offsets"));
+                }
+                units_from = reuses_units.then_some(index);
+            }
+            let offsets = match known.filter(|_| reuses_offsets) {
+                Some(known) => known.clone(),
+                None => SampleOffsets::parse(r)?,
+            };
+            *plane = Some(SampleOffsets { units_from, ..offsets });
         }
     }
     Ok((unit_log2, planes))
@@ -494,7 +599,15 @@ impl SampleOffsets {
                 }
             }
         }
-        Ok(SampleOffsets { band_only, threshold, direction, darker_only, bands_log2, offsets })
+        Ok(SampleOffsets {
+            band_only,
+            threshold,
+            direction,
+            darker_only,
+            bands_log2,
+            offsets,
+            units_from: None,
+        })
     }
 }
 
@@ -511,7 +624,8 @@ mod tests {
 
     #[test]
     fn frame_filter_without_coefficients() {
-        let merged = parse_frame_filters(&mut BitReader::new(&[0b1000_0000]), true, 1, false);
+        let r = &mut BitReader::new(&[0b1000_0000]);
+        let merged = parse_frame_filters(r, true, 1, Vec::new(), false);
         assert_eq!(merged.unwrap(), [[0; 18]]);
     }
 }

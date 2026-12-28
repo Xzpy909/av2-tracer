@@ -99,6 +99,13 @@ fn divisor(value: u64) -> (u64, u32) {
     (u64::from(FACTORS[index as usize]), log2 + 9)
 }
 
+/// About the quotient of two numbers, rounded to the nearest one.
+pub(crate) fn divide_by_table(value: i64, by: u64) -> i64 {
+    let (factor, shift) = divisor(by);
+    let size = (value.unsigned_abs() * factor + (1 << (shift - 1))) >> shift;
+    value.signum() * size as i64
+}
+
 fn divide(value: u64, by: u64) -> u64 {
     let (factor, shift) = divisor(by);
     (value * factor + (1 << (shift - 1))) >> shift
