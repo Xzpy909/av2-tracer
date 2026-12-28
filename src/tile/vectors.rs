@@ -1,11 +1,11 @@
 //! Reads the vectors that say where blocks come from.
 
-use super::{Block, Tile, Tree};
+use super::{Block, Coder, Tile, Tree};
 use crate::block::{reference, BlockSize, InterpolationFilter, Precision, Vector};
 use crate::cdf::VectorCdfs;
 use crate::header::BlockCopy;
 use crate::predict::{adapt_brightness, copy_block, Copy, Surroundings};
-use crate::symbol::SymbolDecoder;
+use crate::symbol::Symbols;
 
 /// How far vectors can go in any direction, in eighths of a sample.
 const MAX_DISTANCE: i32 = 1 << 16;
@@ -55,7 +55,7 @@ impl Vector {
 
 /// Reads the size of a difference between two vectors, without the signs.
 fn read_difference(
-    symbols: &mut SymbolDecoder,
+    symbols: &mut impl Symbols,
     cdfs: &mut VectorCdfs,
     precision: Precision,
 ) -> Vector {
@@ -108,7 +108,7 @@ fn read_difference(
     Vector { y: (sum - x) as i32, x: x as i32 }.map(|value| value << precision.zero_bits())
 }
 
-impl Tile<'_> {
+impl<S: Coder> Tile<'_, S> {
     /// Reads from where a block is copied.
     pub(super) fn read_block_copy(&mut self, block: &mut Block, settings: BlockCopy) {
         block.motion.references = [reference::SAME_FRAME, reference::NONE];

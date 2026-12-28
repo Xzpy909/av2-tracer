@@ -42,6 +42,20 @@ pub struct ColorInfo {
     pub chroma_position: ChromaPosition,
 }
 
+impl ColorInfo {
+    /// The usual colors for images: sRGB, and the matrix of BT.601 with the full range of values.
+    pub const SRGB: ColorInfo = ColorInfo {
+        primaries: 1,
+        transfer: 13,
+        matrix: 6,
+        full_range: true,
+        chroma_position: ChromaPosition::Unknown,
+    };
+
+    /// Usual colors for HDR images: BT.2020 with PQ, and the full range of values.
+    pub const HDR: ColorInfo = ColorInfo { primaries: 9, transfer: 16, matrix: 9, ..Self::SRGB };
+}
+
 impl Default for ColorInfo {
     /// Nothing is known about the colors, and the samples do not use the full range.
     fn default() -> Self {

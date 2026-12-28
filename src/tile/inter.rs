@@ -2,7 +2,7 @@
 
 use super::candidates::{Choices, ModeContext};
 use super::vectors::Choice;
-use super::{Block, Tile};
+use super::{Block, Coder, Tile};
 use crate::block::{
     reference, BlockInfo, BlockMotion, BlockSize, InterpolationFilter, Mode, MotionKind,
     MotionMode, Precision, Vector, EQUAL_WEIGHT,
@@ -110,7 +110,7 @@ fn has_wedges(size: BlockSize) -> bool {
 
 const INTER_INTRA_MODES: [Mode; 4] = [Mode::Dc, Mode::Vertical, Mode::Horizontal, Mode::Smooth];
 
-impl Tile<'_> {
+impl<S: Coder> Tile<'_, S> {
     /// The blocks that contexts depend on. Without `with_above_superblock`, they are in the same
     /// row of superblocks.
     pub(super) fn all_near(&self, block: &Block, with_above_superblock: bool) -> AllNear {

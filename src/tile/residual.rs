@@ -3,7 +3,7 @@
 use super::coefficients::diagonal_order;
 use super::modes::ChromaFromLuma;
 use super::transforms::LINE_ANGLES;
-use super::{Accumulate, Block, ChromaBlock, Tile, Tree, TxPart};
+use super::{Accumulate, Block, ChromaBlock, Coder, Tile, Tree, TxPart};
 use crate::block::{wide_angle, BlockSize, Mode, TxClass, TxEdge, TxInfo, TxSize, TxType};
 use crate::header::{max_index, MATRIX_NONE};
 use crate::predict::{self, Around, Direction, FromLuma, LumaReference, Method};
@@ -22,7 +22,7 @@ struct Steps {
     predict: bool,
 }
 
-impl Tile<'_> {
+impl<S: Coder> Tile<'_, S> {
     /// Reads the coefficients of a block and computes its samples.
     pub(super) fn decode_samples(&mut self, block: &Block) {
         let is_large = block.size.width() > 64 || block.size.height() > 64;
@@ -87,32 +87,46 @@ impl Tile<'_> {
         if !self.has_rows_from(row) || !self.has_columns_from(column) {
             return;
         }
-        if block.info.has_motion() {
-            // The whole block was predicted at once.
+        if block.info.has_motion() || !S::HAS_SAMPLES {
+            // The whole block was predicted at once, or nobody needs it.
         } else if block.info.palette_size > 0 {
             self.predict_palette(part.size, (row, column), (inner_row, inner_column));
         } else {
-            let has_above = block.has_above || inner_row > 0;
-            let has_left = block.has_left || inner_column > 0;
-            let line = block.line;
-            let is_first_row = row % (self.header.superblock_size / 4) == 0;
-            let around = Around {
-                line,
-                line_above: if is_first_row { 0 } else { line },
-                ..self.around(0, (column, row), part.size, has_above, has_left, !part.after_first)
-            };
-            let method = self.luma_method(block, part.size);
-            let bit_depth = self.sequence.info.bit_depth;
-            let plane = &mut self.output.planes[0];
-            predict::predict(plane, &around, method, bit_depth, &mut self.prediction);
+            self.predict_luma(block, (inner_row, inner_column), part.size, part.after_first);
         }
+        S::set_coefficients(self, block, &[0], (column, row), part.size);
         self.read_coefficients(block, 0, (column, row), part.size);
-        if self.coefficients[0].count > 0 {
+        if self.coefficients[0].count > 0 && S::HAS_SAMPLES {
             self.scale_coefficients(block, 0, part.size);
             self.add_residual(block, 0, (column, row), part.size);
         }
         self.mark_decoded(0, (column, row), part.size);
         self.store_transform(block, 0, (inner_row, inner_column), part.size);
+    }
+
+    /// Predicts the samples of a luma transform from those around it. The place is relative to the
+    /// start of the block, in units of four samples.
+    pub fn predict_luma(
+        &mut self,
+        block: &Block,
+        inner: (usize, usize),
+        size: TxSize,
+        after_first: bool,
+    ) {
+        let (row, column) = (block.row + inner.0, block.column + inner.1);
+        let has_above = block.has_above || inner.0 > 0;
+        let has_left = block.has_left || inner.1 > 0;
+        let line = block.line;
+        let is_first_row = row % (self.header.superblock_size / 4) == 0;
+        let around = Around {
+            line,
+            line_above: if is_first_row { 0 } else { line },
+            ..self.around(0, (column, row), size, has_above, has_left, !after_first)
+        };
+        let method = self.luma_method(block, size);
+        let bit_depth = self.sequence.info.bit_depth;
+        let plane = &mut self.output.planes[0];
+        predict::predict(plane, &around, method, bit_depth, &mut self.prediction);
     }
 
     /// Decodes the color planes of a part of a block. The place and size are in units of four
@@ -156,6 +170,13 @@ impl Tile<'_> {
         if x >= frame.columns >> shift_x || y >= frame.rows >> shift_y {
             return;
         }
+        if steps.read && S::IS_ENCODER {
+            // The decoder predicts later, because it may have to wait for luma.
+            for &plane in planes.iter().filter(|_| S::HAS_SAMPLES && !block.info.has_motion()) {
+                self.predict_chroma(block, chroma, plane, (x, y), inner, size);
+            }
+            S::set_coefficients(self, block, planes, (x, y), size);
+        }
         if steps.read && planes.len() > 1 {
             for &plane in planes {
                 self.read_coefficients(block, plane, (x, y), size);
@@ -167,7 +188,7 @@ impl Tile<'_> {
             self.store_transform(block, 1, inner, size);
         }
         for &plane in planes {
-            if steps.predict && !block.info.has_motion() {
+            if steps.predict && !block.info.has_motion() && !S::IS_ENCODER {
                 self.predict_chroma(block, chroma, plane, (x, y), inner, size);
             }
             if steps.read && planes.len() == 1 {
@@ -175,7 +196,7 @@ impl Tile<'_> {
                 self.scale_coefficients(block, plane, size);
             }
             if steps.predict {
-                if self.coefficients[plane].count > 0 {
+                if self.coefficients[plane].count > 0 && S::HAS_SAMPLES {
                     self.add_residual(block, plane, (x, y), size);
                 }
                 self.mark_decoded(plane, (x, y), size);
@@ -327,7 +348,9 @@ impl Tile<'_> {
         }
     }
 
-    fn predict_chroma(
+    /// Predicts the samples of a transform in a color plane. The place is that in the plane, and
+    /// `inner` is relative to the start of the block.
+    pub fn predict_chroma(
         &mut self,
         block: &Block,
         chroma: &ChromaBlock,

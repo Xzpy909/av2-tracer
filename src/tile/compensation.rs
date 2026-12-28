@@ -1,7 +1,7 @@
 //! Predicts blocks from other frames.
 
 use super::inter::Blend;
-use super::{Block, Tile};
+use super::{Block, Coder, Tile};
 use crate::block::{
     reference, BlockMotion, BlockSize, InterpolationFilter, MotionKind, MotionMode, TxSize, Vector,
     EQUAL_WEIGHT,
@@ -122,7 +122,7 @@ struct Vectors {
     areas: Option<[Area; 2]>,
 }
 
-impl<'a> Tile<'a> {
+impl<'a, S: Coder> Tile<'a, S> {
     /// Predicts all planes of a block with references to other frames.
     pub(super) fn predict_inter(&mut self, block: &Block) {
         let header = self.header;

@@ -44,6 +44,42 @@ pub(crate) struct TileLayout {
     rows_log2: u32,
 }
 
+/// How many tiles there can be, as base two logarithms.
+struct TileCounts {
+    min_columns: u32,
+    max_columns: u32,
+    max_rows: u32,
+    /// The smallest number of all tiles together.
+    min: u32,
+    /// The largest width of a tile, in superblocks.
+    max_width: usize,
+}
+
+impl TileCounts {
+    /// `shift` is the size of superblocks as the base two logarithm in units of 4x4 luma samples.
+    fn new(columns: usize, rows: usize, shift: usize, limits: TileLimits) -> Result<Self> {
+        let (mut max_width, mut max_area) = (columns, columns * rows);
+        if limits.level != LEVEL_WITHOUT_LIMITS {
+            let (width_scale, area_scale) = limits.scales()?;
+            max_width = (width_scale * MAX_TILE_WIDTH) >> (shift + 4);
+            max_area = (area_scale * MAX_TILE_AREA) >> (2 * (shift + 2) + 2);
+        }
+        let min_columns = tile_log2(max_width, columns);
+        Ok(TileCounts {
+            min_columns,
+            max_columns: tile_log2(1, columns.min(MAX_TILES)),
+            max_rows: tile_log2(1, rows.min(MAX_TILES)),
+            min: min_columns.max(tile_log2(max_area, columns * rows)),
+            max_width,
+        })
+    }
+
+    /// The smallest number of rows for a number of columns.
+    fn min_rows(&self, columns: usize) -> u32 {
+        self.min.saturating_sub(tile_log2(1, columns))
+    }
+}
+
 /// The smallest `k` for which `size << k` is at least `target`.
 fn tile_log2(size: usize, target: usize) -> u32 {
     let mut k = 0;
@@ -72,18 +108,8 @@ impl TileLayout {
         let shift = superblock_size.ilog2() as usize - 2;
         let superblock_columns = width.div_ceil(1 << shift);
         let superblock_rows = height.div_ceil(1 << shift);
-        let (mut max_width, mut max_area) =
-            (superblock_columns, superblock_columns * superblock_rows);
-        if limits.level != LEVEL_WITHOUT_LIMITS {
-            let (width_scale, area_scale) = limits.scales()?;
-            max_width = (width_scale * MAX_TILE_WIDTH) >> (shift + 4);
-            max_area = (area_scale * MAX_TILE_AREA) >> (2 * (shift + 2) + 2);
-        }
-        let min_columns_log2 = tile_log2(max_width, superblock_columns);
-        let max_columns_log2 = tile_log2(1, superblock_columns.min(MAX_TILES));
-        let max_rows_log2 = tile_log2(1, superblock_rows.min(MAX_TILES));
+        let counts = TileCounts::new(superblock_columns, superblock_rows, shift, limits)?;
         let area = superblock_rows * superblock_columns;
-        let min_tiles_log2 = min_columns_log2.max(tile_log2(max_area, area));
 
         let mut layout = TileLayout {
             uniform: r.flag()?,
@@ -97,15 +123,15 @@ impl TileLayout {
         };
         if layout.uniform {
             layout.shift = uniform_size.ilog2() as usize - 2;
-            let log2 = read_increments(r, min_columns_log2, max_columns_log2)?;
+            let log2 = read_increments(r, counts.min_columns, counts.max_columns)?;
             layout.columns = equal_steps(log2, width, layout.shift);
-            let min = min_tiles_log2.saturating_sub(tile_log2(1, layout.columns.len()));
-            let log2 = read_increments(r, min, max_rows_log2)?;
+            let min = counts.min_rows(layout.columns.len());
+            let log2 = read_increments(r, min, counts.max_rows)?;
             layout.rows = equal_steps(log2, height, layout.shift);
         } else {
             let widest;
-            (layout.columns, widest) = read_steps(r, superblock_columns, max_width)?;
-            let max_area = if min_tiles_log2 > 0 { area >> (min_tiles_log2 + 1) } else { area };
+            (layout.columns, widest) = read_steps(r, superblock_columns, counts.max_width)?;
+            let max_area = if counts.min > 0 { area >> (counts.min + 1) } else { area };
             let max_height = (max_area / widest).max(1);
             (layout.rows, _) = read_steps(r, superblock_rows, max_height)?;
         }
@@ -179,6 +205,39 @@ impl TileInfo {
             size_bytes: 0,
             kept: Some(0),
         }
+    }
+
+    /// As few tiles of the same size as possible. Also tells whether there could be more columns
+    /// and rows, which the header then has to deny.
+    pub fn fewest(
+        size: (usize, usize),
+        superblock_size: usize,
+        limits: TileLimits,
+    ) -> Result<(Self, [bool; 2])> {
+        let (width, height) = (size_in_units(size.0), size_in_units(size.1));
+        let shift = superblock_size.ilog2() as usize - 2;
+        let (columns, rows) = (width.div_ceil(1 << shift), height.div_ceil(1 << shift));
+        let counts = TileCounts::new(columns, rows, shift, limits)?;
+        let starts = |log2: u32, size: usize| -> Vec<usize> {
+            let steps = equal_steps(log2, size, shift).into_iter();
+            steps.map(|step| step << shift).chain([size]).collect()
+        };
+        let column_starts = starts(counts.min_columns, width);
+        let min_rows = counts.min_rows(column_starts.len() - 1);
+        let row_starts = starts(min_rows, height);
+        if column_starts.len() > MAX_TILES + 1 || row_starts.len() > MAX_TILES + 1 {
+            return Err(DecodeError::Unsupported("a frame of this size"));
+        }
+        let mut tiles = TileInfo {
+            number_bits: tile_log2(1, column_starts.len() - 1) + tile_log2(1, row_starts.len() - 1),
+            column_starts,
+            row_starts,
+            size_bytes: 0,
+            kept: None,
+        };
+        tiles.size_bytes = if tiles.count() > 1 { 4 } else { 0 };
+        let could_be_more = [counts.min_columns < counts.max_columns, min_rows < counts.max_rows];
+        Ok((tiles, could_be_more))
     }
 
     pub fn parse(

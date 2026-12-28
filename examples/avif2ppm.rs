@@ -5,10 +5,16 @@
 //! of mixed. With `--animation`, all frames are written to files whose names are OUTPUT and a number,
 //! and their durations are shown.
 
+#[path = "shared/version.rs"]
+mod version;
+
 use av2_tracer::avif::{self, Animation, Image, Options, Pixels, Upsampling};
 use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if version::is_asked("avif2ppm") {
+        return Ok(());
+    }
     let mut options = Options::default();
     let mut arguments = std::env::args().skip(1).peekable();
     options.eight_bit = arguments.next_if_eq("--8-bits").is_some();

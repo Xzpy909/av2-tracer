@@ -14,6 +14,12 @@ impl<T: Copy> Grid<T> {
         Grid { data: vec![value; rows * columns], stride: columns }
     }
 
+    /// An array with these values, row after row.
+    pub fn from_data(columns: usize, data: Vec<T>) -> Self {
+        debug_assert_eq!(data.len() % columns, 0);
+        Grid { data, stride: columns }
+    }
+
     #[inline]
     fn index(&self, row: usize, column: usize) -> usize {
         row * self.stride + column

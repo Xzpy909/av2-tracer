@@ -1,12 +1,12 @@
 //! Blocks with only a few colors.
 
-use super::{Block, Tile};
+use super::{Block, Coder, Tile};
 use crate::error::{DecodeError, Result};
 
 /// The side of the largest block with a palette.
 const STRIDE: usize = 64;
 
-impl Tile<'_> {
+impl<S: Coder> Tile<'_, S> {
     /// Reads whether the block has a palette, and its colors.
     pub(super) fn read_palette(&mut self, block: &mut Block) {
         let cdfs = &mut self.cdfs.modes;

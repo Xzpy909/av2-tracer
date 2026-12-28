@@ -1,7 +1,9 @@
-//! An AV2 video and AVIF image decoder in pure Rust, with no dependencies and no unsafe code.
+//! An AV2 video and AVIF image decoder and encoder in pure Rust, with no dependencies and no unsafe
+//! code.
 //!
 //! [`Decoder`] takes the packets of a video and gives frames. For files that hold nothing but AV2,
-//! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets. The [`avif`] module decodes images.
+//! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets. [`Encoder`] makes packets, and
+//! [`IvfWriter`] puts them into a file. The [`avif`] module decodes and encodes images.
 //!
 //! ```
 //! use av2_tracer::{DecodeError, Decoder, StreamReader};
@@ -36,6 +38,7 @@ mod bits;
 mod block;
 mod cdf;
 mod decoder;
+mod encode;
 mod error;
 mod filter;
 mod frame;
@@ -56,7 +59,8 @@ mod transform;
 mod warp;
 
 pub use decoder::{read_info, Decoder};
-pub use error::DecodeError;
+pub use encode::{EncodedFrame, Encoder, EncoderSettings, Packet, Progress};
+pub use error::{DecodeError, EncodeError};
 pub use frame::{Frame, Plane};
 pub use header::{ChromaLayout, ChromaPosition, ColorInfo, StreamInfo};
-pub use stream::StreamReader;
+pub use stream::{IvfWriter, StreamReader};

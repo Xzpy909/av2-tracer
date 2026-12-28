@@ -13,10 +13,14 @@
 use super::boxes::{Kind, Reader};
 use crate::error::{DecodeError, Result};
 use crate::frame::Frame;
+use crate::header::{ChromaLayout, ChromaPosition, ColorInfo, StreamInfo};
 use crate::obu::{read_obu, ObuKind};
 
 /// The type of an item that is an image.
 pub(super) const IMAGE: Kind = *b"av02";
+
+/// libavif writes this number into the first box of files with AV2. With AV1 it is zero.
+pub(super) const FORMAT_VERSION: u32 = 2;
 
 /// Whether frames with this type of description are AV2. The second one is for videos whose
 /// headers can change.
@@ -50,6 +54,24 @@ impl<'a> Av2Config<'a> {
         }
         Ok(Av2Config { obus: &obus[..obus.len() - rest.len()] })
     }
+}
+
+/// The content of the `av2C` box for an image, with the same fields as for AV1.
+pub(super) fn config(info: &StreamInfo, color: &ColorInfo) -> [u8; 4] {
+    let is_monochrome = info.layout == ChromaLayout::Monochrome;
+    let (shift_x, shift_y) = if is_monochrome { (1, 1) } else { info.layout.shifts() };
+    let position = match color.chroma_position {
+        ChromaPosition::Left => 1,
+        ChromaPosition::TopLeft => 2,
+        _ => 0,
+    };
+    let format = u8::from(info.high_tier) << 7
+        | u8::from(info.bit_depth > 8) << 6
+        | u8::from(is_monochrome) << 4
+        | (shift_x as u8) << 3
+        | (shift_y as u8) << 2
+        | position;
+    [0x81, info.profile << 5 | info.level, format, 0]
 }
 
 /// Whether the data can be decoded without the headers from another place.

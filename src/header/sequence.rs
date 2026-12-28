@@ -472,10 +472,18 @@ fn skip_timing(r: &mut BitReader) -> Result<()> {
 }
 
 impl Layers {
+    /// A video with nothing but one version of each frame.
+    pub fn single() -> Self {
+        Layers {
+            highest: Layer::default(),
+            versions: std::array::from_fn(|version| u8::MAX >> (7 - version)),
+            levels: [[1, 3, 7, 15]; 8],
+        }
+    }
+
     fn parse(r: &mut BitReader, highest: Layer) -> Result<Self> {
         // Layers can use all those below, unless there is a list.
-        let mut versions = std::array::from_fn(|version| u8::MAX >> (7 - version));
-        let mut levels = [[1, 3, 7, 15]; 8];
+        let Layers { mut versions, mut levels, .. } = Layers::single();
         if highest.version > 0 && r.flag()? {
             for (count, known) in (2..).zip(&mut versions[1..=highest.version.into()]) {
                 *known = r.small(count)?;
