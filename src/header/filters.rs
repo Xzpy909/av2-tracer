@@ -540,7 +540,7 @@ fn parse_sample_offsets(
                 continue;
             }
             let (mut reuses_offsets, mut reuses_units) = (false, false);
-            if !references.is_empty() {
+            if context.is_inter {
                 (reuses_offsets, reuses_units) = (r.flag()?, r.flag()?);
             }
             let mut known = None;

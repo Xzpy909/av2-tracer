@@ -20,7 +20,7 @@ pub(crate) use multi::MultiFrameHeader;
 pub(crate) use quant::{max_index, Quantization, MATRIX_NONE};
 pub(crate) use references::{can_scale, distance, Order, Slot, Slots, StoredFrame, MAX_REFERENCES};
 pub(crate) use segmentation::{Segment, Segmentation};
-pub(crate) use sequence::{CandidateOrder, Choice, OpticalFlow, SequenceHeader};
+pub(crate) use sequence::{CandidateOrder, Choice, Layers, OpticalFlow, SequenceHeader};
 pub use sequence::{ChromaLayout, StreamInfo};
 pub(crate) use tiles::{size_in_units, TileInfo, TileSettings};
 
@@ -176,17 +176,22 @@ fn parse_start<'a>(
 }
 
 impl ExistingFrame {
-    pub fn parse(r: &mut BitReader, known: &KnownHeaders, slots: &Slots) -> Result<Self> {
+    pub fn parse(
+        r: &mut BitReader,
+        known: &KnownHeaders,
+        slots: &Slots,
+    ) -> Result<(Arc<SequenceHeader>, Self)> {
         let (sequence, _) = parse_start(r, ObuKind::ExistingFrame, known)?;
         let fields = &sequence.fields;
         let slot = r.bits(fields.slot_bits())? as usize;
         let mut order = None;
         if !r.flag()? {
             let low = r.bits(fields.order_hint_bits)? as i32;
+            let slots = slots.in_reach(&sequence.layers);
             order = Some(slots.whole_order(low, fields.order_hint_bits));
         }
         let grain = Grain::parse(r, sequence, &known.grain_models)?;
-        Ok(ExistingFrame { slot, order, grain })
+        Ok((sequence.clone(), ExistingFrame { slot, order, grain }))
     }
 }
 
@@ -202,8 +207,15 @@ impl FrameHeader {
         let grain_models = &known.grain_models;
         let is_switch = matches!(kind, ObuKind::Switch | ObuKind::RandomAccess);
         let hides_references = is_switch && !sequence.single_picture && r.flag()?;
-        let hidden = hides_references.then(|| slots.without_order());
-        let slots = hidden.as_ref().unwrap_or(slots);
+        let layers = &sequence.layers;
+        if !layers.contains(slots.layer) {
+            return Err(DecodeError::Invalid("a frame is of an unknown layer"));
+        }
+        let mut slots = slots.in_reach(layers);
+        if hides_references {
+            slots = slots.without_order(layers);
+        }
+        let slots = &slots;
         let parser = Parser { obu: kind, sequence, multi, grain_models, slots, hides_references };
         let header = match kind {
             ObuKind::Bridge => parser.parse_bridge(r)?,
@@ -397,10 +409,10 @@ impl Parser<'_> {
     fn parse_refreshes(&self, r: &mut BitReader, kind: FrameKind, kept_ids: &[u32]) -> Result<u32> {
         let fields = &self.sequence.fields;
         let all = u32::MAX >> (32 - fields.references);
-        if self.obu == ObuKind::ClosedLoopKey && !self.sequence.has_layers {
+        if self.obu == ObuKind::ClosedLoopKey && !self.sequence.layers.has_versions() {
             return Ok(all);
         }
-        if self.obu == ObuKind::RandomAccess && !self.sequence.has_layers {
+        if self.obu == ObuKind::RandomAccess && !self.sequence.layers.has_versions() {
             // All frames that were not listed are lost.
             let is_kept = |index: usize| {
                 let slot = self.slots.slots[index].as_ref();

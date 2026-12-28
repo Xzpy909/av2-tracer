@@ -19,15 +19,30 @@ pub(crate) struct Picture {
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub(crate) picture: Arc<Picture>,
+    pub(crate) version: u8,
+    pub(crate) stream: u8,
 }
 
 impl Frame {
-    pub(crate) fn new(picture: &Arc<Picture>, grain: Option<&Grain>) -> Self {
+    pub(crate) fn new(picture: &Arc<Picture>, grain: Option<&Grain>, version: u8) -> Self {
         let picture = match grain {
             Some(grain) => Arc::new(add_grain(picture, grain)),
             None => picture.clone(),
         };
-        Frame { picture }
+        Frame { picture, version, stream: 0 }
+    }
+
+    /// Which version of the picture this is, if the video has several. They come one after the
+    /// other, and the ones with higher numbers are usually larger or better. The number is
+    /// `obu_mlayer_id` in the specification.
+    pub fn layer(&self) -> u8 {
+        self.version
+    }
+
+    /// Which video the frame belongs to, if there are several in the same stream. The number is
+    /// `obu_xlayer_id` in the specification.
+    pub fn stream(&self) -> u8 {
+        self.stream
     }
 
     /// The width in samples of the first plane.

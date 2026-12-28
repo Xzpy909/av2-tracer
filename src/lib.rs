@@ -1,7 +1,5 @@
 //! An AV2 video decoder in pure Rust, with no dependencies and no unsafe code.
 //!
-//! This is work in progress: videos with several layers are missing.
-//!
 //! [`Decoder`] takes the packets of a video and gives frames. For files that hold nothing but AV2,
 //! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets.
 //!
@@ -49,6 +47,7 @@ mod obu;
 mod output;
 mod predict;
 mod stream;
+mod stream_decoder;
 mod symbol;
 mod tables;
 mod tile;

@@ -5,11 +5,11 @@ use crate::header::{Slot, Slots};
 use std::sync::Arc;
 
 impl Slots {
-    /// The frames that are still to be shown, as their orders and slots.
-    fn waiting(&self) -> impl Iterator<Item = (i32, usize)> + '_ {
+    /// The frames that are still to be shown, as their places and slots.
+    fn waiting(&self) -> impl Iterator<Item = (i64, usize)> + '_ {
         self.slots.iter().enumerate().filter_map(|(i, slot)| {
             let slot = slot.as_ref().filter(|slot| slot.is_waiting)?;
-            Some((slot.order?, i))
+            slot.order.map(|_| (slot.place, i))
         })
     }
 
@@ -23,25 +23,25 @@ impl Slots {
         for slot in self.slots.iter_mut().flatten() {
             slot.is_waiting &= !Arc::ptr_eq(&slot.frame, &frame);
         }
-        shown.push(Frame::new(&frame.picture, grain.as_ref()));
+        shown.push(Frame::new(&frame.picture, grain.as_ref(), frame.layer.version));
     }
 
-    /// Shows all waiting frames that come before `order`, or simply all of them.
-    pub fn show_before(&mut self, order: Option<i32>, shown: &mut Vec<Frame>) {
+    /// Shows all waiting frames that come before a place, or simply all of them.
+    pub fn show_before(&mut self, place: Option<i64>, shown: &mut Vec<Frame>) {
         while let Some((first, index)) = self.waiting().min() {
-            if order.is_some_and(|order| first >= order) {
+            if place.is_some_and(|place| first >= place) {
                 break;
             }
             self.show(index, shown);
         }
     }
 
-    /// Shows the waiting frames that directly follow `order`.
-    pub fn show_after(&mut self, order: i32, shown: &mut Vec<Frame>) {
-        for next in (order.saturating_add(1)..).take(Self::COUNT) {
+    /// Shows the waiting frames that directly follow a place.
+    pub fn show_after(&mut self, place: i64, shown: &mut Vec<Frame>) {
+        for next in (place + 1..).take(Self::COUNT) {
             let found = shown.len();
             loop {
-                let index = self.waiting().find(|&(order, _)| order == next).map(|(_, i)| i);
+                let index = self.waiting().find(|&(place, _)| place == next).map(|(_, i)| i);
                 let Some(index) = index else { break };
                 self.show(index, shown);
             }
@@ -53,9 +53,12 @@ impl Slots {
 
     /// Shows the frame of a slot, and the waiting ones around it.
     pub fn show_with_others(&mut self, index: usize, shown: &mut Vec<Frame>) {
-        let Some(order) = self.slots[index].as_ref().and_then(|slot| slot.order) else { return };
-        self.show_before(Some(order), shown);
+        let Some(slot) = self.slots[index].as_ref().filter(|slot| slot.order.is_some()) else {
+            return;
+        };
+        let place = slot.place;
+        self.show_before(Some(place), shown);
         self.show(index, shown);
-        self.show_after(order, shown);
+        self.show_after(place, shown);
     }
 }

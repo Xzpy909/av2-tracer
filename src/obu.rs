@@ -31,13 +31,22 @@ pub(crate) enum ObuKind {
     Other,
 }
 
+/// The part of a video that an OBU belongs to. Lower layers can be decoded without higher ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Layer {
+    /// The number of the version, if there are several of each picture.
+    pub version: u8,
+    /// Frames with a higher temporal level can be left out for a lower frame rate.
+    pub level: u8,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Obu<'a> {
     pub kind: ObuKind,
     /// Whether the frame comes after the next open key frame, but is shown before it.
     pub is_leading: bool,
-    /// The number of the version of the frame, if there are several, and that of the video.
-    pub layer: u8,
+    pub layer: Layer,
+    /// Which of several videos the OBU belongs to.
     pub stream: u8,
     pub payload: &'a [u8],
 }
@@ -75,7 +84,8 @@ pub(crate) fn read_obu(data: &[u8]) -> Result<(Obu<'_>, &[u8])> {
             None => return Err(DecodeError::Invalid("an OBU header is missing")),
         };
     }
-    Ok((Obu { kind, is_leading, layer: layers >> 5, stream: layers & 31, payload }, rest))
+    let layer = Layer { version: layers >> 5, level: header & 3 };
+    Ok((Obu { kind, is_leading, layer, stream: layers & 31, payload }, rest))
 }
 
 #[cfg(test)]
@@ -89,9 +99,10 @@ mod tests {
         assert!(obu.payload.is_empty());
         assert_eq!(rest, [0x0a]);
 
-        let (obu, rest) = read_obu(&[5, 0x90, 0b0100_0011, 1, 2, 3]).unwrap();
+        let (obu, rest) = read_obu(&[5, 0x92, 0b0100_0011, 1, 2, 3]).unwrap();
         assert_eq!(obu.kind, ObuKind::ClosedLoopKey);
-        assert_eq!((obu.layer, obu.stream), (2, 3));
+        assert_eq!(obu.layer, Layer { version: 2, level: 2 });
+        assert_eq!(obu.stream, 3);
         assert_eq!(obu.payload, [1, 2, 3]);
         assert!(rest.is_empty());
     }
