@@ -1,6 +1,6 @@
 //! Earlier frames, and how frames choose the ones that they use.
 
-use super::{Filters, FrameKind, FrameSize};
+use super::{Filters, FrameKind, FrameSize, Grain};
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::frame::Picture;
@@ -61,6 +61,8 @@ pub(crate) struct Slot {
     pub order: Order,
     /// Whether the frame is shown when its time has come.
     pub is_waiting: bool,
+    /// The film grain to show the frame with.
+    pub grain: Option<Grain>,
 }
 
 /// The earlier frames that are still there.

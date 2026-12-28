@@ -2,6 +2,7 @@
 
 pub(crate) mod coeff_cdfs;
 pub(crate) mod filters;
+pub(crate) mod grain;
 pub(crate) mod guided;
 pub(crate) mod intra;
 pub(crate) mod mode_cdfs;

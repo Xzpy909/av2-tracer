@@ -1,6 +1,7 @@
 //! Headers of the video and of frames.
 
 mod filters;
+mod grain;
 mod inter;
 mod multi;
 mod quant;
@@ -13,6 +14,7 @@ pub(crate) use filters::{
     coefficient_count, filter_set, has_coefficient, FilterContext, Filters, GuidedFilter,
     Restoration, RestorationKind, WienerFilter, WIENER_RANGES,
 };
+pub(crate) use grain::{parse_models, Grain, GrainModel, GrainModels, PlaneGrain};
 pub(crate) use inter::InterHeader;
 pub(crate) use multi::MultiFrameHeader;
 pub(crate) use quant::{max_index, Quantization, MATRIX_NONE};
@@ -115,14 +117,17 @@ pub(crate) struct FrameHeader {
     pub select_transform_size: bool,
     /// Which transform types to leave out.
     pub reduced_transforms: u8,
+    /// The film grain to show the frame with.
+    pub grain: Option<Grain>,
 }
 
 /// An order to show an earlier frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExistingFrame {
     pub slot: usize,
     /// The new place in the order of frames, if it changes.
     pub order: Option<i32>,
+    pub grain: Option<Grain>,
 }
 
 /// The headers sent before a frame.
@@ -130,6 +135,7 @@ pub(crate) struct ExistingFrame {
 pub(crate) struct KnownHeaders {
     pub sequences: Vec<Arc<SequenceHeader>>,
     pub multi: Vec<MultiFrameHeader>,
+    pub grain_models: GrainModels,
 }
 
 impl KnownHeaders {
@@ -177,10 +183,8 @@ impl ExistingFrame {
             let low = r.bits(fields.order_hint_bits)? as i32;
             order = Some(slots.whole_order(low, fields.order_hint_bits));
         }
-        if sequence.info.film_grain && r.flag()? {
-            return Err(DecodeError::Unsupported("film grain"));
-        }
-        Ok(ExistingFrame { slot, order })
+        let grain = Grain::parse(r, sequence, &known.grain_models)?;
+        Ok(ExistingFrame { slot, order, grain })
     }
 }
 
@@ -193,7 +197,8 @@ impl FrameHeader {
         slots: &Slots,
     ) -> Result<(Arc<SequenceHeader>, Self)> {
         let (sequence, multi) = parse_start(r, known)?;
-        let parser = Parser { obu: kind, sequence, multi, slots };
+        let grain_models = &known.grain_models;
+        let parser = Parser { obu: kind, sequence, multi, grain_models, slots };
         Ok((sequence.clone(), parser.parse(r)?))
     }
 
@@ -213,6 +218,7 @@ struct Parser<'a> {
     obu: ObuKind,
     sequence: &'a SequenceHeader,
     multi: Option<&'a MultiFrameHeader>,
+    grain_models: &'a GrainModels,
     slots: &'a Slots,
 }
 
@@ -317,6 +323,7 @@ impl Parser<'_> {
             deblocks_interpolation: false,
             select_transform_size: false,
             reduced_transforms: 0,
+            grain: None,
         };
         if header.has_no_blocks() {
             self.parse_without_blocks(r, &mut header, origin)?;
@@ -325,6 +332,9 @@ impl Parser<'_> {
         }
         if let Some(inter) = header.inter.as_mut().filter(|_| !keeps_cdfs) {
             (inter.origins.cdfs, inter.origins.blended_cdfs) = (None, None);
+        }
+        if is_shown_now || is_shown_later {
+            header.grain = Grain::parse(r, sequence, self.grain_models)?;
         }
         Ok(header)
     }
@@ -430,7 +440,7 @@ impl Parser<'_> {
         let base_index = header.quantization.base_index;
         inter.choose_origins(header.kind, header.order, base_index, self.slots, origin)?;
         inter.origins.blended_cdfs = None;
-        self.parse_film_grain(r, header)
+        Ok(())
     }
 
     fn tile_settings(&self, is_empty: bool) -> TileSettings<'_> {
@@ -526,15 +536,6 @@ impl Parser<'_> {
         header.reduced_transforms = r.small(2)?;
         if let Some(inter) = header.inter.as_mut().filter(|_| sequence.motion.global_motion) {
             inter.parse_global_motion(r, header.kind, self.slots)?;
-        }
-        self.parse_film_grain(r, header)
-    }
-
-    fn parse_film_grain(&self, r: &mut BitReader, header: &FrameHeader) -> Result<()> {
-        let is_shown = header.is_shown_now || header.is_shown_later;
-        let sequence = self.sequence;
-        if sequence.info.film_grain && is_shown && (sequence.single_picture || r.flag()?) {
-            return Err(DecodeError::Unsupported("film grain"));
         }
         Ok(())
     }

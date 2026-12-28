@@ -8,8 +8,8 @@ use crate::filter::filter_frame;
 use crate::frame::{Frame, Picture};
 use crate::grid::Grid;
 use crate::header::{
-    ExistingFrame, FrameHeader, FrameKind, InterHeader, KnownHeaders, MultiFrameHeader,
-    SequenceHeader, Slot, Slots, StoredFrame, StreamInfo,
+    parse_models, ExistingFrame, FrameHeader, FrameKind, InterHeader, KnownHeaders,
+    MultiFrameHeader, SequenceHeader, Slot, Slots, StoredFrame, StreamInfo,
 };
 use crate::motion::{self, MotionField, SavedVectors};
 use crate::obu::{read_obu, Obu, ObuKind};
@@ -135,6 +135,7 @@ impl Decoder {
             ObuKind::MultiFrameHeader => {
                 self.headers.add_multi(MultiFrameHeader::parse(obu.payload)?);
             }
+            ObuKind::FilmGrain => parse_models(obu.payload, &mut self.headers.grain_models)?,
             ObuKind::QuantizationMatrix => self.has_own_matrices = true,
             ObuKind::ClosedLoopKey
             | ObuKind::OpenLoopKey
@@ -191,8 +192,13 @@ impl Decoder {
         }
         match existing.order {
             // The frame is shown again later, if it is still waiting.
-            Some(order) => self.show_now(Frame { picture: slot.frame.picture.clone() }, order),
-            None => self.slots.show_with_others(existing.slot, &mut self.shown),
+            Some(order) => {
+                self.show_now(Frame::new(&slot.frame.picture, existing.grain.as_ref()), order);
+            }
+            None => {
+                self.slots.slots[existing.slot] = Some(Slot { grain: existing.grain, ..slot });
+                self.slots.show_with_others(existing.slot, &mut self.shown);
+            }
         }
         Ok(())
     }
@@ -288,10 +294,11 @@ impl Decoder {
         let header = &current.header;
         let (refreshes, order) = (header.refreshes, header.order);
         let (is_shown_now, is_waiting) = (header.is_shown_now, header.is_shown_later);
+        let grain = header.grain.clone();
         let only_first = matches!(header.kind, FrameKind::Key | FrameKind::Switch);
         let frame = Arc::new(current.finish());
         let picture = frame.picture.clone();
-        let mut slot = Some(Slot { frame, order: Some(order), is_waiting });
+        let mut slot = Some(Slot { frame, order: Some(order), is_waiting, grain: grain.clone() });
         let mut previous: Option<usize> = None;
         for index in (0..Slots::COUNT).filter(|index| refreshes >> index & 1 == 1) {
             if self.slots.is_waiting(index) {
@@ -305,7 +312,7 @@ impl Decoder {
             previous = Some(index);
         }
         if is_shown_now {
-            self.show_now(Frame { picture }, order);
+            self.show_now(Frame::new(&picture, grain.as_ref()), order);
         }
         Ok(())
     }
