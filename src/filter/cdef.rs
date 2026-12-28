@@ -47,7 +47,13 @@ pub(super) fn filter(context: &Context, source: &[Grid<u16>], output: &mut [Grid
                         .iter()
                         .any(|(i, j)| context.is_lossless(plane, row + i, column + j))
                 };
-                if has_lossless(0) {
+                let is_skipped = !cdef.filters_skipped && {
+                    let blocks = &context.decoded.blocks;
+                    let skips = |row, columns| blocks.row(row, columns).iter().all(|b| b.skip);
+                    let columns = x / 4..x / 4 + 2;
+                    skips(y / 4, columns.clone()) && skips(y / 4 + 1, columns)
+                };
+                if has_lossless(0) || is_skipped {
                     continue;
                 }
                 let strength = &cdef.strengths[usize::from(choice)];

@@ -87,7 +87,9 @@ impl Tile<'_> {
         if !self.has_rows_from(row) || !self.has_columns_from(column) {
             return;
         }
-        if block.info.palette_size > 0 {
+        if block.info.vector.is_some() {
+            // The whole block was predicted at once.
+        } else if block.info.palette_size > 0 {
             self.predict_palette(part.size, (row, column), (inner_row, inner_column));
         } else {
             let has_above = block.has_above || inner_row > 0;
@@ -165,7 +167,7 @@ impl Tile<'_> {
             self.store_transform(1, (x, y), size);
         }
         for &plane in planes {
-            if steps.predict {
+            if steps.predict && block.info.vector.is_none() {
                 self.predict_chroma(block, chroma, plane, (x, y), inner, size);
             }
             if steps.read && planes.len() == 1 {
@@ -194,6 +196,10 @@ impl Tile<'_> {
             is_first_row: false,
             is_first_column: false,
             is_zero: self.coefficients[plane].count == 0,
+            kind: match self.coefficients[plane].count {
+                0 => TxType::DctDct,
+                _ => self.coefficients[plane].kind,
+            },
         };
         let transforms = &mut self.output.transforms[plane];
         for i in 0..size.rows() {
@@ -381,7 +387,7 @@ impl Tile<'_> {
         });
         let is_skip_coded = kind == TxType::Identity
             && self.sequence.transform.skip_coding
-            && block.info.skip_coding;
+            && (block.info.skip_coding || block.info.vector.is_some());
         let has_states = quantization.trellis
             && plane == 0
             && !block.lossless

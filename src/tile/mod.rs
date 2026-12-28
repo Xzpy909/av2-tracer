@@ -7,6 +7,7 @@ mod palette;
 mod partition;
 mod residual;
 mod transforms;
+mod vectors;
 
 use crate::block::{
     BlockInfo, BlockQuantizer, BlockSize, ChromaInfo, Mode, TxInfo, TxSize, TxType,
@@ -22,6 +23,7 @@ pub(crate) use filters::{count_units, FilterChoices, UnitFilter};
 use modes::ChromaFromLuma;
 use partition::PartitionState;
 use std::ops::Range;
+use vectors::VectorBank;
 
 /// The largest block, in units of four samples.
 const MAX_BLOCK_UNITS: usize = 32;
@@ -243,6 +245,7 @@ pub(crate) struct Tile<'a> {
     residual: Box<[i32; 32 * 32]>,
     /// The last filters for loop restoration in each plane.
     filter_banks: [FilterBank; 3],
+    vector_bank: VectorBank,
 }
 
 impl<'a> Tile<'a> {
@@ -284,6 +287,7 @@ impl<'a> Tile<'a> {
             prediction: Box::new([0; 64 * 64]),
             residual: Box::new([0; 32 * 32]),
             filter_banks: [false, true, true].map(FilterBank::new),
+            vector_bank: VectorBank::default(),
         }
     }
 
@@ -293,7 +297,9 @@ impl<'a> Tile<'a> {
         let planes = self.layout.planes();
         for row in self.rows.clone().step_by(step) {
             self.left.clear(row..(row + step).min(self.header.size.rows));
+            self.vector_bank = VectorBank::default();
             for column in self.columns.clone().step_by(step) {
+                self.vector_bank.start_superblock();
                 self.index_can_change = self.header.quantization.block_change_shift.is_some();
                 for plane in 0..planes {
                     let (x, y) = self.shifts(plane);
@@ -328,11 +334,20 @@ impl<'a> Tile<'a> {
         column < self.header.size.columns
     }
 
-    /// Up to two blocks at the edges of a block that is in the same row of superblocks, in the
+    /// Up to two blocks at the edges of a block that are in the same row of superblocks, in the
     /// order in which they matter for contexts.
     fn neighbors(&self, block: &Block) -> impl Iterator<Item = &BlockInfo> {
+        let is_first_row = block.row % (self.header.superblock_size / 4) == 0;
+        self.neighbors_with(block, block.has_above && !is_first_row)
+    }
+
+    /// Like `neighbors`, but the blocks can be in the row of superblocks above.
+    fn all_neighbors(&self, block: &Block) -> impl Iterator<Item = &BlockInfo> {
+        self.neighbors_with(block, block.has_above)
+    }
+
+    fn neighbors_with(&self, block: &Block, has_above: bool) -> impl Iterator<Item = &BlockInfo> {
         let (row, column) = (block.row, block.column);
-        let has_above = block.has_above && row % (self.header.superblock_size / 4) != 0;
         let last_row = row + block.size.rows() - 1;
         let last_column = column + block.size.columns() - 1;
         let positions = [
@@ -371,7 +386,14 @@ impl<'a> Tile<'a> {
             self.left.sizes[1][rows.clone()].fill(chroma.size);
             self.output.chroma.fill(rows, columns, info);
         }
+        if let Some(vector) = block.info.vector {
+            self.predict_copy(&block, vector);
+        }
         self.decode_samples(&block);
+        if self.sequence.motion.vector_bank && block.tree != Tree::Chroma {
+            let place = (block.row, block.column);
+            self.vector_bank.add(place, &block.info, self.header.superblock_size);
+        }
         Ok(())
     }
 

@@ -19,6 +19,9 @@ const FILTERS: [&str; 5] = [
     "--enable-restoration=0",
 ];
 
+const FORMATS: [&str; 6] =
+    ["yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le"];
+
 /// Encodes a generated video, and compares the frames of both decoders.
 fn compare(name: &str, format: &str, options: &[&str]) {
     let folder = env!("CARGO_TARGET_TMPDIR");
@@ -38,7 +41,6 @@ fn compare(name: &str, format: &str, options: &[&str]) {
         "--cpu-used=5",
         "--lag-in-frames=0",
         "--kf-max-dist=0",
-        "--enable-intrabc=0",
     ];
     let depth = ["--bit-depth=10", "--input-bit-depth=10"];
     let depth = if format.ends_with("10le") { &depth[..] } else { &[] };
@@ -59,10 +61,18 @@ fn compare(name: &str, format: &str, options: &[&str]) {
 #[test]
 #[ignore = "needs the reference software"]
 fn formats() {
-    let formats = ["yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le"];
-    for format in formats {
+    for format in FORMATS {
         compare("medium", format, &["--qp=110"]);
         compare("lossless", format, &["--lossless=1"]);
+    }
+}
+
+#[test]
+#[ignore = "needs the reference software"]
+fn screens() {
+    for format in FORMATS {
+        compare("screen", format, &["--qp=80", "--tune-content=screen"]);
+        compare("lossless-screen", format, &["--lossless=1", "--tune-content=screen"]);
     }
 }
 
@@ -73,7 +83,9 @@ fn tools() {
         ("best", &["--qp=20"]),
         ("worst", &["--qp=230"]),
         ("slow", &["--qp=100", "--cpu-used=1"]),
-        ("screen", &["--qp=80", "--tune-content=screen"]),
+        ("screen-slow", &["--qp=80", "--tune-content=screen", "--cpu-used=2"]),
+        ("screen-shared", &["--qp=80", "--tune-content=screen", "--enable-sdp=0"]),
+        ("screen-order", &["--qp=80", "--tune-content=screen", "--enable-drl-reorder=2"]),
         ("matrices", &["--qp=80", "--enable-qm=1", "--qm-min=0", "--qm-max=14"]),
         ("block-quantizers", &["--qp=100", "--deltaq-mode=2"]),
         ("tiles", &["--qp=100", "--tile-columns=1", "--sb-size=64"]),

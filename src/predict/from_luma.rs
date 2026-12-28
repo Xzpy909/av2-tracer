@@ -196,7 +196,7 @@ fn derive_factor(
 }
 
 /// About 256 times one number divided by another one, which must be positive.
-fn divide_signed(value: i64, by: i64) -> i32 {
+pub(super) fn divide_signed(value: i64, by: i64) -> i32 {
     const SHIFT: i32 = 8;
     const LIMIT: u64 = (2 << SHIFT) - 1;
     let size = value.unsigned_abs();
