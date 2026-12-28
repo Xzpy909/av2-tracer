@@ -34,7 +34,6 @@ use av2::has_sequence_header;
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
 use color::Alpha;
 use raster::{Raster, Sample};
-use std::sync::Arc;
 
 pub use animation::{Animation, AnimationFrame, Frames};
 
@@ -425,7 +424,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
             }
         }
         let whole = whole.ok_or(DecodeError::Invalid("the image has no tiles"))?;
-        Ok(Frame::new(&Arc::new(whole), None, 0))
+        Ok(Frame::from_picture(whole))
     }
 }
 

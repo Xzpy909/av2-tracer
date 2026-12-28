@@ -23,7 +23,7 @@ impl Slots {
         for slot in self.slots.iter_mut().flatten() {
             slot.is_waiting &= !Arc::ptr_eq(&slot.frame, &frame);
         }
-        shown.push(Frame::new(&frame.picture, grain.as_ref(), frame.layer.version));
+        shown.push(Frame::shown(&frame.picture, grain.as_ref(), frame.layer.version));
     }
 
     /// Shows all waiting frames that come before a place, or simply all of them.

@@ -1,7 +1,9 @@
 //! Compares every pixel with the reference software, AVM. These tests need `ffmpeg`, `avmenc` and
 //! `avmdec` in the path: `cargo test --release -- --ignored`.
 
-use crate::videos::{decode, raw_samples};
+use crate::encoder::{cut, encode, ivf, noise, FORMATS as ENCODER_FORMATS};
+use crate::videos::{decode, raw_samples, video};
+use av2_tracer::Frame;
 use std::process::Command;
 
 fn run(program: &str, arguments: &[&str]) {
@@ -153,5 +155,57 @@ fn film_grain() {
         let option = format!("--film-grain-test={test}");
         let options = ["--qp=200", "--cpu-used=9", &option];
         compare_frames(&format!("grain-{test}"), "yuv420p", 1, &options);
+    }
+}
+
+/// Encodes a frame once with each quantizer, and makes sure that the reference decoder gets the
+/// same as our own encoder.
+fn compare_encoder(name: &str, frame: &Frame, quantizers: &[u8]) {
+    let packets = encode(frame, quantizers);
+    let expected: Vec<u8> = packets.iter().flat_map(|p| raw_samples(&p.frame)).collect();
+    let name = format!("encoder-{}x{}-{name}", frame.width(), frame.height());
+    let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(&path, ivf(frame, &packets)).unwrap();
+    let raw = format!("{path}.yuv");
+    run("avmdec", &["--rawvideo", "-o", &raw, &path]);
+    assert!(std::fs::read(raw).unwrap() == expected, "{name}: avmdec gives something else");
+}
+
+#[test]
+#[ignore = "needs the reference software"]
+fn encoder_with_many_sizes() {
+    let sizes = [
+        (1, 1),
+        (2, 3),
+        (3, 130),
+        (8, 8),
+        (16, 16),
+        (17, 9),
+        (25, 40),
+        (64, 64),
+        (65, 63),
+        (150, 7),
+        (127, 129),
+        (176, 144),
+    ];
+    std::thread::scope(|scope| {
+        for format in ENCODER_FORMATS {
+            scope.spawn(move || {
+                let source = &decode(video(format)).unwrap()[0];
+                for (width, height) in sizes {
+                    compare_encoder(format, &cut(source, width, height), &[1, 90, 255]);
+                }
+                let all: Vec<u8> = (1..=255).collect();
+                compare_encoder(&format!("noise-{format}"), &noise(&cut(source, 70, 50)), &all);
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs the reference software"]
+fn encoder_with_tiles() {
+    for (name, width, height) in [("intra.ivf", 4097, 70), ("filters-10-bits.ivf", 4096, 2310)] {
+        compare_encoder(name, &cut(&decode(video(name)).unwrap()[0], width, height), &[120]);
     }
 }

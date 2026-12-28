@@ -1,6 +1,6 @@
 //! Reads which filters to use for each part of the frame.
 
-use super::{Block, Tile, Tree};
+use super::{Block, Coder, Tile, Tree};
 use crate::bits::undo_distance;
 use crate::grid::Grid;
 use crate::header::{
@@ -94,7 +94,7 @@ impl FilterBank {
     }
 }
 
-impl Tile<'_> {
+impl<S: Coder> Tile<'_, S> {
     /// Reads what comes with the first block of a unit.
     pub(super) fn read_filter_choices(&mut self, block: &Block) {
         self.read_guided_choice(block);

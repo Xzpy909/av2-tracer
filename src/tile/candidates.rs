@@ -1,7 +1,7 @@
 //! Finds vectors and warps that a block could have. They come from the blocks around it, from
 //! earlier frames, and from what was used last.
 
-use super::{Block, Tile};
+use super::{Block, Coder, Tile};
 use crate::block::{
     reference, BlockInfo, BlockMotion, BlockSize, MotionMode, Vector, EQUAL_WEIGHT,
 };
@@ -280,8 +280,8 @@ pub(super) struct Choices {
 }
 
 /// The search for candidates for one block.
-struct Search<'a> {
-    tile: &'a Tile<'a>,
+struct Search<'a, S> {
+    tile: &'a Tile<'a, S>,
     block: &'a Block,
     inter: Option<&'a InterHeader>,
     references: [i8; 2],
@@ -295,7 +295,7 @@ struct Search<'a> {
     warps: Option<Vec<Warp>>,
 }
 
-impl Tile<'_> {
+impl<S: Coder> Tile<'_, S> {
     /// Prepares the banks for a superblock. The blocks above it are more likely to matter than
     /// those of the last superblock.
     pub(super) fn start_banks(&mut self, row: usize, column: usize) {
@@ -497,7 +497,7 @@ impl Tile<'_> {
     }
 }
 
-impl Search<'_> {
+impl<S: Coder> Search<'_, S> {
     fn run(mut self) -> Choices {
         let (tile, block) = (self.tile, self.block);
         let is_first_row = tile.is_first_row(block);
@@ -981,7 +981,7 @@ fn movement((x, y): (usize, usize), vector: Vector) -> Movement {
     Movement { from, to: from + vector }
 }
 
-impl Tile<'_> {
+impl<S: Coder> Tile<'_, S> {
     /// The movements of the blocks around that have a reference of a block.
     pub(super) fn movements_around(&self, block: &Block, list: usize) -> Vec<Movement> {
         const MAX: usize = 8;

@@ -1,6 +1,75 @@
-//! The arithmetic decoder, which reads everything inside tiles.
+//! The symbols that everything inside tiles is made of, and the arithmetic decoder for them.
 
 use crate::tables::symbols::{ADAPTATION, PROBABILITY_STEPS};
+
+/// Where the symbols of a tile come from, or where they go.
+///
+/// The decoder and the encoder go through the blocks of a tile with the same code. The decoder
+/// reads every symbol. The encoder has decided about it before: it gets the `known` value, and
+/// gives it back.
+pub(crate) trait Symbols {
+    /// A symbol with `N - 1` possible values.
+    ///
+    /// The second to last number of `cdf` says how fast the row adapts, and the last one counts
+    /// its uses.
+    fn code<const N: usize>(&mut self, cdf: &mut [u16; N], known: usize) -> usize;
+
+    /// A bit whose two values are equally likely.
+    fn code_bit(&mut self, known: bool) -> bool;
+
+    #[inline(always)]
+    fn code_flag(&mut self, cdf: &mut [u16; 3], known: bool) -> bool {
+        self.code(cdf, usize::from(known)) == 1
+    }
+
+    /// Like `code`, if the last value stands for everything above it too.
+    #[inline(always)]
+    fn code_up_to<const N: usize>(&mut self, cdf: &mut [u16; N], known: usize) -> usize {
+        self.code(cdf, known.min(N - 2))
+    }
+
+    /// A number of `count` bits.
+    fn code_bits(&mut self, count: u32, known: u32) -> u32 {
+        (0..count)
+            .rev()
+            .fold(0, |value, i| value << 1 | u32::from(self.code_bit(known >> i & 1 == 1)))
+    }
+
+    // The encoder does not decide about these. For it, all of them are zero.
+
+    #[inline(always)]
+    fn symbol<const N: usize>(&mut self, cdf: &mut [u16; N]) -> usize {
+        self.code(cdf, 0)
+    }
+
+    #[inline(always)]
+    fn flag(&mut self, cdf: &mut [u16; 3]) -> bool {
+        self.code_flag(cdf, false)
+    }
+
+    #[inline]
+    fn bit(&mut self) -> bool {
+        self.code_bit(false)
+    }
+
+    fn bits(&mut self, count: u32) -> u32 {
+        self.code_bits(count, 0)
+    }
+
+    /// A number below `limit`, where the smaller numbers may take one bit less.
+    fn below(&mut self, limit: u32) -> u32 {
+        if limit <= 1 {
+            return 0;
+        }
+        let width = 32 - limit.leading_zeros();
+        let short = (1 << width) - limit;
+        let value = self.bits(width - 1);
+        if value < short {
+            return value;
+        }
+        (value << 1) - short + self.bits(1)
+    }
+}
 
 /// Reads symbols whose probabilities adapt to the values read so far.
 pub(crate) struct SymbolDecoder<'a> {
@@ -70,23 +139,18 @@ impl<'a> SymbolDecoder<'a> {
             self.refill();
         }
     }
+}
 
-    /// Reads a symbol with `N - 1` possible values.
-    ///
-    /// The second to last number of `cdf` says how fast the row adapts, and the last one counts
-    /// its uses.
+impl Symbols for SymbolDecoder<'_> {
     #[inline(always)]
-    pub fn symbol<const N: usize>(&mut self, cdf: &mut [u16; N]) -> usize {
+    fn code<const N: usize>(&mut self, cdf: &mut [u16; N], _: usize) -> usize {
         let count = N - 1;
         let value = (self.window >> 48) as u32;
-        let scale = self.range >> 8;
-        let steps = &PROBABILITY_STEPS[count - 2];
         let mut high = self.range;
         let mut low = 0;
         let mut symbol = count - 1;
         for i in 0..count - 1 {
-            let part = ((32768 - u32::from(cdf[i])) >> 7 << 4) + u32::from(steps[i]);
-            low = (scale * part) >> 7 << 3;
+            low = part_start(self.range, cdf, i);
             if value >= low {
                 symbol = i;
                 break;
@@ -101,14 +165,8 @@ impl<'a> SymbolDecoder<'a> {
         symbol
     }
 
-    #[inline(always)]
-    pub fn flag(&mut self, cdf: &mut [u16; 3]) -> bool {
-        self.symbol(cdf) == 1
-    }
-
-    /// Reads a bit whose two values are equally likely.
     #[inline]
-    pub fn bit(&mut self) -> bool {
+    fn code_bit(&mut self, _: bool) -> bool {
         let half = self.range >> 1;
         let result = ((self.window >> 48) as u32) < half;
         if !result {
@@ -121,30 +179,25 @@ impl<'a> SymbolDecoder<'a> {
         }
         result
     }
-
-    /// Reads a number of `count` bits.
-    pub fn bits(&mut self, count: u32) -> u32 {
-        (0..count).fold(0, |value, _| value << 1 | u32::from(self.bit()))
-    }
-
-    /// Reads a number below `limit`, where the smaller numbers may take one bit less.
-    pub fn below(&mut self, limit: u32) -> u32 {
-        if limit <= 1 {
-            return 0;
-        }
-        let width = 32 - limit.leading_zeros();
-        let short = (1 << width) - limit;
-        let value = self.bits(width - 1);
-        if value < short {
-            return value;
-        }
-        (value << 1) - short + self.bits(1)
-    }
 }
 
-/// Makes the symbol that was just read more likely. The first uses of a row change it the most.
+/// Where the part of the range for a symbol starts, except for the last symbol, which starts at
+/// zero. Each part ends where the one before starts, and the first one at the end of the range.
 #[inline(always)]
-fn adapt<const N: usize>(cdf: &mut [u16; N], symbol: usize) {
+pub(crate) fn part_start<const N: usize>(range: u32, cdf: &[u16; N], symbol: usize) -> u32 {
+    ((range >> 8) * part_size(cdf, symbol)) >> 7 << 3
+}
+
+/// How likely all symbols after this one are together, in units of 1/4096.
+#[inline(always)]
+pub(crate) fn part_size<const N: usize>(cdf: &[u16; N], symbol: usize) -> u32 {
+    let steps = &PROBABILITY_STEPS[N - 3];
+    ((32768 - u32::from(cdf[symbol])) >> 7 << 4) + u32::from(steps[symbol])
+}
+
+/// Makes the last symbol more likely. The first uses of a row change it the most.
+#[inline(always)]
+pub(crate) fn adapt<const N: usize>(cdf: &mut [u16; N], symbol: usize) {
     let count = N - 1;
     let uses = cdf[N - 1];
     let stage = usize::from(uses > 15) + usize::from(uses > 31);

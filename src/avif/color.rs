@@ -405,7 +405,6 @@ mod tests {
     use crate::frame::Picture;
     use crate::grid::Grid;
     use crate::header::FrameSize;
-    use std::sync::Arc;
 
     fn color(matrix: u8, full_range: bool) -> ColorInfo {
         let chroma_position = ChromaPosition::Unknown;
@@ -422,7 +421,7 @@ mod tests {
         });
         let count = layout.planes();
         let planes = planes.into_iter().take(count).collect();
-        Frame::new(&Arc::new(Picture { size, bit_depth, layout, color, planes }), None, 0)
+        Frame::from_picture(Picture { size, bit_depth, layout, color, planes })
     }
 
     /// Converts a single pixel with 8 bits.

@@ -15,6 +15,7 @@ use crate::matrices::OwnMatrices;
 use crate::motion::{self, MotionField, SavedVectors};
 use crate::obu::{Layer, Obu, ObuKind};
 use crate::predict::Scale;
+use crate::symbol::SymbolDecoder;
 use crate::tile::{Decoded, FrameContext, Tile};
 use std::sync::Arc;
 
@@ -184,7 +185,7 @@ impl StreamDecoder {
             // The frame is shown again later, if it is still waiting.
             Some(order) => {
                 let version = obu.layer.version;
-                let frame = Frame::new(&slot.frame.picture, existing.grain.as_ref(), version);
+                let frame = Frame::shown(&slot.frame.picture, existing.grain.as_ref(), version);
                 self.show_now(frame, sequence.layers.place(order, obu.layer));
             }
             None => {
@@ -337,7 +338,7 @@ impl StreamDecoder {
             previous = Some(index);
         }
         if is_shown_now {
-            self.show_now(Frame::new(&picture, grain.as_ref(), version), place);
+            self.show_now(Frame::shown(&picture, grain.as_ref(), version), place);
         }
         Ok(())
     }
@@ -406,7 +407,8 @@ impl Current {
             &self.decoded.blocks,
         );
         let size = &self.header.size;
-        Tile::new(&context, &mut self.decoded, 0..size.rows, 0..size.columns, &[])
+        let symbols = SymbolDecoder::new(&[], false);
+        Tile::new(&context, &mut self.decoded, 0..size.rows, 0..size.columns, symbols)
             .interpolate_frame();
     }
 
@@ -420,7 +422,9 @@ impl Current {
             &self.decoded.blocks,
         );
         let size = &self.header.size;
-        Tile::new(&context, &mut self.decoded, 0..size.rows, 0..size.columns, &[]).decode(false)?;
+        let symbols = SymbolDecoder::new(&[], false);
+        Tile::new(&context, &mut self.decoded, 0..size.rows, 0..size.columns, symbols)
+            .decode(false)?;
         Ok(())
     }
 
@@ -478,8 +482,13 @@ impl Current {
             let (row, column) = (number / tiles.columns(), number % tiles.columns());
             let rows = tiles.row_starts[row]..tiles.row_starts[row + 1];
             let columns = tiles.column_starts[column]..tiles.column_starts[column + 1];
-            let end = Tile::new(&context, &mut self.decoded, rows, columns, tile)
-                .decode(has_changes[number - first])?;
+            let symbols = SymbolDecoder::new(tile, self.header.adapt_cdfs);
+            let has_changes = has_changes[number - first];
+            let (end, symbols) = Tile::new(&context, &mut self.decoded, rows, columns, symbols)
+                .decode(has_changes)?;
+            if has_changes && symbols.is_exhausted() {
+                return Err(DecodeError::Invalid("a tile is cut off"));
+            }
             let is_kept = match tiles.kept {
                 Some(kept) => number == kept,
                 None => number < 8,

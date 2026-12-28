@@ -1,15 +1,15 @@
 //! How superblocks are split into blocks.
 
-use super::{Block, ChromaBlock, Tile, Tree};
+use super::{Block, ChromaBlock, Coder, Tile, Tree};
 use crate::block::{BlockSize, Partition};
 use crate::error::{DecodeError, Result};
 
 /// What a part of a block needs to know about the block around it.
 #[derive(Clone, Copy)]
-struct Part {
-    row: usize,
-    column: usize,
-    size: BlockSize,
+pub(crate) struct Part {
+    pub row: usize,
+    pub column: usize,
+    pub size: BlockSize,
     /// The size of the block around it.
     parent: Option<BlockSize>,
     /// Some of the parts are too small to have their own chroma block, so they share one.
@@ -56,7 +56,7 @@ enum Direction {
     Vertical,
 }
 
-impl Tile<'_> {
+impl<S: Coder> Tile<'_, S> {
     pub(super) fn decode_superblock(
         &mut self,
         row: usize,
@@ -90,7 +90,8 @@ impl Tile<'_> {
         if size.width() == self.header.superblock_size && size.width() == size.height() {
             self.read_restoration(row, column, tree);
         }
-        let partition = self.read_partition(&part, tree);
+        let known = S::partition(self, &part, tree);
+        let partition = self.read_partition(&part, tree, known);
         let is_region = self.read_region(&part, tree, partition);
         let tree = if is_region { Tree::Luma } else { tree };
         self.is_intra_region |= is_region;
@@ -309,7 +310,7 @@ impl Tile<'_> {
         partition == Partition::Horizontal3 && !shares_middle && is_small(size.split_middle())
     }
 
-    fn read_partition(&mut self, part: &Part, tree: Tree) -> Partition {
+    fn read_partition(&mut self, part: &Part, tree: Tree, known: Partition) -> Partition {
         use Partition::*;
         let size = part.size;
         let mut allowed = [false; 10];
@@ -343,8 +344,8 @@ impl Tile<'_> {
             + is_narrower(part.column, size.width_log2().max(3));
         let size_context = 4 * usize::from(SIZE_CONTEXTS[size.index()]);
         let cdfs = &mut self.cdfs.modes;
-        if is_allowed(None) && !self.symbols.flag(&mut cdfs.do_split[plane][size_context + context])
-        {
+        let cdf = &mut cdfs.do_split[plane][size_context + context];
+        if is_allowed(None) && !self.symbols.code_flag(cdf, known != None) {
             return None;
         }
         if is_allowed(Split) {
@@ -355,7 +356,8 @@ impl Tile<'_> {
                 && blocks[(part.row, part.column - 1)].size.height_log2() < size.height_log2();
             let whole = if size == BlockSize::B256X256 { 4 } else { 0 };
             let context = whole + 2 * usize::from(left) + usize::from(above);
-            if self.symbols.flag(&mut cdfs.do_square_split[plane][context]) {
+            let cdf = &mut cdfs.do_square_split[plane][context];
+            if self.symbols.code_flag(cdf, known == Split) {
                 return Split;
             }
         }
@@ -371,7 +373,8 @@ impl Tile<'_> {
             }
             _ => {
                 let context = 4 * usize::from(DIRECTION_CONTEXTS[size.index()]) + context;
-                match self.symbols.flag(&mut cdfs.rect_type[plane][context]) {
+                let cdf = &mut cdfs.rect_type[plane][context];
+                match self.symbols.code_flag(cdf, known.is_vertical()) {
                     false => Direction::Horizontal,
                     true => Direction::Vertical,
                 }
@@ -396,18 +399,20 @@ impl Tile<'_> {
         let (allows_three, allows_four) = (is_allowed(three), some_allowed(&[four_a, four_b]));
         let mut is_extended = allows_three || allows_four;
         if is_extended && is_allowed(half) {
-            is_extended = self.symbols.flag(&mut cdfs.do_ext_partition[plane][context]);
+            let cdf = &mut cdfs.do_ext_partition[plane][context];
+            is_extended = self.symbols.code_flag(cdf, known != half);
         }
         if !is_extended {
             return half;
         }
         let mut is_uneven = allows_four;
         if allows_three && allows_four {
-            is_uneven = self.symbols.flag(&mut cdfs.do_uneven_4way[plane][context]);
+            let cdf = &mut cdfs.do_uneven_4way[plane][context];
+            is_uneven = self.symbols.code_flag(cdf, known != three);
         }
         match is_uneven {
             false => three,
-            true if self.symbols.bit() => four_b,
+            true if self.symbols.code_bit(known == four_b) => four_b,
             true => four_a,
         }
     }

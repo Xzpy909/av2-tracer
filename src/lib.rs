@@ -36,6 +36,7 @@ mod bits;
 mod block;
 mod cdf;
 mod decoder;
+mod encode;
 mod error;
 mod filter;
 mod frame;
@@ -56,7 +57,8 @@ mod transform;
 mod warp;
 
 pub use decoder::{read_info, Decoder};
-pub use error::DecodeError;
+pub use encode::{Encoder, EncoderSettings, Packet};
+pub use error::{DecodeError, EncodeError};
 pub use frame::{Frame, Plane};
 pub use header::{ChromaLayout, ChromaPosition, ColorInfo, StreamInfo};
-pub use stream::StreamReader;
+pub use stream::{IvfWriter, StreamReader};

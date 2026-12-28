@@ -14,23 +14,24 @@ mod vectors;
 
 use crate::block::{
     reference, BlockInfo, BlockMotion, BlockQuantizer, BlockSize, ChromaInfo, Mode, PartInfo,
-    TxInfo, TxSize, TxType,
+    Partition, TxInfo, TxSize, TxType,
 };
 use crate::cdf::Cdfs;
-use crate::error::{DecodeError, Result};
+use crate::error::Result;
 use crate::grid::Grid;
 use crate::header::{size_in_units, ChromaLayout, FrameHeader, InterHeader, SequenceHeader, Slot};
 use crate::matrices::OwnMatrices;
 use crate::motion::{MotionField, SavedMotion, SavedVectors};
 use crate::predict::{Layer, Mask, Prediction, Rows, Scale, MASK_STRIDE, MAX_ROWS};
-use crate::symbol::SymbolDecoder;
+use crate::symbol::{SymbolDecoder, Symbols};
 use candidates::{VectorBank, WarpBank};
-pub(crate) use coefficients::diagonal_order;
+pub(crate) use coefficients::{diagonal_order, Order};
 use compensation::{RefinedBlock, RefinedVectors};
 use filters::FilterBank;
 pub(crate) use filters::{count_units, FilterChoices, UnitFilter};
 use inter::MotionTools;
-use modes::ChromaFromLuma;
+pub(crate) use modes::ChromaFromLuma;
+pub(crate) use partition::Part;
 use partition::PartitionState;
 use std::ops::Range;
 
@@ -115,22 +116,22 @@ impl Decoded {
 
 /// Which planes the current blocks are for. Luma and chroma can be split in different ways.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tree {
+pub(crate) enum Tree {
     Shared,
     Luma,
     Chroma,
 }
 
 /// What later blocks need to know about the blocks along one edge.
-struct Edge {
+pub(crate) struct Edge {
     /// The size of the last block, for luma and for chroma.
-    sizes: [Vec<BlockSize>; 2],
+    pub sizes: [Vec<BlockSize>; 2],
     /// The sum of the coefficients, up to a limit, in units of four samples of each plane.
-    levels: [Vec<u8>; 3],
+    pub levels: [Vec<u8>; 3],
     /// The sign of the first coefficient: 0 if it is zero, 1 if negative and 2 if positive.
-    dc_signs: [Vec<u8>; 3],
+    pub dc_signs: [Vec<u8>; 3],
     /// Whether the segments of blocks were the same as in an earlier frame.
-    known_segments: Vec<u8>,
+    pub known_segments: Vec<u8>,
 }
 
 impl Edge {
@@ -191,17 +192,17 @@ impl DecodedUnits {
 
 /// The luma coefficients of a block can be split into several transforms.
 #[derive(Clone, Copy, Debug)]
-struct TxPart {
-    row: usize,
-    column: usize,
-    size: TxSize,
+pub(crate) struct TxPart {
+    pub row: usize,
+    pub column: usize,
+    pub size: TxSize,
     /// Parts after the first one do not use samples around their corners.
-    after_first: bool,
+    pub after_first: bool,
 }
 
 /// How far to go for the difference between neighbors in blocks without loss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Accumulate {
+pub(crate) enum Accumulate {
     No,
     Vertical,
     Horizontal,
@@ -209,57 +210,59 @@ enum Accumulate {
 
 /// The block that is being decoded.
 #[derive(Clone, Copy)]
-struct Block {
-    row: usize,
-    column: usize,
-    size: BlockSize,
-    tree: Tree,
+pub(crate) struct Block {
+    pub row: usize,
+    pub column: usize,
+    pub size: BlockSize,
+    pub tree: Tree,
     /// Whether samples above and to the left are in the same tile.
-    has_above: bool,
-    has_left: bool,
+    pub has_above: bool,
+    pub has_left: bool,
     /// The part of the frame whose chroma samples belong to the block, if there is one. It can
     /// be larger than the block, because there are no chroma blocks smaller than 4x4.
-    chroma: Option<ChromaBlock>,
+    pub chroma: Option<ChromaBlock>,
     /// Whether the chroma block also belongs to other blocks.
-    shares_chroma: bool,
-    info: BlockInfo,
-    motion: BlockMotion,
+    pub shares_chroma: bool,
+    pub info: BlockInfo,
+    pub motion: BlockMotion,
     tools: MotionTools,
-    lossless: bool,
+    pub lossless: bool,
     /// The distance of the lines with reference samples.
-    line: usize,
+    pub line: usize,
     /// Whether to use the lines next to the block too.
-    second_line: bool,
-    accumulate: Accumulate,
-    accumulate_chroma: Accumulate,
-    chroma_mode: Mode,
-    chroma_angle_delta: i8,
-    from_luma: Option<ChromaFromLuma>,
+    pub second_line: bool,
+    pub accumulate: Accumulate,
+    pub accumulate_chroma: Accumulate,
+    pub chroma_mode: Mode,
+    pub chroma_angle_delta: i8,
+    pub from_luma: Option<ChromaFromLuma>,
     /// Which matrix predicts the block, and whether to swap rows and columns.
-    matrix_mode: usize,
-    matrix_transposed: bool,
+    pub matrix_mode: usize,
+    pub matrix_transposed: bool,
+    /// How the luma coefficients are split into transforms.
+    pub tx_partition: usize,
 }
 
 #[derive(Clone, Copy)]
-struct ChromaBlock {
-    row: usize,
-    column: usize,
-    size: BlockSize,
+pub(crate) struct ChromaBlock {
+    pub row: usize,
+    pub column: usize,
+    pub size: BlockSize,
     /// The size in chroma samples.
-    plane_size: BlockSize,
-    has_above: bool,
-    has_left: bool,
+    pub plane_size: BlockSize,
+    pub has_above: bool,
+    pub has_left: bool,
 }
 
 /// The coefficients of a transform.
-struct Coefficients {
+pub(crate) struct Coefficients {
     /// The values in rows of at most 32.
-    values: Vec<i32>,
+    pub values: Vec<i32>,
     /// How many there are up to the last one that is not zero, in the order of the stream.
-    count: usize,
-    kind: TxType,
+    pub count: usize,
+    pub kind: TxType,
     /// A second transform for the first coefficients: its set and its number, starting at 1.
-    secondary: Option<(usize, usize)>,
+    pub secondary: Option<(usize, usize)>,
 }
 
 impl Default for Coefficients {
@@ -268,19 +271,63 @@ impl Default for Coefficients {
     }
 }
 
-/// The state of decoding a tile.
-pub(crate) struct Tile<'a> {
-    sequence: &'a SequenceHeader,
-    header: &'a FrameHeader,
-    layout: ChromaLayout,
-    output: &'a mut Decoded,
-    symbols: SymbolDecoder<'a>,
-    cdfs: Box<Cdfs>,
+/// What goes through a tile: the decoder, or a part of the encoder.
+///
+/// The encoder tells `Tile` what it has decided about a block before the symbols of the block. The
+/// decoder leaves this out, because everything comes from the symbols.
+pub(crate) trait Coder: Symbols + Sized {
+    /// Whether everything is known before its symbols.
+    const IS_ENCODER: bool = false;
+    /// Whether the samples of the tile matter.
+    const HAS_SAMPLES: bool = true;
+
+    /// How to split a part of a superblock.
+    #[inline(always)]
+    fn partition(_: &mut Tile<Self>, _: &Part, _: Tree) -> Partition {
+        Partition::None
+    }
+
+    /// Sets how to predict a block.
+    #[inline(always)]
+    fn set_modes(_: &mut Tile<Self>, _: &mut Block) {}
+
+    /// Sets the coefficients of a transform in one of the planes, or in both color planes. The
+    /// position is in units of four samples of a plane, which has the prediction there.
+    #[inline(always)]
+    fn set_coefficients(
+        _: &mut Tile<Self>,
+        _: &Block,
+        _planes: &[usize],
+        _: (usize, usize),
+        _: TxSize,
+    ) {
+    }
+
+    /// Finds the number of a choice that the encoder has made.
+    #[inline(always)]
+    fn index_of(count: usize, is_choice: impl Fn(usize) -> bool) -> usize {
+        match Self::IS_ENCODER {
+            true => (0..count).find(|&index| is_choice(index)).unwrap_or(0),
+            false => 0,
+        }
+    }
+}
+
+impl Coder for SymbolDecoder<'_> {}
+
+/// The state of decoding a tile. The encoder goes through its blocks in the same way.
+pub(crate) struct Tile<'a, S> {
+    pub sequence: &'a SequenceHeader,
+    pub header: &'a FrameHeader,
+    pub layout: ChromaLayout,
+    pub output: &'a mut Decoded,
+    pub symbols: S,
+    pub cdfs: Box<Cdfs>,
     /// The part of the frame, in units of four luma samples.
-    rows: Range<usize>,
-    columns: Range<usize>,
-    above: Edge,
-    left: Edge,
+    pub rows: Range<usize>,
+    pub columns: Range<usize>,
+    pub above: Edge,
+    pub left: Edge,
     decoded_units: [DecodedUnits; 3],
     partition: PartitionState,
     /// The quantizer index, which blocks can change, and whether the next block can.
@@ -291,13 +338,13 @@ pub(crate) struct Tile<'a> {
     palettes_left: Vec<[u16; 8]>,
     palette: [u16; 8],
     color_map: Box<[u8; 64 * 64]>,
-    parts: Vec<TxPart>,
-    coefficients: [Coefficients; 3],
+    pub parts: Vec<TxPart>,
+    pub coefficients: [Coefficients; 3],
     /// How the two chroma planes are mixed, starting at 1, or 0 if they are not.
-    chroma_rotation: usize,
+    pub chroma_rotation: usize,
     levels: Box<coefficients::Levels>,
-    prediction: Box<Prediction>,
-    residual: Box<[i32; 32 * 32]>,
+    pub prediction: Box<Prediction>,
+    pub residual: Box<[i32; 32 * 32]>,
     /// The last filters for loop restoration in each plane.
     filter_banks: [FilterBank; 3],
     vector_bank: VectorBank,
@@ -322,13 +369,13 @@ pub(crate) struct Tile<'a> {
     refined: Box<RefinedBlock>,
 }
 
-impl<'a> Tile<'a> {
+impl<'a, S: Coder> Tile<'a, S> {
     pub fn new(
         frame: &'a FrameContext<'a>,
         output: &'a mut Decoded,
         rows: Range<usize>,
         columns: Range<usize>,
-        data: &'a [u8],
+        symbols: S,
     ) -> Self {
         let size = &frame.header.size;
         let units = DecodedUnits { rows: [0; MAX_BLOCK_UNITS + 2] };
@@ -338,7 +385,7 @@ impl<'a> Tile<'a> {
             header: frame.header,
             layout: frame.sequence.info.layout,
             output,
-            symbols: SymbolDecoder::new(data, frame.header.adapt_cdfs),
+            symbols,
             cdfs: Box::new(frame.cdfs.clone()),
             rows,
             columns,
@@ -381,7 +428,7 @@ impl<'a> Tile<'a> {
 
     /// Decodes the tile. This gives the probabilities at its end. `has_changes` is false if all
     /// superblocks are copies.
-    pub fn decode(mut self, has_changes: bool) -> Result<Box<Cdfs>> {
+    pub fn decode(mut self, has_changes: bool) -> Result<(Box<Cdfs>, S)> {
         let step = self.header.superblock_size / 4;
         let largest = match step {
             16 => BlockSize::B64X64,
@@ -412,14 +459,11 @@ impl<'a> Tile<'a> {
                 self.decode_superblock(row, column, largest)?;
             }
         }
-        if has_changes && self.symbols.is_exhausted() {
-            return Err(DecodeError::Invalid("a tile is cut off"));
-        }
-        Ok(self.cdfs)
+        Ok((self.cdfs, self.symbols))
     }
 
     /// By how many bits luma positions are shifted for a plane.
-    fn shifts(&self, plane: usize) -> (usize, usize) {
+    pub fn shifts(&self, plane: usize) -> (usize, usize) {
         if plane > 0 {
             self.layout.shifts()
         } else {
@@ -500,7 +544,7 @@ impl<'a> Tile<'a> {
             if block.info.palette_size > 0 {
                 self.read_color_map(&block)?;
             }
-            self.read_transform_sizes(&block)?;
+            self.read_transform_sizes(&mut block)?;
             self.store_luma_info(&block);
         }
         if let Some(chroma) = block.chroma {

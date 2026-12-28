@@ -1,6 +1,6 @@
 //! Reads the sizes and types of transforms.
 
-use super::{Block, Coefficients, Tile, TxPart};
+use super::{Block, Coder, Coefficients, Tile, TxPart};
 use crate::block::{wide_angle, Mode, TxClass, TxSize, TxType};
 use crate::error::{DecodeError, Result};
 use crate::tables::sizes::{SIZE_GROUPS, TX_PARTITION_GROUPS, TX_PARTITION_TYPE_GROUPS};
@@ -94,23 +94,22 @@ fn long_types(has_long_dct: bool, is_wide: bool) -> [TxType; 4] {
 /// number in the list of the most probable ones.
 const COPY_SECONDARY_SET: usize = 2;
 
-impl Tile<'_> {
+impl<S: Coder> Tile<'_, S> {
     /// Reads how the luma coefficients of a block are split. Blocks of more than 64 samples have
     /// the same transforms in each square of 64x64 samples.
-    pub(super) fn read_transform_sizes(&mut self, block: &Block) -> Result<()> {
+    pub(super) fn read_transform_sizes(&mut self, block: &mut Block) -> Result<()> {
         let size = block.size;
         let whole = size.largest_transform();
         let group = usize::from(block.info.skip_coding);
         let is_copy = usize::from(block.info.has_motion());
         self.parts.clear();
         if block.lossless {
+            let context = usize::from(SIZE_GROUPS[size.index()]);
+            let cdf = &mut self.cdfs.modes.lossless_tx_size[context][is_copy];
             let is_large = size.index() > 0
                 && (block.info.skip_coding || is_copy == 1)
                 && !block.info.skip
-                && self.symbols.flag(
-                    &mut self.cdfs.modes.lossless_tx_size[usize::from(SIZE_GROUPS[size.index()])]
-                        [is_copy],
-                );
+                && self.symbols.code_flag(cdf, block.tx_partition == 0);
             let step = if is_large { whole.coded() } else { TxSize::T4X4 };
             for row in (0..whole.rows()).step_by(step.rows()) {
                 for column in (0..whole.columns()).step_by(step.columns()) {
@@ -128,13 +127,15 @@ impl Tile<'_> {
         let cdfs = &mut self.cdfs.modes;
         let context = usize::from(TX_PARTITION_GROUPS[size.index()]);
         let mut partition = 0;
-        if can_split && self.symbols.flag(&mut cdfs.tx_do_partition[group][is_copy][context]) {
+        let known = block.tx_partition;
+        let cdf = &mut cdfs.tx_do_partition[group][is_copy][context];
+        if can_split && self.symbols.code_flag(cdf, known > 0) {
             let (can_halve_height, can_halve_width) =
                 (whole.can_halve_height(), whole.can_halve_width());
             if can_halve_height && can_halve_width {
                 let context = usize::from(TX_PARTITION_TYPE_GROUPS[size.index()]);
                 let cdf = &mut cdfs.tx_partition_type[group][is_copy][context];
-                partition = 1 + self.symbols.symbol(cdf);
+                partition = 1 + self.symbols.code(cdf, known.wrapping_sub(1));
             } else {
                 // Only the thinnest blocks can be split into four parts.
                 let context = match (size.width(), size.height()) {
@@ -142,14 +143,15 @@ impl Tile<'_> {
                     (4, _) => 1,
                     _ => 2,
                 };
-                let can_be_four = context > 0 && !self.sequence.transform.reduced_partitions;
-                let is_four = can_be_four
-                    && self
-                        .symbols
-                        .flag(&mut cdfs.tx_2or3_partition_type[group][is_copy][context - 1]);
+                let is_four = context > 0 && !self.sequence.transform.reduced_partitions && {
+                    let cdf = &mut cdfs.tx_2or3_partition_type[group][is_copy][context - 1];
+                    self.symbols.code_flag(cdf, known > 3)
+                };
                 partition = 2 + usize::from(!can_halve_height) + 2 * usize::from(is_four);
             }
         }
+
+        block.tx_partition = partition;
 
         // The place and size of each part, in quarters of the whole.
         let parts: &[[usize; 4]] = match partition {
@@ -185,7 +187,7 @@ impl Tile<'_> {
         coefficients: &mut Coefficients,
     ) {
         let count = coefficients.count;
-        coefficients.secondary = None;
+        let known = coefficients.secondary.take();
         if block.info.has_motion() {
             coefficients.kind = self.read_copy_type(block, size, count);
             let is_large = size.width().min(size.height()) >= 16;
@@ -201,7 +203,7 @@ impl Tile<'_> {
             }
             return;
         }
-        coefficients.kind = self.read_primary_type(block, size, count);
+        coefficients.kind = self.read_primary_type(block, size, count, coefficients.kind);
         if block.lossless || !self.sequence.transform.intra_secondary {
             return;
         }
@@ -219,19 +221,26 @@ impl Tile<'_> {
             return;
         }
         let cdfs = &mut self.cdfs.modes;
-        let number = self.symbols.symbol(&mut cdfs.sec_tx_type[0][size.inner_square()]);
+        let (known_set, known) = known.unwrap_or_default();
+        let number = self.symbols.code(&mut cdfs.sec_tx_type[0][size.inner_square()], known);
         if number == 0 {
             return;
         }
         let set = if is_large && is_sine {
-            self.symbols.symbol(&mut cdfs.most_probable_stx_set_adst)
+            self.symbols.code(&mut cdfs.most_probable_stx_set_adst, known_set)
         } else {
-            self.symbols.symbol(&mut cdfs.most_probable_stx_set)
+            self.symbols.code(&mut cdfs.most_probable_stx_set, known_set)
         };
         coefficients.secondary = Some((set, number));
     }
 
-    fn read_primary_type(&mut self, block: &Block, size: TxSize, count: usize) -> TxType {
+    fn read_primary_type(
+        &mut self,
+        block: &Block,
+        size: TxSize,
+        count: usize,
+        known: TxType,
+    ) -> TxType {
         use TxType::*;
         if block.info.skip_coding {
             return Identity;
@@ -246,14 +255,10 @@ impl Tile<'_> {
             TxSet::OnlyDct => return DctDct,
             TxSet::Long64 { is_wide } => (is_wide, true),
             TxSet::Long32 { is_wide } => {
-                (is_wide, self.symbols.flag(&mut cdfs.is_long_side_dct[0]))
+                let has_long_dct = long_types(true, is_wide).contains(&known);
+                (is_wide, self.symbols.code_flag(&mut cdfs.is_long_side_dct[0], has_long_dct))
             }
             set => {
-                let number = if set == TxSet::Full {
-                    self.symbols.symbol(&mut cdfs.intra_tx_type_set1[square])
-                } else {
-                    self.symbols.symbol(&mut cdfs.intra_tx_type_set2[square])
-                };
                 let info = &block.info;
                 let mut mode = info.mode;
                 if mode.is_directional() {
@@ -262,12 +267,20 @@ impl Tile<'_> {
                     (mode, _) = wide_angle(mode, size, angle);
                 }
                 let class = (size.width_log2() + size.height_log2()) / 2 - 2;
-                let kind = INTRA_TX_TYPES[class][mode as usize][number];
-                return TxType::ALL[usize::from(kind)];
+                let kinds = &INTRA_TX_TYPES[class][mode as usize];
+                let kind = |number: usize| TxType::ALL[usize::from(kinds[number])];
+                let known = S::index_of(kinds.len(), |number| kind(number) == known);
+                let number = if set == TxSet::Full {
+                    self.symbols.code(&mut cdfs.intra_tx_type_set1[square], known)
+                } else {
+                    self.symbols.code(&mut cdfs.intra_tx_type_set2[square], known)
+                };
+                return kind(number);
             }
         };
-        let number = self.symbols.symbol(&mut cdfs.intra_tx_type_long[square]);
-        long_types(has_long_dct, is_wide)[number]
+        let kinds = long_types(has_long_dct, is_wide);
+        let known = S::index_of(kinds.len(), |number| kinds[number] == known);
+        kinds[self.symbols.code(&mut cdfs.intra_tx_type_long[square], known)]
     }
 
     /// Reads the type of a transform in a copied block.
@@ -356,7 +369,7 @@ impl Tile<'_> {
     }
 
     /// The type of the transforms in color planes, which is not in the stream.
-    pub(super) fn chroma_transform_type(
+    pub fn chroma_transform_type(
         &self,
         block: &Block,
         (x, y): (usize, usize),

@@ -222,8 +222,8 @@ pub(crate) fn invert_secondary(
 }
 
 /// A transform in one direction.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Line {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Line {
     Identity,
     Dct,
     Adst,
@@ -234,7 +234,7 @@ enum Line {
 
 impl TxType {
     /// The transforms of the columns and of the rows.
-    fn lines(self) -> (Line, Line) {
+    pub fn lines(self) -> (Line, Line) {
         use Line::*;
         match self {
             TxType::DctDct => (Dct, Dct),
@@ -259,7 +259,7 @@ impl TxType {
 
 impl Line {
     /// The matrix with one row for each coefficient. Only cosine transforms have 32 of them.
-    fn matrix(self, length: usize) -> &'static [i8] {
+    pub fn matrix(self, length: usize) -> &'static [i8] {
         match (self, length) {
             (Line::Adst, 4) => ADST_4.as_flattened(),
             (Line::Adst, 8) => ADST_8.as_flattened(),

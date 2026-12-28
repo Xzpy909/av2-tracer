@@ -1,6 +1,6 @@
 //! Reads how blocks are predicted.
 
-use super::{Accumulate, Block, ChromaBlock, Tile, Tree};
+use super::{Accumulate, Block, ChromaBlock, Coder, Tile, Tree};
 use crate::block::{
     reference, BlockInfo, BlockMotion, BlockSize, InterpolationFilter, Mode, MotionMode, Precision,
 };
@@ -10,6 +10,7 @@ use crate::header::max_index;
 /// The number of modes without a direction. In joint modes they come first.
 const NON_DIRECTIONAL: usize = 5;
 const DIRECTIONAL: usize = 56;
+const JOINT_MODES_COUNT: usize = NON_DIRECTIONAL + DIRECTIONAL;
 
 /// The angles of a mode are up to three steps away from the main one, in both directions.
 const ANGLES: usize = 7;
@@ -59,7 +60,7 @@ const SKIP_CODING_CONTEXTS: [u8; 29] =
 
 /// How chroma samples are predicted from the luma samples of the same block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ChromaFromLuma {
+pub(crate) enum ChromaFromLuma {
     /// With these factors for the two planes, in eighths.
     Scaled([i32; 2]),
     /// With factors that the samples around the block give.
@@ -107,11 +108,12 @@ impl Block {
             from_luma: None,
             matrix_mode: 0,
             matrix_transposed: false,
+            tx_partition: 0,
         }
     }
 }
 
-impl Tile<'_> {
+impl<S: Coder> Tile<'_, S> {
     /// Sets the modes of a block that is a copy of a reference.
     fn copy_reference(&mut self, block: &mut Block, reference: i8) {
         block.info.skip = true;
@@ -129,6 +131,7 @@ impl Tile<'_> {
     }
 
     pub(super) fn read_modes(&mut self, block: &mut Block) -> Result<()> {
+        S::set_modes(self, block);
         if let Some(reference) = self.copied.filter(|_| !self.is_active) {
             self.copy_reference(block, reference);
             return Ok(());
@@ -203,10 +206,12 @@ impl Tile<'_> {
                 && self.sequence.intra.matrix;
             if is_large_enough && block.info.mode == Mode::Dc && block.info.palette_size == 0 {
                 let context = self.neighbors(block).filter(|info| info.matrix).count();
-                block.info.matrix = self.symbols.flag(&mut self.cdfs.modes.use_dip[context]);
+                let cdfs = &mut self.cdfs.modes;
+                block.info.matrix =
+                    self.symbols.code_flag(&mut cdfs.use_dip[context], block.info.matrix);
                 if block.info.matrix {
-                    block.matrix_transposed = self.symbols.bit();
-                    block.matrix_mode = self.symbols.symbol(&mut self.cdfs.modes.dip_mode);
+                    block.matrix_transposed = self.symbols.code_bit(block.matrix_transposed);
+                    block.matrix_mode = self.symbols.code(&mut cdfs.dip_mode, block.matrix_mode);
                 }
             }
         }
@@ -293,8 +298,11 @@ impl Tile<'_> {
         let size = block.size;
         let can_skip_coding =
             self.sequence.transform.intra_identity && size.width() <= 32 && size.height() <= 32;
-        if block.lossless && self.symbols.flag(&mut self.cdfs.modes.use_dpcm_y) {
-            if self.symbols.flag(&mut self.cdfs.modes.dpcm_mode_y) {
+        let accumulates = block.accumulate != Accumulate::No;
+        let cdfs = &mut self.cdfs.modes;
+        if block.lossless && self.symbols.code_flag(&mut cdfs.use_dpcm_y, accumulates) {
+            let is_horizontal = block.accumulate == Accumulate::Horizontal;
+            if self.symbols.code_flag(&mut cdfs.dpcm_mode_y, is_horizontal) {
                 block.info.mode = Mode::Horizontal;
                 block.info.joint_mode = 50;
                 block.accumulate = Accumulate::Horizontal;
@@ -312,17 +320,25 @@ impl Tile<'_> {
         const FIRST_MODES: usize = 13;
         let (left, above) = self.joint_modes_around(block);
         let context = usize::from(left >= NON_DIRECTIONAL) + usize::from(above >= NON_DIRECTIONAL);
+        let known = S::index_of(JOINT_MODES_COUNT, |index| {
+            choose_joint_mode(size, index, [left, above]) == usize::from(block.info.joint_mode)
+        });
         let cdfs = &mut self.cdfs.modes;
-        let index = match self.symbols.symbol(&mut cdfs.y_mode_set) {
+        let known_set = (known + 16 - FIRST_MODES) / 16;
+        let index = match self.symbols.code(&mut cdfs.y_mode_set, known_set) {
             0 => {
-                let index = self.symbols.symbol(&mut cdfs.y_mode_index[context]);
+                let index = self.symbols.code(&mut cdfs.y_mode_index[context], known.min(7));
                 if index == 7 {
-                    index + self.symbols.symbol(&mut cdfs.y_mode_offset[context])
+                    let known = known.saturating_sub(7);
+                    index + self.symbols.code(&mut cdfs.y_mode_offset[context], known)
                 } else {
                     index
                 }
             }
-            set => FIRST_MODES + 16 * (set - 1) + self.symbols.bits(4) as usize,
+            set => {
+                let known = known.wrapping_sub(FIRST_MODES) % 16;
+                FIRST_MODES + 16 * (set - 1) + self.symbols.code_bits(4, known as u32) as usize
+            }
         };
         let joint = choose_joint_mode(size, index, [left, above]);
         block.info.joint_mode = joint as u8;
@@ -337,10 +353,11 @@ impl Tile<'_> {
         }
         if self.sequence.intra.multiple_lines && block.info.mode.is_directional() {
             let context = self.neighbors(block).filter(|info| info.line_kind > 0).count();
-            block.line = self.symbols.symbol(&mut self.cdfs.modes.mrl_index[context]);
+            block.line = self.symbols.code(&mut self.cdfs.modes.mrl_index[context], block.line);
             if block.line > 0 {
                 let context = self.neighbors(block).filter(|info| info.line_kind == 2).count();
-                block.second_line = self.symbols.flag(&mut self.cdfs.modes.mrl_sec_index[context]);
+                let cdf = &mut self.cdfs.modes.mrl_sec_index[context];
+                block.second_line = self.symbols.code_flag(cdf, block.second_line);
                 block.info.line_kind = 1 + u8::from(block.second_line);
             }
         }
@@ -355,7 +372,7 @@ impl Tile<'_> {
         let size_context = usize::from(SKIP_CODING_CONTEXTS[block.size.index()]);
         // The last group is for blocks that are too large.
         let Some(cdf) = self.cdfs.modes.fsc_mode[context].get_mut(size_context) else { return };
-        block.info.skip_coding = self.symbols.flag(cdf);
+        block.info.skip_coding = self.symbols.code_flag(cdf, block.info.skip_coding);
     }
 
     /// The joint modes at the bottom left and at the top right of a block.
@@ -375,8 +392,11 @@ impl Tile<'_> {
 
     fn read_chroma_mode(&mut self, block: &mut Block, chroma: &ChromaBlock) {
         let luma_mode = block.info.mode;
-        if block.lossless && self.symbols.flag(&mut self.cdfs.modes.use_dpcm_uv) {
-            if self.symbols.flag(&mut self.cdfs.modes.dpcm_mode_uv) {
+        let accumulates = block.accumulate_chroma != Accumulate::No;
+        let cdfs = &mut self.cdfs.modes;
+        if block.lossless && self.symbols.code_flag(&mut cdfs.use_dpcm_uv, accumulates) {
+            let is_horizontal = block.accumulate_chroma == Accumulate::Horizontal;
+            if self.symbols.code_flag(&mut cdfs.dpcm_mode_uv, is_horizontal) {
                 block.chroma_mode = Mode::Horizontal;
                 block.accumulate_chroma = Accumulate::Horizontal;
             } else {
@@ -404,15 +424,19 @@ impl Tile<'_> {
             let above = chroma.has_above && info[(chroma.row - 1, chroma.column)].from_luma;
             let left = chroma.has_left && info[(chroma.row, chroma.column - 1)].from_luma;
             let context = usize::from(above) + usize::from(left);
-            if self.symbols.flag(&mut self.cdfs.modes.is_cfl[context]) {
-                block.from_luma = Some(self.read_chroma_from_luma(block.size, can_filter));
+            let cdf = &mut self.cdfs.modes.is_cfl[context];
+            if self.symbols.code_flag(cdf, block.from_luma.is_some()) {
+                block.from_luma = Some(self.read_chroma_from_luma(block, can_filter));
                 return;
             }
         }
         let context = usize::from(luma_mode.is_directional());
-        let mut index = self.symbols.symbol(&mut self.cdfs.modes.uv_mode[context]);
+        let known = S::index_of(CHROMA_MODES.len(), |index| {
+            choose_chroma_mode(luma_mode, index) == block.chroma_mode
+        });
+        let mut index = self.symbols.code(&mut self.cdfs.modes.uv_mode[context], known.min(7));
         if index == 7 {
-            index += self.symbols.bits(3) as usize;
+            index += self.symbols.code_bits(3, known.saturating_sub(7) as u32) as usize;
         }
         block.chroma_mode = choose_chroma_mode(luma_mode, index);
         if block.chroma_mode == luma_mode {
@@ -420,26 +444,45 @@ impl Tile<'_> {
         }
     }
 
-    fn read_chroma_from_luma(&mut self, size: BlockSize, can_filter: bool) -> ChromaFromLuma {
+    fn read_chroma_from_luma(&mut self, block: &Block, can_filter: bool) -> ChromaFromLuma {
         use crate::tables::sizes::SIZE_GROUPS;
+        let known = block.from_luma.unwrap_or(ChromaFromLuma::Derived);
+        let known_neighbor = match known {
+            ChromaFromLuma::Filtered(neighbor) => Some(neighbor),
+            _ => None,
+        };
         let cdfs = &mut self.cdfs.modes;
         let is_filtered = !self.sequence.intra.chroma_from_luma
-            || can_filter && self.symbols.flag(&mut cdfs.cfl_mhccp);
+            || can_filter && self.symbols.code_flag(&mut cdfs.cfl_mhccp, known_neighbor.is_some());
         if is_filtered {
-            let context = usize::from(SIZE_GROUPS[size.index()]);
-            return ChromaFromLuma::Filtered(self.symbols.symbol(&mut cdfs.cfl_mh_dir[context]));
+            let context = usize::from(SIZE_GROUPS[block.size.index()]);
+            let cdf = &mut cdfs.cfl_mh_dir[context];
+            let neighbor = self.symbols.code(cdf, known_neighbor.unwrap_or(0));
+            return ChromaFromLuma::Filtered(neighbor);
         }
-        if self.symbols.flag(&mut cdfs.cfl_index) {
+        let is_derived = known == ChromaFromLuma::Derived;
+        if self.symbols.code_flag(&mut cdfs.cfl_index, is_derived) {
             return ChromaFromLuma::Derived;
         }
         // The signs of both planes: 0 for no prediction, 1 for negative and 2 for positive.
-        let signs = self.symbols.symbol(&mut cdfs.cfl_sign) + 1;
+        let known = match known {
+            ChromaFromLuma::Scaled(factors) => factors,
+            _ => [1; 2],
+        };
+        let known_signs = known.map(|factor| match factor {
+            0 => 0,
+            ..0 => 1,
+            _ => 2,
+        });
+        let known_signs = 3 * known_signs[0] + known_signs[1];
+        let signs = self.symbols.code(&mut cdfs.cfl_sign, known_signs - 1) + 1;
         let signs = [signs / 3, signs % 3];
         let mut factors = [0; 2];
         for (plane, factor) in factors.iter_mut().enumerate() {
             if signs[plane] > 0 {
                 let context = (signs[plane] - 1) * 3 + signs[1 - plane];
-                let size = self.symbols.symbol(&mut cdfs.cfl_alpha[context]) as i32 + 1;
+                let known = known[plane].unsigned_abs() as usize - 1;
+                let size = self.symbols.code(&mut cdfs.cfl_alpha[context], known) as i32 + 1;
                 *factor = if signs[plane] == 1 { -size } else { size };
             }
         }

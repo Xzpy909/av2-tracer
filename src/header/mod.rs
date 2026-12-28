@@ -22,9 +22,12 @@ pub(crate) use multi::MultiFrameHeader;
 pub(crate) use quant::{max_index, Quantization, MATRIX_NONE};
 pub(crate) use references::{can_scale, distance, Order, Slot, Slots, StoredFrame, MAX_REFERENCES};
 pub(crate) use segmentation::{Segment, Segmentation};
-pub(crate) use sequence::{CandidateOrder, Choice, Layers, OpticalFlow, SequenceHeader};
+pub(crate) use sequence::{
+    CandidateOrder, Choice, Cropping, FilterTools, FrameFields, IntraTools, Layers, MotionTools,
+    OpticalFlow, PartitionTools, SequenceHeader, TransformTools,
+};
 pub use sequence::{ChromaLayout, StreamInfo};
-pub(crate) use tiles::{size_in_units, TileInfo, TileSettings};
+pub(crate) use tiles::{size_in_units, TileInfo, TileLimits, TileSettings};
 
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
@@ -241,7 +244,12 @@ impl FrameHeader {
     }
 
     /// A header with nothing but the size and the number of the frame.
-    fn new(kind: FrameKind, order: i32, size: (usize, usize), sequence: &SequenceHeader) -> Self {
+    pub fn new(
+        kind: FrameKind,
+        order: i32,
+        size: (usize, usize),
+        sequence: &SequenceHeader,
+    ) -> Self {
         FrameHeader {
             kind,
             is_shown_now: false,
