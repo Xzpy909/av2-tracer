@@ -94,6 +94,14 @@ pub const VIDEOS: &[(&str, &[u8], u64)] = &[
         include_bytes!("../data/interpolated-from-the-past.ivf"),
         0x7fd8_f1a8_cba9_c11f,
     ),
+    ("layers.ivf", include_bytes!("../data/layers.ivf"), 0x835c_58f6_9097_8dc0),
+    (
+        "layers-independent.ivf",
+        include_bytes!("../data/layers-independent.ivf"),
+        0x19a2_7686_0d30_0b3d,
+    ),
+    ("layers-open-keys.ivf", include_bytes!("../data/layers-open-keys.ivf"), 0x92f5_9290_7a45_3c5a),
+    ("layers-three.ivf", include_bytes!("../data/layers-three.ivf"), 0x81b1_6a20_df8e_e037),
     ("own-matrices.ivf", include_bytes!("../data/own-matrices.ivf"), 0x918e_4424_eacf_e498),
     ("own-matrices-444.ivf", include_bytes!("../data/own-matrices-444.ivf"), 0x92e8_234f_5788_3835),
     (
@@ -135,6 +143,12 @@ pub const VIDEOS: &[(&str, &[u8], u64)] = &[
     ("screen.ivf", include_bytes!("../data/screen.ivf"), 0xf0e4_9500_4c77_bd0b),
     ("segments.ivf", include_bytes!("../data/segments.ivf"), 0x7b89_21f0_e628_85d5),
     ("small.ivf", include_bytes!("../data/small.ivf"), 0x6f81_527f_b150_780b),
+    ("streams.ivf", include_bytes!("../data/streams.ivf"), 0xacbb_cf7c_edd5_1c0b),
+    (
+        "streams-with-layers.ivf",
+        include_bytes!("../data/streams-with-layers.ivf"),
+        0x5281_6c18_ccdf_dda0,
+    ),
     ("tiles.ivf", include_bytes!("../data/tiles.ivf"), 0x34f5_b4de_5030_29f2),
 ];
 

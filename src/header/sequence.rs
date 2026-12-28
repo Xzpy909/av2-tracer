@@ -4,6 +4,7 @@ use super::segmentation::{Segment, SegmentFeatures};
 use super::tiles::{TileLayout, TileLimits};
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
+use crate::obu::Layer;
 
 /// How large the two color planes are compared to the luma plane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,14 +276,24 @@ pub(crate) struct FilterTools {
     pub deblocking_bits: u32,
 }
 
+/// Which layers there are, and which of them others are predicted from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Layers {
+    /// The highest version and the highest temporal level.
+    pub highest: Layer,
+    /// For each version, the ones that it uses as references, as bits.
+    versions: [u8; 8],
+    /// The same for the temporal levels of each version.
+    levels: [[u8; 4]; 8],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SequenceHeader {
     pub id: u32,
     pub info: StreamInfo,
     /// The headers leave out everything that a single picture does not need.
     pub single_picture: bool,
-    /// There can be several versions of each frame.
-    pub has_layers: bool,
+    pub layers: Layers,
     pub cropping: Cropping,
     pub fields: FrameFields,
     /// The width of a superblock: 64, 128 or 256.
@@ -318,14 +329,14 @@ impl SequenceHeader {
         };
         let mut fields = FrameFields { monotonic_output: true, ..Default::default() };
         let mut still_picture = true;
-        let (mut temporal_layers, mut layers) = (0, 0);
+        let mut highest = Layer::default();
         if !single_picture {
             r.bits(3)?; // The layer configuration
             still_picture = r.flag()?;
-            temporal_layers = r.small(2)?;
-            layers = r.small(3)?;
-            if layers > 0 {
-                r.bits(u32::from(layers + 1).next_power_of_two().ilog2())?;
+            highest.level = r.small(2)?;
+            highest.version = r.small(3)?;
+            if highest.version > 0 {
+                r.bits(u32::from(highest.version + 1).next_power_of_two().ilog2())?;
             }
             fields.monotonic_output = r.flag()?;
         }
@@ -348,7 +359,7 @@ impl SequenceHeader {
         if !single_picture {
             skip_timing(r)?;
         }
-        skip_dependencies(r, u32::from(temporal_layers), u32::from(layers))?;
+        let layers = Layers::parse(r, highest)?;
 
         let superblock_size = if r.flag()? {
             256
@@ -409,7 +420,7 @@ impl SequenceHeader {
                 film_grain,
             },
             single_picture,
-            has_layers: layers > 0,
+            layers,
             cropping,
             fields,
             superblock_size,
@@ -460,22 +471,61 @@ fn skip_timing(r: &mut BitReader) -> Result<()> {
     Ok(())
 }
 
-/// Which layers need which others.
-fn skip_dependencies(r: &mut BitReader, temporal_layers: u32, layers: u32) -> Result<()> {
-    if layers > 0 && r.flag()? {
-        for layer in 1..=layers {
-            r.bits(layer + 1)?;
-        }
-    }
-    if temporal_layers > 0 && r.flag()? {
-        let for_each_layer = layers > 0 && r.flag()?;
-        for _ in 0..if for_each_layer { layers + 1 } else { 1 } {
-            for layer in 1..=temporal_layers {
-                r.bits(layer + 1)?;
+impl Layers {
+    fn parse(r: &mut BitReader, highest: Layer) -> Result<Self> {
+        // Layers can use all those below, unless there is a list.
+        let mut versions = std::array::from_fn(|version| u8::MAX >> (7 - version));
+        let mut levels = [[1, 3, 7, 15]; 8];
+        if highest.version > 0 && r.flag()? {
+            for (count, known) in (2..).zip(&mut versions[1..=highest.version.into()]) {
+                *known = r.small(count)?;
             }
         }
+        if highest.level > 0 && r.flag()? {
+            let is_per_version = highest.version > 0 && r.flag()?;
+            for version in 0..=usize::from(highest.version) {
+                if version > 0 && !is_per_version {
+                    levels[version] = levels[0];
+                    continue;
+                }
+                let levels = &mut levels[version][1..=highest.level.into()];
+                for (count, known) in (2..).zip(levels) {
+                    *known = r.small(count)?;
+                }
+            }
+        }
+        Ok(Layers { highest, versions, levels })
     }
-    Ok(())
+
+    /// Whether there can be several versions of each frame.
+    pub fn has_versions(&self) -> bool {
+        self.highest.version > 0
+    }
+
+    pub fn contains(&self, layer: Layer) -> bool {
+        layer.version <= self.highest.version && layer.level <= self.highest.level
+    }
+
+    /// Whether frames of a layer can use those of another one as references.
+    pub fn uses(&self, layer: Layer, other: Layer) -> bool {
+        let version = usize::from(layer.version);
+        self.versions[version] >> other.version & 1 == 1
+            && self.levels[version][usize::from(layer.level)] >> other.level & 1 == 1
+    }
+
+    /// Whether a version depends on another one, maybe through others in between. Each version
+    /// depends on itself.
+    pub fn depends(&self, version: u8, other: u8) -> bool {
+        version == other
+            || (other..version)
+                .filter(|&next| self.versions[usize::from(version)] >> next & 1 == 1)
+                .any(|next| self.depends(next, other))
+    }
+
+    /// The place of a frame among those of all versions, which are shown one after the other.
+    pub fn place(&self, order: i32, layer: Layer) -> i64 {
+        i64::from(order) * (i64::from(self.highest.version) + 1) + i64::from(layer.version)
+    }
 }
 
 impl PartitionTools {
@@ -678,5 +728,37 @@ impl FilterTools {
             offset_unit_is_superblock,
             deblocking_bits,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn layer(version: u8, level: u8) -> Layer {
+        Layer { version, level }
+    }
+
+    #[test]
+    fn layers_without_a_list() {
+        let layers = Layers::parse(&mut BitReader::new(&[0]), layer(2, 1)).unwrap();
+        assert!(layers.uses(layer(2, 1), layer(0, 0)) && layers.uses(layer(1, 0), layer(1, 0)));
+        assert!(!layers.uses(layer(0, 0), layer(1, 0)) && !layers.uses(layer(1, 0), layer(0, 1)));
+        assert!(layers.depends(2, 1) && !layers.depends(1, 2));
+        assert!(layers.contains(layer(2, 1)) && !layers.contains(layer(3, 0)));
+        // Three versions for each place in the order.
+        assert_eq!(layers.place(4, layer(1, 1)), 13);
+    }
+
+    #[test]
+    fn layers_with_a_list() {
+        // Version 1 uses itself and version 0, version 2 uses itself and version 1. Then the
+        // temporal levels: only those of version 1 use lower ones.
+        let bits = [0b1111_1011, 0b1011_1000];
+        let layers = Layers::parse(&mut BitReader::new(&bits), layer(2, 1)).unwrap();
+        assert!(layers.uses(layer(2, 0), layer(1, 0)) && !layers.uses(layer(2, 0), layer(0, 0)));
+        assert!(layers.depends(2, 0));
+        assert!(layers.uses(layer(1, 1), layer(0, 0)) && !layers.uses(layer(0, 1), layer(0, 0)));
+        assert!(!layers.uses(layer(2, 1), layer(1, 0)));
     }
 }

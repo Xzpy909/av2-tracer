@@ -11,7 +11,7 @@ An AV2 video decoder in pure Rust, with no dependencies and no unsafe code.
 
 ## Status
 
-In development, but most AV2 videos can be decoded. What works:
+The decoder has all the coding tools of the specification, and no gaps that are known:
 
 - Reading IVF and OBU files
 - Videos with 8 or 10 bits, in all chroma layouts, with all block sizes, prediction modes and
@@ -19,18 +19,16 @@ In development, but most AV2 videos can be decoded. What works:
 - Inter frames: motion vectors with all their predictions, warps, two references with masks, optical
   flow, interpolated blocks and frames, references of another size, and partial updates
 - Bridge frames, which are smaller copies of other frames
+- Videos with several layers, such as versions of each picture in different sizes, and several videos
+  in one stream
 - Intra block copy, which videos of screens use
 - Lossless videos, palettes, segments and tiles
 - Quantization matrices, also those that are sent with the video
 - All filters: deblocking, CDEF, CCSO, the guided detail filter and loop restoration
 - Film grain, which is added to the frames that are shown
 
-Every pixel is the same as with the reference software in 520 test videos made for this
+Every pixel is the same as with the reference software in 650 test videos made for this
 project. Damaged videos give errors, and never a panic.
-
-What is missing gives an error that says so:
-
-- Videos with several layers
 
 ## Use
 
@@ -50,6 +48,10 @@ for packet in StreamReader::new(&file)? {
 // The frames that are still waiting, because others could have been shown before them
 let last_frames = decoder.finish();
 ```
+
+If a video has several versions of each picture, all of them come out one after the other.
+`Frame::layer` tells which version it is, and `Frame::stream` tells different videos in the same
+stream apart.
 
 An example writes the decoded frames as raw samples, one plane after the other:
 

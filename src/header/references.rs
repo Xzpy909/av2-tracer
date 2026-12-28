@@ -1,11 +1,12 @@
 //! Earlier frames, and how frames choose the ones that they use.
 
-use super::{Filters, FrameKind, FrameSize, Grain};
+use super::{Filters, FrameKind, FrameSize, Grain, Layers};
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::frame::Picture;
 use crate::grid::Grid;
 use crate::motion::SavedMotion;
+use crate::obu::Layer;
 use crate::warp::Warp;
 use std::sync::Arc;
 
@@ -31,6 +32,7 @@ pub(crate) fn distance(first: Order, second: Order) -> i32 {
 pub(crate) struct StoredFrame {
     pub picture: Arc<Picture>,
     pub kind: FrameKind,
+    pub layer: Layer,
     pub long_term_id: Option<u32>,
     /// Whether the frame is shown at all, unless a later frame asks for it.
     pub is_shown: bool,
@@ -59,6 +61,8 @@ impl StoredFrame {
 pub(crate) struct Slot {
     pub frame: Arc<StoredFrame>,
     pub order: Order,
+    /// The same with several versions of each frame, as a number for each of them.
+    pub place: i64,
     /// Whether the frame is shown when its time has come.
     pub is_waiting: bool,
     /// The film grain to show the frame with.
@@ -70,11 +74,13 @@ pub(crate) struct Slots {
     pub slots: [Option<Slot>; Slots::COUNT],
     /// The slots that the current frame can use, as bits.
     pub allowed: u32,
+    /// The layer of the current frame.
+    pub layer: Layer,
 }
 
 impl Default for Slots {
     fn default() -> Self {
-        Slots { slots: std::array::from_fn(|_| None), allowed: u32::MAX }
+        Slots { slots: std::array::from_fn(|_| None), allowed: u32::MAX, layer: Layer::default() }
     }
 }
 
@@ -82,10 +88,22 @@ impl Slots {
     pub const COUNT: usize = 16;
 
     /// The same frames without their places in the order, so that only their samples can be used.
-    pub fn without_order(&self) -> Self {
+    /// Versions that do not depend on the current one keep them.
+    pub fn without_order(&self, layers: &Layers) -> Self {
         let mut slots = self.slots.clone();
-        slots.iter_mut().flatten().for_each(|slot| slot.order = None);
-        Slots { slots, allowed: self.allowed }
+        for slot in slots.iter_mut().flatten() {
+            if layers.depends(slot.frame.layer.version, self.layer.version) {
+                slot.order = None;
+            }
+        }
+        Slots { slots, ..*self }
+    }
+
+    /// Only those frames that the layer of the current one can use.
+    pub fn in_reach(&self, layers: &Layers) -> Self {
+        let is_used = |slot: &Slot| layers.uses(self.layer, slot.frame.layer);
+        let slots = self.slots.each_ref().map(|slot| slot.clone().filter(is_used));
+        Slots { slots, ..*self }
     }
 
     pub fn get(&self, index: usize) -> Result<&Slot> {
@@ -131,14 +149,19 @@ impl Slots {
             let distance = distance(Some(order), Some(slot_order));
             let size = slot.frame.size();
             let base_index = slot.frame.base_index as i32;
-            let score = base_index + time_score(distance.abs(), latest > order)
+            let version = slot.frame.layer.version;
+            let versions_below = i32::from(self.layer.version) - i32::from(version);
+            let score = base_index + time_score(distance.abs() + versions_below, latest > order)
                 - ((size.width * size.height).ilog2() as i32) * 32;
-            let is_new = |other: &Candidate| (other.score, other.order) != (score, slot_order);
+            let is_new = |other: &Candidate| {
+                (other.score, other.order, other.version) != (score, slot_order, version)
+            };
             if has_right_size(slot) && candidates.iter().all(is_new) {
                 candidates.push(Candidate {
                     index,
                     score,
                     order: slot_order,
+                    version,
                     distance,
                     base_index,
                 });
@@ -174,6 +197,7 @@ struct Candidate {
     index: usize,
     score: i32,
     order: i32,
+    version: u8,
     distance: i32,
     base_index: i32,
 }
@@ -233,8 +257,14 @@ mod tests {
 
     #[test]
     fn reference_to_leave_out() {
-        let candidate =
-            |distance, base_index| Candidate { index: 0, score: 0, order: 0, distance, base_index };
+        let candidate = |distance, base_index| Candidate {
+            index: 0,
+            score: 0,
+            order: 0,
+            version: 0,
+            distance,
+            base_index,
+        };
         let candidates = [candidate(1, 90), candidate(4, 90), candidate(-9, 90), candidate(8, 10)];
         assert_eq!(find_worst(&candidates), Some(1));
         assert_eq!(find_worst(&[candidate(0, 90)]), None);

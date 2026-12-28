@@ -21,6 +21,8 @@ pub(crate) struct OwnMatrices {
 /// The matrices of one level for each plane: only luma, or all three.
 struct Level {
     planes: Vec<PlaneMatrices>,
+    /// The version of the video that they came with.
+    version: u8,
 }
 
 /// The matrices of a plane, row after row.
@@ -36,7 +38,7 @@ struct PlaneMatrices {
 
 impl OwnMatrices {
     /// Reads the matrices of an OBU. They replace earlier ones of the same level.
-    pub fn parse(&mut self, data: &[u8]) -> Result<()> {
+    pub fn parse(&mut self, data: &[u8], version: u8) -> Result<()> {
         let r = &mut BitReader::new(data);
         let updates = r.bits(LEVELS as u32)?;
         let planes = if r.flag()? { 3 } else { 1 };
@@ -46,7 +48,10 @@ impl OwnMatrices {
         for (i, level) in self.levels.iter_mut().enumerate() {
             if updates >> i & 1 == 1 {
                 let is_default = r.flag()?;
-                *level = if is_default { None } else { Some(Arc::new(Level::parse(r, planes)?)) };
+                *level = match is_default {
+                    true => None,
+                    false => Some(Arc::new(Level::parse(r, planes, version)?)),
+                };
                 self.new |= 1 << i;
             }
         }
@@ -58,12 +63,12 @@ impl OwnMatrices {
         self.new = 0;
     }
 
-    /// Goes back to the matrices of the specification, except for the levels that are new.
-    pub fn reset(&mut self) {
+    /// Goes back to the matrices of the specification, except for the levels that are new,
+    /// and those from versions that do not count.
+    pub fn reset(&mut self, counts: impl Fn(u8) -> bool) {
         for (i, level) in self.levels.iter_mut().enumerate() {
-            if self.new >> i & 1 == 0 {
-                *level = None;
-            }
+            let stays = |level: &Arc<Level>| self.new >> i & 1 == 1 || !counts(level.version);
+            *level = level.take().filter(stays);
         }
     }
 
@@ -93,7 +98,7 @@ impl OwnMatrices {
 }
 
 impl Level {
-    fn parse(r: &mut BitReader, count: usize) -> Result<Self> {
+    fn parse(r: &mut BitReader, count: usize, version: u8) -> Result<Self> {
         let mut planes = vec![PlaneMatrices::default(); count];
         for i in 0..count {
             planes[i].square = match i > 0 && r.flag()? {
@@ -123,7 +128,7 @@ impl Level {
                 parse_matrix(r, TxSize::new(2, 3), false)?
             };
         }
-        Ok(Level { planes })
+        Ok(Level { planes, version })
     }
 }
 
@@ -191,14 +196,16 @@ mod tests {
         let level = "0 0 0000001000001 0000001000001 1";
         let data = pack(&format!("000000000000110 0 {level} {level}"));
         let mut matrices = OwnMatrices::default();
-        matrices.parse(&data).unwrap();
-        matrices.reset();
+        matrices.parse(&data, 2).unwrap();
+        matrices.reset(|_| true);
         let size = TxSize::new(3, 2);
         assert_eq!(matrices.get(1, 0, size), Some(&[32; 32][..]));
         assert_eq!(matrices.get(1, 0, TxSize::new(4, 3)), None);
         assert_eq!(matrices.get(3, 0, size), None);
         matrices.start_packet();
-        matrices.reset();
+        matrices.reset(|version| version != 2);
+        assert!(matrices.get(1, 0, size).is_some());
+        matrices.reset(|version| version == 2);
         assert_eq!(matrices.get(1, 0, size), None);
     }
 }
