@@ -101,7 +101,7 @@ impl Tile<'_> {
         let size = block.size;
         let whole = size.largest_transform();
         let group = usize::from(block.info.skip_coding);
-        let is_copy = usize::from(block.info.vector.is_some());
+        let is_copy = usize::from(block.info.has_motion());
         self.parts.clear();
         if block.lossless {
             let is_large = size.index() > 0
@@ -186,7 +186,7 @@ impl Tile<'_> {
     ) {
         let count = coefficients.count;
         coefficients.secondary = None;
-        if block.info.vector.is_some() {
+        if block.info.has_motion() {
             coefficients.kind = self.read_copy_type(block, size, count);
             let is_large = size.width().min(size.height()) >= 16;
             if coefficients.kind == TxType::DctDct
@@ -362,14 +362,21 @@ impl Tile<'_> {
         (x, y): (usize, usize),
         size: TxSize,
     ) -> TxType {
-        if block.info.vector.is_some() {
+        if block.info.has_motion() {
             // The type of the luma transform at the same place, if it is in this block.
             let (shift_x, shift_y) = self.layout.shifts();
             let place = ((y << shift_y).max(block.row), (x << shift_x).max(block.column));
             let luma = self.output.transforms[0][place];
             if block.lossless {
-                return if (luma.width, luma.height) != (4, 4) {
-                    TxType::Identity
+                if (luma.width, luma.height) != (4, 4) {
+                    return TxType::Identity;
+                }
+                // Blocks that share their color with earlier ones use only their first transform.
+                let starts_chroma = block
+                    .chroma
+                    .is_some_and(|chroma| (chroma.row, chroma.column) == (block.row, block.column));
+                return if self.header.inter.is_some() && starts_chroma {
+                    luma.kind
                 } else {
                     self.output.transforms[0][(block.row, block.column)].kind
                 };

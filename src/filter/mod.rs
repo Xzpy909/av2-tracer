@@ -9,7 +9,7 @@ mod stripe;
 mod wiener;
 
 use crate::grid::Grid;
-use crate::header::{FrameHeader, SequenceHeader};
+use crate::header::{FrameHeader, InterHeader, SequenceHeader};
 use crate::tile::Decoded;
 use std::ops::Range;
 
@@ -81,6 +81,13 @@ pub(crate) fn filter_frame(sequence: &SequenceHeader, header: &FrameHeader, deco
     };
     let bit_depth = sequence.info.bit_depth;
     let context = Context { sequence, header, decoded, bit_depth, regions };
+    if header.inter.as_ref().is_some_and(InterHeader::is_interpolated) {
+        if header.deblocks_interpolation {
+            deblocking::filter_interpolated(&context, &mut planes);
+        }
+        decoded.planes = planes;
+        return;
+    }
     deblocking::filter(&context, &mut planes);
 
     let restores = filters.restoration.iter().any(Option::is_some) || filters.guided.is_some();

@@ -4,8 +4,8 @@
 use super::stripe::Stripe;
 use super::Area;
 use crate::grid::Grid;
-use crate::header::GuidedFilter;
-use crate::tables::guided::{BIASES, CORRECTIONS, LIMITS, WEIGHTS};
+use crate::header::{FrameHeader, GuidedFilter};
+use crate::tables::guided::{BIASES, INTER_CORRECTIONS, INTRA_CORRECTIONS, LIMITS, WEIGHTS};
 use crate::transform::round_shift_even;
 
 /// The samples to look at, as rows and columns. Each stands for the one on the opposite side too.
@@ -33,25 +33,55 @@ const PLACES: [(isize, isize); 18] = [
 /// The directions in which to look for changes: vertical, horizontal and two diagonal ones.
 const DIRECTIONS: [(isize, isize); 4] = [(1, 0), (0, 1), (1, 1), (-1, 1)];
 
-/// How many steps of the three sums the table of corrections has on each side of zero.
-const STEPS: i32 = 8;
-
 /// The size of a part of the frame, together with one sample on each side.
 const SIZE: usize = 66;
 
 pub(super) struct Guided {
     pub unit_size: usize,
-    /// Which tables to use.
-    strength: usize,
+    limits: &'static [[i16; 4]; 22],
+    weights: &'static [[[i16; 4]; 22]; 3],
+    biases: [i16; 3],
+    corrections: &'static [i8],
+    /// How many steps of the three sums the table of corrections has on each side of zero.
+    steps: i32,
     scale: i32,
     bit_depth: u8,
 }
 
+/// Which tables to use for a frame, by how far away its first references are.
+fn distance_class(header: &FrameHeader) -> usize {
+    let Some(inter) = header.inter.as_ref().filter(|_| !header.is_intra()) else { return 0 };
+    let nearest = inter.references.iter().take(2).filter(|reference| reference.order.is_some());
+    match nearest.map(|reference| reference.distance.abs()).max().unwrap_or(0) {
+        1 => 1,
+        2 => 2,
+        3..=5 => 3,
+        6..=10 => 4,
+        _ => 5,
+    }
+}
+
 impl Guided {
-    pub fn new(filter: &GuidedFilter, base_index: usize, bit_depth: u8) -> Self {
-        let quality = base_index as i32 - 85 - 24 * (i32::from(bit_depth) - 8);
+    pub fn new(filter: &GuidedFilter, header: &FrameHeader, bit_depth: u8) -> Self {
+        let distance = distance_class(header);
+        let base = if distance == 0 { 85 } else { 110 };
+        let index = header.quantization.base_index as i32;
+        let quality = index - base - 24 * (i32::from(bit_depth) - 8);
         let strength = ((quality - 37) / 25).clamp(0, 2) as usize + filter.strength;
-        Guided { unit_size: filter.unit_size, strength, scale: filter.scale, bit_depth }
+        let (corrections, steps) = match distance {
+            0 => (&INTRA_CORRECTIONS[strength][..], 8),
+            _ => (&INTER_CORRECTIONS[distance - 1][strength][..], 5),
+        };
+        Guided {
+            unit_size: filter.unit_size,
+            limits: &LIMITS[distance][strength],
+            weights: &WEIGHTS[distance][strength],
+            biases: BIASES[distance][strength],
+            corrections,
+            steps,
+            scale: filter.scale,
+            bit_depth,
+        }
     }
 
     /// Changes blocks in a part of the frame with at most 64 samples in both directions.
@@ -81,9 +111,8 @@ impl Guided {
         sums: &[i32; 4],
     ) {
         let class = usize::from(sums[0] <= sums[1]) + 2 * usize::from(sums[2] <= sums[3]);
-        let limits = &LIMITS[self.strength];
-        let weights = &WEIGHTS[self.strength];
-        let mut totals = BIASES[self.strength].map(|bias| [i32::from(bias); 4]);
+        let (limits, weights, steps) = (self.limits, self.weights, self.steps);
+        let mut totals = self.biases.map(|bias| [i32::from(bias); 4]);
         let square = |down, right| {
             let first = source.row((x, y), (down, right), 2);
             let second = source.row((x, y + 1), (down, right), 2);
@@ -119,10 +148,10 @@ impl Guided {
         let max = (1 << self.bit_depth) - 1;
         for i in 0..4 {
             let index = totals.iter().fold(0, |index, totals| {
-                let step = round_shift_even(totals[i] * STEPS, 15).clamp(-STEPS, STEPS - 1);
-                index * 2 * STEPS + step + STEPS
+                let step = round_shift_even(totals[i] * steps, 15).clamp(-steps, steps - 1);
+                index * 2 * steps + step + steps
             });
-            let correction = i32::from(CORRECTIONS[self.strength][index as usize]);
+            let correction = i32::from(self.corrections[index as usize]);
             let correction =
                 round_shift_even(correction * self.scale, 12 - u32::from(self.bit_depth));
             let sample = &mut output[(y + i / 2, x + i % 2)];

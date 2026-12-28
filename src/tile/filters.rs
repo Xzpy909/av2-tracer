@@ -4,8 +4,8 @@ use super::{Block, Tile, Tree};
 use crate::bits::undo_distance;
 use crate::grid::Grid;
 use crate::header::{
-    coefficient_count, has_coefficient, FrameHeader, RestorationKind, SequenceHeader, WienerFilter,
-    WIENER_RANGES,
+    coefficient_count, has_coefficient, FrameHeader, RestorationKind, SequenceHeader, Slot,
+    WienerFilter, WIENER_RANGES,
 };
 
 /// CDEF works with squares of this size, in units of four samples.
@@ -33,7 +33,7 @@ pub(crate) struct FilterChoices {
 }
 
 impl FilterChoices {
-    pub fn new(sequence: &SequenceHeader, header: &FrameHeader) -> Self {
+    pub fn new(sequence: &SequenceHeader, header: &FrameHeader, references: &[Slot]) -> Self {
         let filters = &header.filters;
         let (width, height) = (4 * header.size.columns, 4 * header.size.rows);
         let offset_size = 1 << filters.offset_unit_log2;
@@ -50,11 +50,15 @@ impl FilterChoices {
                 }
                 None => Grid::default(),
             },
-            offsets: std::array::from_fn(|plane| match filters.sample_offsets[plane] {
-                Some(_) => {
-                    Grid::new(height.div_ceil(offset_size), width.div_ceil(offset_size), false)
+            offsets: std::array::from_fn(|plane| {
+                let Some(offsets) = &filters.sample_offsets[plane] else { return Grid::default() };
+                let known = offsets.units_from.and_then(|index| references.get(index));
+                let known = known.map(|slot| &slot.frame.offset_units[plane]);
+                let (rows, columns) = (height.div_ceil(offset_size), width.div_ceil(offset_size));
+                match known {
+                    Some(known) if known.has_size(rows, columns) => known.clone(),
+                    _ => Grid::new(rows, columns, false),
                 }
-                None => Grid::default(),
             }),
             restoration: std::array::from_fn(|plane| match &filters.restoration[plane] {
                 Some(restoration) => {
@@ -95,6 +99,12 @@ impl Tile<'_> {
     pub(super) fn read_filter_choices(&mut self, block: &Block) {
         self.read_guided_choice(block);
         self.read_cdef_choice(block);
+        self.read_offset_choices(block);
+    }
+
+    /// Like `read_filter_choices`, for blocks that are just copies of a reference.
+    pub(super) fn read_copy_choices(&mut self, block: &Block) {
+        self.read_guided_choice(block);
         self.read_offset_choices(block);
     }
 
@@ -162,7 +172,8 @@ impl Tile<'_> {
         }
         let (row, column) = (block.row / units, block.column / units);
         for plane in 0..3 {
-            if filters.sample_offsets[plane].is_some() {
+            let offsets = filters.sample_offsets[plane].as_ref();
+            if offsets.is_some_and(|offsets| offsets.units_from.is_none()) {
                 let choices = &mut self.output.filters.offsets[plane];
                 let has_left = block.column >= self.columns.start + units;
                 let context = 2 * usize::from(has_left && choices[(row, column - 1)]);

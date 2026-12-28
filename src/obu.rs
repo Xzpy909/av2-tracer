@@ -15,8 +15,16 @@ pub(crate) enum ObuKind {
     OpenLoopKey,
     /// Tiles of any other frame.
     TileGroup,
-    /// Frames that this crate cannot decode yet: those that show or continue earlier ones.
-    OtherFrame,
+    /// Tiles of a frame after which the video can go on with a different quality.
+    Switch,
+    /// Shows an earlier frame.
+    ExistingFrame,
+    /// A frame that is interpolated between two earlier ones.
+    InterpolatedFrame,
+    /// An earlier frame with a new size.
+    Bridge,
+    /// Tiles of a frame from which decoding can start if some earlier key frames are there.
+    RandomAccess,
     QuantizationMatrix,
     /// Metadata, padding and kinds that are not defined yet. These are skipped.
     Other,
@@ -25,6 +33,8 @@ pub(crate) enum ObuKind {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Obu<'a> {
     pub kind: ObuKind,
+    /// Whether the frame comes after the next open key frame, but is shown before it.
+    pub is_leading: bool,
     /// The number of the version of the frame, if there are several, and that of the video.
     pub layer: u8,
     pub stream: u8,
@@ -47,10 +57,15 @@ pub(crate) fn read_obu(data: &[u8]) -> Result<(Obu<'_>, &[u8])> {
         4 => ObuKind::ClosedLoopKey,
         5 => ObuKind::OpenLoopKey,
         6 | 7 => ObuKind::TileGroup,
-        10..=14 | 19 | 21 => ObuKind::OtherFrame,
+        10 => ObuKind::Switch,
+        11 | 12 => ObuKind::ExistingFrame,
+        13 | 14 => ObuKind::InterpolatedFrame,
+        19 => ObuKind::Bridge,
+        21 => ObuKind::RandomAccess,
         22 => ObuKind::QuantizationMatrix,
         _ => ObuKind::Other,
     };
+    let is_leading = matches!(header >> 2 & 31, 6 | 11 | 13);
     let mut layers = 0;
     if header & 0x80 != 0 {
         (layers, payload) = match payload.split_first() {
@@ -58,7 +73,7 @@ pub(crate) fn read_obu(data: &[u8]) -> Result<(Obu<'_>, &[u8])> {
             None => return Err(DecodeError::Invalid("an OBU header is missing")),
         };
     }
-    Ok((Obu { kind, layer: layers >> 5, stream: layers & 31, payload }, rest))
+    Ok((Obu { kind, is_leading, layer: layers >> 5, stream: layers & 31, payload }, rest))
 }
 
 #[cfg(test)]

@@ -21,14 +21,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     let data = std::fs::read(input)?;
     let mut count = 0;
     let start = std::time::Instant::now();
-    for unit in StreamReader::new(&data)? {
-        for frame in decoder.decode(unit?)? {
-            count += 1;
-            if let Some(output) = &mut output {
-                write_frame(output, &frame)?;
-            }
+    let mut write_all = |frames: Vec<Frame>| {
+        count += frames.len();
+        match &mut output {
+            Some(output) => frames.iter().try_for_each(|frame| write_frame(output, frame)),
+            None => Ok(()),
         }
+    };
+    for unit in StreamReader::new(&data)? {
+        write_all(decoder.decode(unit?)?)?;
     }
+    write_all(decoder.finish())?;
     eprintln!("{count} frames in {:.2} seconds", start.elapsed().as_secs_f64());
     Ok(())
 }

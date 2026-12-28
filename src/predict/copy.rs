@@ -68,24 +68,47 @@ fn mix(first: u16, second: u16, part: i32) -> u16 {
     (i32::from(first) * (16 - part) + i32::from(second) * part) as u16
 }
 
-/// Adapts a block that was copied from the same plane to the samples around it. They are
-/// compared with those around the source.
+/// Where a block is, and what it can be compared with to adapt its brightness.
+pub(crate) struct Surroundings<'a> {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    /// The plane that the block was copied from, if it is another one.
+    pub source: Option<&'a Grid<u16>>,
+    /// Where the block starts there.
+    pub start: (i32, i32),
+    /// The size of the plane, and of the one with the source.
+    pub plane_size: (usize, usize),
+    pub source_size: (usize, usize),
+    pub has_above: bool,
+    pub has_left: bool,
+    pub is_luma: bool,
+}
+
+/// How many fractional bits the factor for the brightness has.
+const FACTOR_BITS: u32 = 8;
+
+/// Adapts a block to the samples around it. They are compared with those around the source to
+/// find a factor, if there is none yet. This gives the factor.
 pub(crate) fn adapt_brightness(
     plane: &mut Grid<u16>,
-    copy: &Copy,
-    (has_above, has_left): (bool, bool),
+    around: &Surroundings,
+    known_factor: Option<i64>,
     bit_depth: u8,
-) {
-    const SHIFT: u32 = 8;
-    let &Copy { x, y, width, height, distance, plane_size } = copy;
+) -> i64 {
+    const SHIFT: u32 = FACTOR_BITS;
+    let &Surroundings { x, y, width, height, plane_size, source_size, .. } = around;
+    let most = if around.is_luma { 16 } else { 8 };
     // Only powers of two are possible.
-    let usable = |place: usize, length: usize, size: usize| match length.min(size - place).min(16) {
+    let usable = |place: usize, length: usize, size: usize| match length.min(size - place).min(most)
+    {
         12 => 8,
         length => length,
     };
     let columns = usable(x, width, plane_size.0);
     let rows = usable(y, height, plane_size.1);
-    let (above, left) = match (has_above, has_left) {
+    let (above, left) = match (around.has_above, around.has_left) {
         (true, true) => match (columns, rows) {
             (16, 16) => (16, 16),
             (5.., 5..) => (8, 8),
@@ -98,12 +121,11 @@ pub(crate) fn adapt_brightness(
         (false, false) => (0, 0),
     };
 
-    let whole = |distance: i32| (distance + 8 - i32::from(distance < 0)) >> 4;
-    let (source_x, source_y) = (x as i32 + whole(distance.0), y as i32 + whole(distance.1));
+    let source_plane = around.source.unwrap_or(plane);
     let source = |i: i32, j: i32| {
-        let row = (source_y + i).clamp(0, plane_size.1 as i32 - 1);
-        let column = (source_x + j).clamp(0, plane_size.0 as i32 - 1);
-        i64::from(plane[(row as usize, column as usize)])
+        let row = (around.start.1 + i).clamp(0, source_size.1 as i32 - 1);
+        let column = (around.start.0 + j).clamp(0, source_size.0 as i32 - 1);
+        i64::from(source_plane[(row as usize, column as usize)])
     };
     let (mut sum_x, mut sum_y, mut sum_xy, mut sum_xx) = (0, 0, 0, 0);
     let mut add = |source: i64, sample: u16| {
@@ -124,19 +146,21 @@ pub(crate) fn adapt_brightness(
         add(source(i as i32, -1), plane[(y + i, x - 1)]);
     }
 
-    let mut factor = 1 << SHIFT;
+    let mut factor = known_factor.unwrap_or(1 << SHIFT);
     let mut offset = -(1 << (SHIFT - 1));
     let count = (above + left) as i64;
     if count > 0 {
         let shared = sum_xy - sum_x * sum_y / count;
         let divided = sum_xx - sum_x * sum_x / count;
-        if shared != 0 && divided != 0 {
+        if known_factor.is_none() && shared != 0 && divided != 0 {
             factor = match divide_signed(shared, divided) {
                 0 => factor,
                 factor => i64::from(factor),
             };
         }
         offset = ((sum_y << SHIFT) - sum_x * factor) / count;
+    } else if !around.is_luma {
+        factor = 1 << SHIFT;
     }
     let max = (1 << bit_depth) - 1;
     for i in 0..height {
@@ -145,6 +169,7 @@ pub(crate) fn adapt_brightness(
             *sample = value.clamp(0, max) as u16;
         }
     }
+    factor
 }
 
 #[cfg(test)]
@@ -185,7 +210,20 @@ mod tests {
         plane.fill(7..12, 7..12, 50);
         let copy = copy((-4 * 16, -4 * 16));
         copy_block(&mut plane, &copy, &mut [0; 64 * 64]);
-        adapt_brightness(&mut plane, &copy, (true, true), 8);
+        let around = Surroundings {
+            x: 8,
+            y: 8,
+            width: 4,
+            height: 4,
+            source: None,
+            start: (4, 4),
+            plane_size: (16, 16),
+            source_size: (16, 16),
+            has_above: true,
+            has_left: true,
+            is_luma: true,
+        };
+        adapt_brightness(&mut plane, &around, None, 8);
         // The samples around the block are 50, and those around the source 42.5 on average.
         assert_eq!(plane.row(8, 8..12), [47, 57, 67, 77]);
     }

@@ -3,13 +3,19 @@
 mod copy;
 mod directional;
 mod edges;
+mod flow;
 mod from_luma;
+mod masks;
 mod matrix;
+mod motion;
 
-pub(crate) use copy::{adapt_brightness, copy_block, Copy};
+pub(crate) use copy::{adapt_brightness, copy_block, Copy, Surroundings};
 pub(crate) use directional::Direction;
 pub(crate) use edges::Around;
+pub(crate) use flow::{Changes, Gradients};
 pub(crate) use from_luma::{predict_from_luma, FromLuma, LumaReference};
+pub(crate) use masks::{fill_difference, fill_wedge, intra_weight, weight_at, Mask, MASK_STRIDE};
+pub(crate) use motion::{interpolate, warp_small_square, warp_square, Area, Layer, Scale, Source};
 
 use crate::block::Mode;
 use crate::grid::Grid;
@@ -74,7 +80,7 @@ pub(crate) fn predict(
 }
 
 /// Finds a factor and a shift that together are about the same as a division.
-fn divisor(value: u64) -> (u64, u32) {
+pub(crate) fn divisor(value: u64) -> (u64, u32) {
     const BITS: u32 = 7;
     #[rustfmt::skip]
     const FACTORS: [u16; 129] = [
@@ -97,6 +103,13 @@ fn divisor(value: u64) -> (u64, u32) {
         rest << (BITS - log2)
     };
     (u64::from(FACTORS[index as usize]), log2 + 9)
+}
+
+/// About the quotient of two numbers, rounded to the nearest one.
+pub(crate) fn divide_by_table(value: i64, by: u64) -> i64 {
+    let (factor, shift) = divisor(by);
+    let size = (value.unsigned_abs() * factor + (1 << (shift - 1))) >> shift;
+    value.signum() * size as i64
 }
 
 fn divide(value: u64, by: u64) -> u64 {

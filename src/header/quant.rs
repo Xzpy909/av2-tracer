@@ -35,22 +35,28 @@ fn read_change(r: &mut BitReader) -> Result<i32> {
 
 impl Quantization {
     /// Reads the settings for the whole frame.
-    pub fn parse(r: &mut BitReader, sequence: &SequenceHeader) -> Result<Self> {
+    /// Interpolated frames only need the index and some of the changes.
+    pub fn parse(
+        r: &mut BitReader,
+        sequence: &SequenceHeader,
+        is_interpolated: bool,
+    ) -> Result<Self> {
         let tools = &sequence.transform;
         let bits = if sequence.info.bit_depth == 8 { 8 } else { 9 };
         let base_index = r.bits(bits)? as usize;
         if base_index > max_index(sequence.info.bit_depth) {
             return Err(DecodeError::Invalid("a quantizer index is too large"));
         }
+        let frame_uv_dc = tools.frame_uv_dc && !is_interpolated;
         let mut dc = [0; 3];
         let mut ac = [0; 3];
-        if tools.frame_y_dc {
+        if tools.frame_y_dc && !is_interpolated {
             dc[0] = read_change(r)?;
         }
-        if sequence.info.layout.planes() > 1 && (tools.frame_uv_ac || tools.frame_uv_dc) {
+        if sequence.info.layout.planes() > 1 && (tools.frame_uv_ac || frame_uv_dc) {
             let different = tools.separate_uv_delta && r.flag()?;
             for plane in 1..if different { 3 } else { 2 } {
-                if tools.frame_uv_dc {
+                if frame_uv_dc {
                     dc[plane] = read_change(r)?;
                 }
                 if tools.frame_uv_ac {
@@ -72,6 +78,22 @@ impl Quantization {
             ac_change: std::array::from_fn(|plane| ac[plane] + base_ac[plane]),
             ..Default::default()
         })
+    }
+
+    /// The settings for a frame that is made from two others, given by their quantizer indices
+    /// and the changes for the color planes.
+    pub fn between(first: (usize, [i32; 2]), second: (usize, [i32; 2])) -> Self {
+        let mut ac_change = [0; 3];
+        for plane in 0..2 {
+            ac_change[plane + 1] = (first.1[plane] + second.1[plane] + 1) >> 1;
+        }
+        let base_index = (first.0 + second.0).div_ceil(2);
+        Quantization { base_index, ac_change, ..Default::default() }
+    }
+
+    /// What to add to the index for the color planes. Later frames can use this.
+    pub fn chroma_change(&self) -> [i32; 2] {
+        [self.ac_change[1], self.ac_change[2]]
     }
 
     /// Reads the settings that depend on segments.

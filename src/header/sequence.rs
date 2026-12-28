@@ -91,27 +91,101 @@ pub(crate) struct FrameFields {
     pub monotonic_output: bool,
 }
 
+impl FrameFields {
+    /// The number of bits for the number of a slot.
+    pub fn slot_bits(&self) -> u32 {
+        self.references.next_power_of_two().ilog2()
+    }
+}
+
 /// When to move the best candidate for a motion vector to the front.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CandidateOrder {
+    #[default]
     Unchanged,
     /// Only if there are many candidates next to the block.
     Constrained,
     Sorted,
 }
 
+/// The tools for blocks that move, besides plain copies. Frames can leave some of them out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MotionModes {
+    /// The inter prediction is blended with an intra prediction.
+    pub inter_intra: bool,
+    /// The motion of the blocks around gives a warp.
+    pub local_warp: bool,
+    /// A warp with changes that are in the stream.
+    pub delta_warp: bool,
+    /// The warp of a block next to this one goes on.
+    pub extended_warp: bool,
+}
+
+/// Which blocks correct their motion with the optical flow between their two references.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OpticalFlow {
+    #[default]
+    Off,
+    /// Each block says if it does.
+    PerBlock,
+    All,
+    PerFrame,
+}
+
 /// Tools for blocks that are copied from somewhere else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MotionTools {
     /// The last few vectors are candidates for the next blocks.
     pub vector_bank: bool,
     pub candidate_order: CandidateOrder,
-    /// How many bits there can be for the choice of a candidate when a block is a copy from the
-    /// same frame, and whether frames can change that.
+    /// How many bits there can be for the choice of a candidate, and whether frames can change
+    /// that.
+    pub vector_bits: usize,
+    pub vector_bits_can_change: bool,
+    /// The same for blocks that are a copy from the same frame.
     pub block_vector_bits: usize,
     pub block_vector_bits_can_change: bool,
     /// Copied blocks can be adapted to the brightness around them.
     pub adapted_brightness: bool,
+    pub modes: MotionModes,
+    pub modes_can_change: bool,
+    /// Warps in the stream can have all six parameters.
+    pub six_parameters: bool,
+    /// Two predictions can be blended with masks.
+    pub masks: bool,
+    /// Motion vectors of earlier frames are candidates.
+    pub temporal_vectors: bool,
+    /// Only the nearest frames give such vectors.
+    pub fewer_temporal_vectors: bool,
+    /// Motion can be followed through several frames.
+    pub trajectories: bool,
+    /// Frames can list their references instead of taking the best ones.
+    pub explicit_references: bool,
+    /// How many of the references can be used twice in the same block.
+    pub same_reference_pairs: usize,
+    /// Temporally interpolated prediction: a picture that is made from two references.
+    pub interpolation: bool,
+    /// The interpolated picture can be shown as a frame.
+    pub interpolated_frames: bool,
+    pub fills_holes: bool,
+    pub interpolated_quantizer: bool,
+    pub refines_interpolation: bool,
+    /// The two predictions of a block can have different weights.
+    pub weights: bool,
+    /// Where one of the predictions lies outside of its frame, only the other one counts.
+    pub implicit_masks: bool,
+    /// The deblocking filter also works inside of blocks whose parts have different vectors.
+    pub deblocks_parts: bool,
+    pub optical_flow: OpticalFlow,
+    /// Vectors can be refined by comparing the two references.
+    pub refinement: bool,
+    /// Frames can keep parts of a reference.
+    pub partial_updates: bool,
+    pub adaptive_differences: bool,
+    pub derived_signs: bool,
+    /// Blocks can have less precise vectors than the rest of the frame.
+    pub block_precision: bool,
+    pub global_motion: bool,
 }
 
 /// How blocks can be split.
@@ -119,6 +193,8 @@ pub(crate) struct MotionTools {
 pub(crate) struct PartitionTools {
     /// Luma and chroma can be split in different ways.
     pub separate_chroma: bool,
+    /// The same for intra blocks in inter frames.
+    pub separate_chroma_inter: bool,
     pub extended: bool,
     pub uneven_4way: bool,
     /// The largest ratio of the longer side of a block to the shorter one.
@@ -150,12 +226,16 @@ pub(crate) struct TransformTools {
     pub intra_secondary: bool,
     pub inter_secondary: bool,
     pub chroma_dct_only: bool,
+    /// Inter blocks have their own sine transforms.
+    pub inter_sines: bool,
     pub reduced_partitions: bool,
     pub cross_chroma: bool,
     pub trellis: Choice,
     pub parity_hiding: bool,
     /// One set of probabilities is made from all tiles, instead of being taken from one tile.
     pub average_cdfs: bool,
+    /// The probabilities that a frame starts with come from two references.
+    pub blend_cdfs: bool,
     pub separate_uv_delta: bool,
     pub equal_ac_dc: bool,
     pub base_y_dc: i32,
@@ -397,13 +477,17 @@ fn skip_dependencies(r: &mut BitReader, temporal_layers: u32, layers: u32) -> Re
 impl PartitionTools {
     fn parse(r: &mut BitReader, single_picture: bool, monochrome: bool) -> Result<Self> {
         let separate_chroma = !monochrome && r.flag()?;
-        if separate_chroma && !single_picture {
-            r.flag()?; // The same for blocks in inter frames
-        }
+        let separate_chroma_inter = separate_chroma && !single_picture && r.flag()?;
         let extended = r.flag()?;
         let uneven_4way = extended && r.flag()?;
         let max_aspect_ratio = if r.flag()? { 2 << r.bits(1)? } else { 8 };
-        Ok(PartitionTools { separate_chroma, extended, uneven_4way, max_aspect_ratio })
+        Ok(PartitionTools {
+            separate_chroma,
+            separate_chroma_inter,
+            extended,
+            uneven_4way,
+            max_aspect_ratio,
+        })
     }
 }
 
@@ -421,61 +505,64 @@ impl MotionTools {
                 block_vector_bits: r.below(MAX_BLOCK_VECTORS - 1)? as usize + 1,
                 block_vector_bits_can_change: r.flag()?,
                 adapted_brightness: r.flag()?,
+                ..Default::default()
             });
         }
-        let motion_modes = r.bits(4)?;
-        if motion_modes != 0 {
-            r.flag()?;
-        }
-        if motion_modes & DELTA_WARP != 0 {
-            r.flag()?;
-        }
-        r.flag()?; // Masks
-        if r.flag()? {
-            r.flag()?;
-        }
+        let mut tools = MotionTools {
+            modes: MotionModes {
+                inter_intra: r.flag()?,
+                local_warp: r.flag()?,
+                delta_warp: r.flag()?,
+                extended_warp: r.flag()?,
+            },
+            ..Default::default()
+        };
+        tools.modes_can_change = tools.modes != MotionModes::default() && r.flag()?;
+        tools.six_parameters = tools.modes.delta_warp && r.flag()?;
+        tools.masks = r.flag()?;
+        tools.temporal_vectors = r.flag()?;
+        tools.fewer_temporal_vectors = tools.temporal_vectors && r.flag()?;
         fields.order_hint_bits = r.bits(4)? + 1;
-        let vector_bank = r.flag()?;
-        let candidate_order = parse_candidate_order(r)?;
-        r.flag()?; // Explicit reference frames
+        tools.vector_bank = r.flag()?;
+        tools.candidate_order = parse_candidate_order(r)?;
+        tools.explicit_references = r.flag()?;
         fields.references = if r.flag()? { r.bits(4)? + 1 } else { 8 };
         fields.long_term_id_bits = r.bits(3)?;
-        r.below(MAX_VECTORS - 1)?;
-        r.flag()?;
-        let block_vector_bits = r.below(MAX_BLOCK_VECTORS - 1)? as usize + 1;
-        let block_vector_bits_can_change = r.flag()?;
-        r.bits(2)?; // Compounds from the same frame
-        let interpolated_frames = r.flag()?;
-        let mut shows_interpolated = false;
-        if interpolated_frames {
-            shows_interpolated = !r.flag()?;
-            r.flag()?;
+        tools.vector_bits = r.below(MAX_VECTORS - 1)? as usize + 1;
+        tools.vector_bits_can_change = r.flag()?;
+        tools.block_vector_bits = r.below(MAX_BLOCK_VECTORS - 1)? as usize + 1;
+        tools.block_vector_bits_can_change = r.flag()?;
+        tools.same_reference_pairs = r.bits(2)? as usize;
+        tools.interpolation = r.flag()?;
+        if tools.interpolation {
+            tools.interpolated_frames = !r.flag()?;
+            tools.fills_holes = r.flag()?;
         }
-        r.flag()?; // Motion trajectories
-        let adapted_brightness = r.flag()?;
-        r.bits(2)?; // Weights and implicit masks
-        if r.flag()? && shows_interpolated {
-            r.flag()?;
-        }
-        let optical_flow = r.bits(2)?;
-        let refinement = r.flag()?;
-        if interpolated_frames && (optical_flow != 0 || refinement) {
-            r.flag()?;
-        }
-        r.bits(5)?; // Partial updates, precision of motion vectors and global motion
+        tools.trajectories = r.flag()?;
+        tools.adapted_brightness = r.flag()?;
+        tools.weights = r.flag()?;
+        tools.implicit_masks = r.flag()?;
+        tools.deblocks_parts = r.flag()?;
+        tools.interpolated_quantizer =
+            tools.interpolated_frames && tools.deblocks_parts && r.flag()?;
+        tools.optical_flow = match r.bits(2)? {
+            0 => OpticalFlow::Off,
+            1 => OpticalFlow::PerBlock,
+            2 => OpticalFlow::All,
+            _ => OpticalFlow::PerFrame,
+        };
+        tools.refinement = r.flag()?;
+        let refines = tools.optical_flow != OpticalFlow::Off || tools.refinement;
+        tools.refines_interpolation = tools.interpolation && refines && r.flag()?;
+        tools.partial_updates = r.flag()?;
+        tools.adaptive_differences = r.flag()?;
+        tools.derived_signs = r.flag()?;
+        tools.block_precision = r.flag()?;
+        tools.global_motion = r.flag()?;
         fields.short_refresh_flags = r.flag()?;
-        Ok(MotionTools {
-            vector_bank,
-            candidate_order,
-            block_vector_bits,
-            block_vector_bits_can_change,
-            adapted_brightness,
-        })
+        Ok(tools)
     }
 }
-
-/// The flag for warping with a difference, in the group of flags for motion modes.
-const DELTA_WARP: u32 = 1 << 1;
 
 fn parse_candidate_order(r: &mut BitReader) -> Result<CandidateOrder> {
     Ok(if r.flag()? {
@@ -495,9 +582,7 @@ impl TransformTools {
         let intra_secondary = r.flag()?;
         let inter_secondary = r.flag()?;
         let chroma_dct_only = !monochrome && r.flag()?;
-        if !single_picture {
-            r.flag()?; // Transforms for inter blocks
-        }
+        let inter_sines = !single_picture && r.flag()?;
         let reduced_partitions = r.flag()?;
         let cross_chroma = !monochrome && r.flag()?;
         let mut trellis = if r.flag()? { Choice::On } else { Choice::Off };
@@ -505,7 +590,11 @@ impl TransformTools {
             trellis = Choice::PerFrame;
         }
         let parity_hiding = trellis != Choice::On && r.flag()?;
-        let average_cdfs = single_picture || (r.flag()? && r.flag()?);
+        let (mut average_cdfs, mut blend_cdfs) = (single_picture, false);
+        if !single_picture && r.flag()? {
+            average_cdfs = r.flag()?;
+            blend_cdfs = !average_cdfs;
+        }
         let separate_uv_delta = !monochrome && r.flag()?;
         let equal_ac_dc = r.flag()?;
         let mut tools = TransformTools {
@@ -514,11 +603,13 @@ impl TransformTools {
             intra_secondary,
             inter_secondary,
             chroma_dct_only,
+            inter_sines,
             reduced_partitions,
             cross_chroma,
             trellis,
             parity_hiding,
             average_cdfs,
+            blend_cdfs,
             separate_uv_delta,
             equal_ac_dc,
             base_y_dc: 0,

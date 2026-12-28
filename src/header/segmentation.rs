@@ -41,18 +41,31 @@ impl Segment {
 pub(crate) struct Segmentation {
     pub enabled: bool,
     pub segments: SegmentFeatures,
+    /// Whether the blocks say to which segment they belong. Otherwise they belong to the same
+    /// ones as in an earlier frame.
+    pub updates: bool,
+    /// Whether blocks can say that they belong to the same segment as in the earlier frame.
+    pub temporal: bool,
     /// The segment of a block comes before its skip flag.
     pub before_skip: bool,
     pub last_active: usize,
 }
 
 impl Segmentation {
-    /// `known` are the segments of an earlier header, if there are some.
+    /// Whether blocks belong to the same segments as in an earlier frame.
+    pub fn keeps_map(&self) -> bool {
+        self.enabled && !self.updates
+    }
+
+    /// `known` are the segments of an earlier header, if there are some. `has_map` says if there
+    /// is an earlier frame with segments, and `can_predict` if blocks can refer to it.
     pub fn parse(
         r: &mut BitReader,
         known: Option<&SegmentFeatures>,
         can_change: bool,
         count: usize,
+        has_map: bool,
+        can_predict: bool,
     ) -> Result<Self> {
         if !r.flag()? {
             return Ok(Segmentation::default());
@@ -61,6 +74,8 @@ impl Segmentation {
             Some(segments) if !can_change || r.flag()? => *segments,
             _ => Segment::parse_all(r, count)?,
         };
+        let updates = !has_map || r.flag()?;
+        let temporal = has_map && updates && can_predict && r.flag()?;
         let mut before_skip = false;
         let mut last_active = 0;
         for (i, segment) in segments[..count].iter().enumerate() {
@@ -72,6 +87,6 @@ impl Segmentation {
                 last_active = i;
             }
         }
-        Ok(Segmentation { enabled: true, segments, before_skip, last_active })
+        Ok(Segmentation { enabled: true, segments, updates, temporal, before_skip, last_active })
     }
 }

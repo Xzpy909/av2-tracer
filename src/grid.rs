@@ -19,6 +19,20 @@ impl<T: Copy> Grid<T> {
         row * self.stride + column
     }
 
+    /// Whether the size is the same as that of another array.
+    pub fn is_like<U>(&self, other: &Grid<U>) -> bool {
+        self.stride == other.stride && self.data.len() == other.data.len()
+    }
+
+    /// An array with something from each value.
+    pub fn map<U: Copy>(&self, value: impl Fn(&T) -> U) -> Grid<U> {
+        Grid { data: self.data.iter().map(value).collect(), stride: self.stride }
+    }
+
+    pub fn has_size(&self, rows: usize, columns: usize) -> bool {
+        self.stride == columns && self.data.len() == rows * columns
+    }
+
     /// The distance between a value and the one below it in `tail`.
     pub fn stride(&self) -> usize {
         self.stride
