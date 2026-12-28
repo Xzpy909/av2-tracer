@@ -147,12 +147,20 @@ pub(crate) struct TransformTools {
 /// The filters that frames can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FilterTools {
+    /// Whether filters use samples of other tiles.
+    pub across_tiles: bool,
     pub cdef: bool,
+    /// Frames say whether CDEF is for blocks without coefficients too.
+    pub cdef_skip_choice: bool,
     pub guided: bool,
+    pub guided_unit_is_superblock: bool,
     pub restoration: bool,
     /// Whether luma and chroma can use each of the two kinds of restoration.
     pub restoration_kinds: [[bool; 2]; 2],
     pub sample_offset: bool,
+    pub offset_unit_is_superblock: bool,
+    /// The length of numbers for the deblocking filter.
+    pub deblocking_bits: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -501,12 +509,10 @@ impl TransformTools {
 
 impl FilterTools {
     fn parse(r: &mut BitReader, single_picture: bool, superblock_size: usize) -> Result<Self> {
-        r.flag()?; // Filters stop at tiles
+        let across_tiles = !r.flag()?;
         let cdef = r.flag()?;
         let guided = r.flag()?;
-        if guided && superblock_size == 64 {
-            r.flag()?;
-        }
+        let guided_unit_is_superblock = guided && superblock_size == 64 && r.flag()?;
         let restoration = r.flag()?;
         let mut restoration_kinds = [[false; 2]; 2];
         if restoration {
@@ -514,13 +520,20 @@ impl FilterTools {
             restoration_kinds[1][1] = if r.flag()? { !r.flag()? } else { restoration_kinds[0][1] };
         }
         let sample_offset = r.flag()?;
-        if sample_offset {
-            r.flag()?;
-        }
-        if !single_picture && !r.flag()? {
-            r.flag()?; // CDEF in blocks without coefficients
-        }
-        r.bits(2)?; // The length of numbers for the deblocking filter
-        Ok(FilterTools { cdef, guided, restoration, restoration_kinds, sample_offset })
+        let offset_unit_is_superblock = sample_offset && r.flag()?;
+        let cdef_skip_choice = single_picture || !r.flag()? && !r.flag()?;
+        let deblocking_bits = r.bits(2)? + 2;
+        Ok(FilterTools {
+            across_tiles,
+            cdef,
+            cdef_skip_choice,
+            guided,
+            guided_unit_is_superblock,
+            restoration,
+            restoration_kinds,
+            sample_offset,
+            offset_unit_is_superblock,
+            deblocking_bits,
+        })
     }
 }

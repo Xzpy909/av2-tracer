@@ -40,13 +40,13 @@ fn clamp_bits(value: i32, bits: u32) -> i32 {
 }
 
 #[inline(always)]
-fn round_shift(value: i32, shift: u32) -> i32 {
+pub(crate) fn round_shift(value: i32, shift: u32) -> i32 {
     (value + (1 << shift >> 1)) >> shift
 }
 
 /// Like `round_shift`, but the same for negative and positive values.
 #[inline(always)]
-fn round_shift_even(value: i32, shift: u32) -> i32 {
+pub(crate) fn round_shift_even(value: i32, shift: u32) -> i32 {
     let size = round_shift(value.abs(), shift);
     if value < 0 {
         -size

@@ -30,6 +30,12 @@ impl<T: Copy> Grid<T> {
         &self.data[self.index(row, column)..]
     }
 
+    #[inline]
+    pub fn tail_mut(&mut self, row: usize, column: usize) -> &mut [T] {
+        let index = self.index(row, column);
+        &mut self.data[index..]
+    }
+
     /// Part of a row.
     #[inline]
     pub fn row(&self, row: usize, columns: Range<usize>) -> &[T] {

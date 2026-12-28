@@ -395,6 +395,7 @@ pub(crate) struct BlockInfo {
     pub matrix: bool,
     pub segment: u8,
     pub palette_size: u8,
+    pub quantizer: BlockQuantizer,
 }
 
 impl Default for BlockInfo {
@@ -409,6 +410,7 @@ impl Default for BlockInfo {
             matrix: false,
             segment: 0,
             palette_size: 0,
+            quantizer: BlockQuantizer::default(),
         }
     }
 }
@@ -418,6 +420,26 @@ impl Default for BlockInfo {
 pub(crate) struct ChromaInfo {
     pub is_smooth: bool,
     pub from_luma: bool,
+    pub quantizer: BlockQuantizer,
+}
+
+/// What filters need to know about the quantizer of a block.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BlockQuantizer {
+    pub index: u16,
+    pub lossless: bool,
+}
+
+/// What filters need to know about the transform at a place.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TxInfo {
+    pub width: u8,
+    pub height: u8,
+    /// Whether the transform starts here.
+    pub is_first_row: bool,
+    pub is_first_column: bool,
+    /// Whether the transform has no coefficients.
+    pub is_zero: bool,
 }
 
 #[cfg(test)]

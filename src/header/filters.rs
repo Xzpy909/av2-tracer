@@ -1,0 +1,514 @@
+//! The settings of the filters that run after all tiles are decoded.
+
+use super::multi::MultiFrameHeader;
+use super::sequence::SequenceHeader;
+use super::tiles::TileInfo;
+use crate::bits::BitReader;
+use crate::error::{DecodeError, Result};
+use crate::tables::filters::{MERGED_CLASSES, WIENER_FILTERS};
+
+/// The largest area with its own settings for loop restoration.
+const MAX_RESTORATION_UNIT: usize = 512;
+
+/// The settings of all filters. Those that a frame does not use are `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Filters {
+    /// What to add to the quantizer index for the strength of the deblocking filter: at vertical
+    /// and horizontal edges in luma, then in U and in V.
+    pub deblocking: [Option<i32>; 4],
+    pub guided: Option<GuidedFilter>,
+    pub cdef: Option<Cdef>,
+    /// For each plane.
+    pub restoration: [Option<Restoration>; 3],
+    pub sample_offsets: [Option<SampleOffsets>; 3],
+    /// The size of the areas that can go without sample offsets, as a base two logarithm.
+    pub offset_unit_log2: usize,
+}
+
+/// The settings of the guided detail filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuidedFilter {
+    pub unit_size: usize,
+    /// Whether some units can go without the filter.
+    pub has_choice: bool,
+    pub strength: usize,
+    pub scale: i32,
+}
+
+/// The settings of the constrained directional enhancement filter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Cdef {
+    pub damping: u32,
+    /// At most eight, from which each square of 64x64 samples chooses one.
+    pub strengths: Vec<CdefStrength>,
+}
+
+/// The primary and the secondary strength for luma and for chroma.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CdefStrength {
+    pub luma: (i32, i32),
+    pub chroma: (i32, i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestorationKind {
+    /// Wiener filters that depend on what the area looks like.
+    Classified,
+    /// Wiener filters whose coefficients are in the stream.
+    Wiener,
+    /// Each unit chooses one of the two.
+    Switchable,
+}
+
+/// The coefficients of a Wiener filter. For luma there are only 16.
+pub(crate) type WienerFilter = [i8; 18];
+
+/// The settings of loop restoration for a plane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Restoration {
+    pub kind: RestorationKind,
+    /// The size of the areas with their own settings, in samples of the plane.
+    pub unit_size: usize,
+    pub frame_filters: Option<FrameFilters>,
+}
+
+/// Wiener filters for the whole frame, in place of those for each unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrameFilters {
+    pub filters: Vec<WienerFilter>,
+    /// The filter for each class of blocks.
+    pub choices: &'static [u8; 256],
+}
+
+/// The settings of the cross-component sample offset for a plane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SampleOffsets {
+    /// Whether to look at the brightness only, and not at the samples around.
+    pub band_only: bool,
+    /// How large differences have to be to count.
+    pub threshold: i32,
+    /// Which neighbors to look at.
+    pub direction: usize,
+    /// Whether to treat brighter neighbors like those that are the same.
+    pub darker_only: bool,
+    pub bands_log2: u32,
+    /// What to add, by band and by how the two neighbors differ.
+    pub offsets: Vec<[[i8; 3]; 3]>,
+}
+
+impl Filters {
+    pub fn parse(
+        r: &mut BitReader,
+        sequence: &SequenceHeader,
+        multi: Option<&MultiFrameHeader>,
+        superblock_size: usize,
+        tiles: &TileInfo,
+        base_index: usize,
+    ) -> Result<Self> {
+        let deblocking = parse_deblocking(r, sequence, multi)?;
+        let guided = GuidedFilter::parse(r, sequence, superblock_size, tiles)?;
+        let cdef = Cdef::parse(r, sequence)?;
+        let restoration = parse_restoration(r, sequence, superblock_size, base_index)?;
+        check_units(&restoration, sequence, tiles)?;
+        let (offset_unit_log2, sample_offsets) =
+            parse_sample_offsets(r, sequence, superblock_size, tiles)?;
+        Ok(Filters { deblocking, guided, cdef, restoration, sample_offsets, offset_unit_log2 })
+    }
+}
+
+fn parse_deblocking(
+    r: &mut BitReader,
+    sequence: &SequenceHeader,
+    multi: Option<&MultiFrameHeader>,
+) -> Result<[Option<i32>; 4]> {
+    let known = multi.and_then(|multi| multi.deblocking);
+    let has_chroma = sequence.info.layout.planes() > 1;
+    let mut edges = [false; 4];
+    for i in 0..4 {
+        if i < 2 || has_chroma && (edges[0] || edges[1]) {
+            edges[i] = match known {
+                Some(known) => known[i],
+                None => r.flag()?,
+            };
+        }
+    }
+    let bits = sequence.filters.deblocking_bits;
+    let mut changes = [None; 4];
+    for i in 0..4 {
+        if edges[i] {
+            changes[i] = Some(if r.flag()? {
+                r.bits(bits)? as i32 - (1 << (bits - 1))
+            } else if i == 1 {
+                changes[0].unwrap_or(0)
+            } else {
+                0
+            });
+        }
+    }
+    Ok(changes)
+}
+
+/// All bits that are set in a position where a tile starts, in units of four samples.
+fn start_bits(tiles: &TileInfo) -> usize {
+    let columns = &tiles.column_starts[..tiles.columns()];
+    let rows = &tiles.row_starts[..tiles.rows()];
+    columns.iter().chain(rows).fold(0, |bits, start| bits | start)
+}
+
+impl GuidedFilter {
+    fn parse(
+        r: &mut BitReader,
+        sequence: &SequenceHeader,
+        superblock_size: usize,
+        tiles: &TileInfo,
+    ) -> Result<Option<Self>> {
+        let tools = &sequence.filters;
+        if !tools.guided || !sequence.single_picture && !r.flag()? {
+            return Ok(None);
+        }
+        let is_small =
+            tools.guided_unit_is_superblock || superblock_size == 64 && start_bits(tiles) & 16 != 0;
+        let unit_size = if is_small { superblock_size } else { superblock_size.max(128) };
+        let end = |starts: &[usize]| starts.last().map_or(0, |end| 4 * end);
+        let has_choice = (end(&tiles.column_starts) > unit_size
+            || end(&tiles.row_starts) > unit_size
+            || !tools.across_tiles && tiles.count() > 1)
+            && r.flag()?;
+        let strength = r.bits(2)? as usize;
+        let scale = r.bits(2)? as i32 + 1;
+        Ok(Some(GuidedFilter { unit_size, has_choice, strength, scale }))
+    }
+}
+
+impl Cdef {
+    fn parse(r: &mut BitReader, sequence: &SequenceHeader) -> Result<Option<Self>> {
+        if !sequence.filters.cdef || !sequence.single_picture && !r.flag()? {
+            return Ok(None);
+        }
+        let damping = r.bits(2)? + 3;
+        let count = r.bits(3)? + 1;
+        if sequence.filters.cdef_skip_choice {
+            // For blocks without coefficients. Only those of other frames can say that they are.
+            r.flag()?;
+        }
+        let mut read = || -> Result<(i32, i32)> {
+            let primary = if r.flag()? { 0 } else { r.bits(4)? as i32 };
+            let secondary = r.bits(2)? as i32;
+            Ok((primary, secondary + i32::from(secondary == 3)))
+        };
+        let mut strengths = Vec::new();
+        for _ in 0..count {
+            let mut strength = CdefStrength { luma: read()?, ..Default::default() };
+            if sequence.info.layout.planes() > 1 {
+                strength.chroma = read()?;
+            }
+            strengths.push(strength);
+        }
+        Ok(Some(Cdef { damping, strengths }))
+    }
+}
+
+fn parse_restoration(
+    r: &mut BitReader,
+    sequence: &SequenceHeader,
+    superblock_size: usize,
+    base_index: usize,
+) -> Result<[Option<Restoration>; 3]> {
+    let mut planes = [None, None, None];
+    if !sequence.filters.restoration {
+        return Ok(planes);
+    }
+    let layout = sequence.info.layout;
+    let mut has_frame_filters = [false; 3];
+    let mut classes = 0;
+    for plane in 0..layout.planes() {
+        let allowed = sequence.filters.restoration_kinds[usize::from(plane > 0)];
+        let kinds = [
+            (RestorationKind::Classified, allowed[0]),
+            (RestorationKind::Wiener, allowed[1]),
+            (RestorationKind::Switchable, allowed[0] && allowed[1]),
+        ];
+        let kinds: Vec<_> = kinds.iter().filter(|kind| kind.1).map(|kind| kind.0).collect();
+        let Some(choice) = (r.below(kinds.len() as u32 + 1)? as usize).checked_sub(1) else {
+            continue;
+        };
+        let kind = kinds[choice];
+        has_frame_filters[plane] = kind != RestorationKind::Classified && r.flag()?;
+        if has_frame_filters[plane] && plane == 0 {
+            classes = r.bits(3)? as usize;
+        }
+        planes[plane] = Some(Restoration { kind, unit_size: 0, frame_filters: None });
+    }
+
+    let mut read_size = |is_used: bool| -> Result<usize> {
+        if !is_used {
+            return Ok(0);
+        }
+        let shift = if r.flag()? {
+            1
+        } else if superblock_size == 256 || r.flag()? {
+            0
+        } else if superblock_size == 128 || r.flag()? {
+            2
+        } else {
+            3
+        };
+        Ok(MAX_RESTORATION_UNIT >> shift)
+    };
+    let (shift_x, shift_y) = layout.shifts();
+    let luma_size = read_size(planes[0].is_some())?;
+    let chroma_size = read_size(planes[1].is_some() || planes[2].is_some())?;
+    let sizes = [luma_size, chroma_size >> shift_x.max(shift_y)];
+
+    let set = filter_set(base_index);
+    for (plane, restoration) in planes.iter_mut().enumerate() {
+        let Some(restoration) = restoration else { continue };
+        restoration.unit_size = sizes[usize::from(plane > 0)];
+        if has_frame_filters[plane] {
+            const COUNTS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+            let (count, choices) = if plane == 0 { (COUNTS[classes], classes) } else { (1, 0) };
+            let has_known = sequence.filters.restoration_kinds[0][0];
+            restoration.frame_filters = Some(FrameFilters {
+                filters: parse_frame_filters(r, plane > 0, count, has_known)?,
+                choices: &MERGED_CLASSES[set][choices],
+            });
+        }
+    }
+    Ok(planes)
+}
+
+/// Checks that units do not reach over the end of a tile, and are not lower than the rows that
+/// are filtered together.
+fn check_units(
+    restoration: &[Option<Restoration>; 3],
+    sequence: &SequenceHeader,
+    tiles: &TileInfo,
+) -> Result<()> {
+    let (shift_x, shift_y) = sequence.info.layout.shifts();
+    for (plane, restoration) in restoration.iter().enumerate() {
+        let Some(Restoration { unit_size, .. }) = restoration else { continue };
+        let shift = if plane > 0 { shift_x.max(shift_y) } else { 0 };
+        let is_too_low = plane > 0 && 64 >> shift_y > *unit_size;
+        if is_too_low || 4 * start_bits(tiles) % (unit_size << shift) != 0 {
+            return Err(DecodeError::Invalid("the units of loop restoration do not fit"));
+        }
+    }
+    Ok(())
+}
+
+/// Which set of filters goes with a quantizer index.
+pub(crate) fn filter_set(base_index: usize) -> usize {
+    match base_index {
+        0..=129 => 0,
+        130..=189 => 1,
+        190..=219 => 2,
+        _ => 3,
+    }
+}
+
+/// The smallest value of each coefficient, and the number of bits, for luma and for chroma.
+pub(crate) const WIENER_RANGES: [[(i8, u32); 18]; 2] = {
+    let (large, medium, tall, small) = ((-24, 6), (-14, 5), (-16, 5), (-8, 4));
+    let mut ranges = [[small; 18]; 2];
+    let mut plane = 0;
+    while plane < 2 {
+        let ends = if plane == 0 { [2, 4, 6] } else { [2, 4, 10] };
+        let mut i = 0;
+        while i < ends[2] {
+            ranges[plane][i] = match i {
+                0 | 1 => large,
+                2 | 3 => medium,
+                _ => tall,
+            };
+            i += 1;
+        }
+        plane += 1;
+    }
+    ranges
+};
+
+/// Whether a coefficient is there, by the number that says how many of them are.
+pub(crate) fn has_coefficient(is_chroma: bool, length: usize, i: usize) -> bool {
+    match (is_chroma, length) {
+        (false, 0) | (true, 0) => i < 6,
+        (false, 1) => i < 2 || (6..12).contains(&i),
+        (false, 2) => i < 12,
+        (false, _) => i < 16,
+        (true, 1) => i < 10,
+        (true, _) => true,
+    }
+}
+
+/// The number of coefficients of a filter.
+pub(crate) fn coefficient_count(is_chroma: bool) -> usize {
+    if is_chroma {
+        18
+    } else {
+        16
+    }
+}
+
+/// Reads the filters of a frame. Each one starts from an earlier one, or from one of the filters
+/// for classes if there are some.
+fn parse_frame_filters(
+    r: &mut BitReader,
+    is_chroma: bool,
+    count: usize,
+    has_known: bool,
+) -> Result<Vec<WienerFilter>> {
+    // Filters from three groups: those of this frame, of earlier frames, and the known ones.
+    let known = if is_chroma || !has_known { 0 } else { 64 - count };
+    let mut references = Vec::new();
+    let mut hits = [0; 2];
+    for i in 0..count {
+        // Without earlier frames, there are only two groups.
+        let guess = if i == 0 { known > 1 } else { hits[1] > hits[0] };
+        let is_known = if known > 0 { r.flag()? != guess } else { false };
+        let (start, group) = if is_known { (count, known) } else { (0, i + 1) };
+        let mut reference = start;
+        if group > 1 {
+            reference += r.near(group as i32, group as i32 / 2, 4)? as usize;
+        }
+        references.push(reference);
+        hits[usize::from(is_known)] += 1;
+    }
+    let mut is_merged = Vec::new();
+    for _ in 0..count {
+        is_merged.push(r.flag()?);
+    }
+
+    let mut filters: Vec<WienerFilter> = Vec::new();
+    for (reference, is_merged) in references.into_iter().zip(is_merged) {
+        let mut filter = match reference.checked_sub(1) {
+            None => [0; 18],
+            Some(earlier) if reference < count => filters[earlier],
+            Some(_) => known_filter(reference - count),
+        };
+        if !is_merged {
+            let mut length = 0;
+            while length < if is_chroma { 2 } else { 3 } && r.flag()? {
+                length += 1;
+            }
+            let is_symmetric = is_chroma && length > 0 && r.flag()?;
+            let mut i = 0;
+            while i < coefficient_count(is_chroma) {
+                let (min, bits) = WIENER_RANGES[usize::from(is_chroma)][i];
+                let min = i32::from(min);
+                filter[i] = if has_coefficient(is_chroma, length, i) {
+                    (min + r.near(1 << bits, i32::from(filter[i]) - min, bits - 3)?) as i8
+                } else {
+                    0
+                };
+                if is_symmetric && i >= 6 {
+                    filter[i + 1] = filter[i];
+                    i += 1;
+                }
+                i += 1;
+            }
+        }
+        filters.push(filter);
+    }
+    Ok(filters)
+}
+
+/// One of the filters for classes, with the precision of those in the stream.
+fn known_filter(number: usize) -> WienerFilter {
+    const ORDER: [u8; 64] = [
+        16, 7, 58, 21, 12, 61, 26, 38, 18, 30, 50, 45, 23, 49, 43, 62, 42, 54, 27, 36, 17, 44, 32,
+        34, 4, 24, 52, 31, 37, 11, 33, 19, 35, 6, 22, 53, 63, 25, 41, 47, 1, 59, 0, 28, 40, 55, 48,
+        8, 5, 51, 9, 46, 56, 60, 15, 2, 13, 14, 57, 29, 3, 20, 39, 10,
+    ];
+    let coefficients = &WIENER_FILTERS[0][usize::from(ORDER[number])];
+    let mut filter = [0; 18];
+    for i in 0..12 {
+        let (min, bits) = WIENER_RANGES[0][i];
+        let min = i16::from(min);
+        filter[i] = coefficients[i].clamp(min, min + (1 << bits) - 1) as i8;
+    }
+    filter
+}
+
+type AllSampleOffsets = [Option<SampleOffsets>; 3];
+
+fn parse_sample_offsets(
+    r: &mut BitReader,
+    sequence: &SequenceHeader,
+    superblock_size: usize,
+    tiles: &TileInfo,
+) -> Result<(usize, AllSampleOffsets)> {
+    let tools = &sequence.filters;
+    let mut planes = [None, None, None];
+    if !tools.sample_offset {
+        return Ok((0, planes));
+    }
+    let unit_log2 = if tools.offset_unit_is_superblock {
+        superblock_size.ilog2() as usize
+    } else {
+        // As large as possible, so that each unit belongs to one tile.
+        (start_bits(tiles).trailing_zeros() as usize + 2).clamp(6, 8)
+    };
+    if sequence.single_picture || r.flag()? {
+        for plane in &mut planes[..sequence.info.layout.planes()] {
+            if r.flag()? {
+                *plane = Some(SampleOffsets::parse(r)?);
+            }
+        }
+    }
+    Ok((unit_log2, planes))
+}
+
+impl SampleOffsets {
+    fn parse(r: &mut BitReader) -> Result<Self> {
+        const THRESHOLDS: [[i32; 4]; 4] =
+            [[16, 8, 32, 0], [56, 40, 64, 128], [48, 24, 96, 192], [80, 112, 160, 256]];
+        const OFFSETS: [i8; 8] = [0, 1, -1, 3, -3, 7, -7, -10];
+        let band_only = r.flag()?;
+        let scale = r.bits(2)? as usize;
+        let (mut threshold, mut direction, mut darker_only) = (THRESHOLDS[scale][0], 0, false);
+        if !band_only {
+            threshold = THRESHOLDS[scale][r.bits(2)? as usize];
+            direction = r.bits(3)? as usize;
+            darker_only = threshold != 0 && r.flag()?;
+        }
+        let bands_log2 = r.bits(2 + u32::from(band_only))?;
+        if direction == 7 || bands_log2 > 6 {
+            return Err(DecodeError::Invalid("the sample offsets are damaged"));
+        }
+        let kinds = match (band_only, darker_only) {
+            (true, _) => 1,
+            (_, true) => 2,
+            _ => 3,
+        };
+        let mut offsets = vec![[[0; 3]; 3]; 1 << bands_log2];
+        for first in 0..kinds {
+            for second in 0..kinds {
+                for band in &mut offsets {
+                    let mut index = 0;
+                    while index < 7 && r.flag()? {
+                        index += 1;
+                    }
+                    band[first][second] = OFFSETS[index] * (scale as i8 + 1);
+                }
+            }
+        }
+        Ok(SampleOffsets { band_only, threshold, direction, darker_only, bands_log2, offsets })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_of_coefficients() {
+        let chroma = WIENER_RANGES[1];
+        assert_eq!(WIENER_RANGES[0][4..7], [(-16, 5), (-16, 5), (-8, 4)]);
+        assert_eq!((chroma[3], chroma[9], chroma[10]), ((-14, 5), (-16, 5), (-8, 4)));
+    }
+
+    #[test]
+    fn frame_filter_without_coefficients() {
+        let merged = parse_frame_filters(&mut BitReader::new(&[0b1000_0000]), true, 1, false);
+        assert_eq!(merged.unwrap(), [[0; 18]]);
+    }
+}

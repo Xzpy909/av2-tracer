@@ -17,14 +17,14 @@ At the start of development. What works:
 - Decoding intra frames with 8 or 10 bits, in all chroma layouts, with all block sizes, prediction
   modes and transforms
 - Lossless videos, palettes, segments, quantization matrices and tiles
+- All filters: deblocking, CDEF, CCSO, the guided detail filter and loop restoration
 
-Every pixel is the same as with the reference software in 83 test videos made for this
+Every pixel is the same as with the reference software in 133 test videos made for this
 project. Damaged videos give errors, and never a panic.
 
-What is missing gives an error that says so. Most AV2 videos need some of it, so for now only
-videos made with the right settings can be decoded:
+What is missing gives an error that says so. Most AV2 videos have inter frames, so for now only
+videos made of intra frames can be decoded:
 
-- Filters: deblocking, CDEF, CCSO, the guided detail filter and loop restoration
 - Intra block copy, which videos of screens use
 - Inter frames
 - Film grain, quantization matrices sent with the video, and videos with several layers

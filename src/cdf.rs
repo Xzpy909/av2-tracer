@@ -4,6 +4,7 @@
 //! they adapt, and a counter for how often the symbol was read.
 
 use crate::tables::coeff_cdfs::COEFFS;
+use crate::tables::filters::FILTERS;
 use crate::tables::mode_cdfs::{MODES, REDUCED_TX_PARTITION_TYPE};
 
 /// Symbols that describe blocks. The names are those of the syntax elements in the
@@ -95,11 +96,32 @@ pub(crate) struct CoeffCdfs {
     pub idtx_sign: [[[u16; 3]; 9]; 3],
 }
 
+/// Symbols that say where to use filters.
+#[derive(Clone)]
+pub(crate) struct FilterCdfs {
+    pub use_gdf: [u16; 3],
+    pub cdef_index0: [[u16; 3]; 4],
+    pub cdef_index_minus1_with3: [u16; 3],
+    pub cdef_index_minus1_with4: [u16; 4],
+    pub cdef_index_minus1_with5: [u16; 5],
+    pub cdef_index_minus1_with6: [u16; 6],
+    pub cdef_index_minus1_with7: [u16; 7],
+    pub cdef_index_minus1_with8: [u16; 8],
+    pub ccso_blk: [[[u16; 3]; 4]; 3],
+    pub use_wiener_ns: [u16; 3],
+    pub use_pc_wiener: [u16; 3],
+    pub flex_restoration_type: [[[u16; 3]; 3]; 2],
+    pub wiener_ns_length: [[u16; 3]; 2],
+    pub wiener_ns_uv_sym: [u16; 3],
+    pub wiener_ns_base: [u16; 5],
+}
+
 /// The probabilities of all symbols.
 #[derive(Clone)]
 pub(crate) struct Cdfs {
     pub modes: ModeCdfs,
     pub coeffs: CoeffCdfs,
+    pub filters: FilterCdfs,
 }
 
 impl Cdfs {
@@ -115,6 +137,6 @@ impl Cdfs {
         if reduced_partitions {
             modes.tx_partition_type = REDUCED_TX_PARTITION_TYPE;
         }
-        Cdfs { modes, coeffs: COEFFS[set].clone() }
+        Cdfs { modes, coeffs: COEFFS[set].clone(), filters: FILTERS.clone() }
     }
 }
