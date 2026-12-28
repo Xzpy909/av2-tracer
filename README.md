@@ -11,23 +11,24 @@ An AV2 video decoder in pure Rust, with no dependencies and no unsafe code.
 
 ## Status
 
-At the start of development. What works:
+In development, but most AV2 videos can be decoded. What works:
 
 - Reading IVF and OBU files
-- Decoding intra frames with 8 or 10 bits, in all chroma layouts, with all block sizes, prediction
-  modes and transforms
+- Videos with 8 or 10 bits, in all chroma layouts, with all block sizes, prediction modes and
+  transforms
+- Inter frames: motion vectors with all their predictions, warps, two references with masks, optical
+  flow, interpolated blocks and frames, references of another size, and partial updates
 - Intra block copy, which videos of screens use
 - Lossless videos, palettes, segments, quantization matrices and tiles
 - All filters: deblocking, CDEF, CCSO, the guided detail filter and loop restoration
 
-Every pixel is the same as with the reference software in 200 test videos made for this
+Every pixel is the same as with the reference software in 270 test videos made for this
 project. Damaged videos give errors, and never a panic.
 
-What is missing gives an error that says so. Most AV2 videos have inter frames, so for now only
-videos made of intra frames can be decoded:
+What is missing gives an error that says so:
 
-- Inter frames
-- Film grain, quantization matrices sent with the video, and videos with several layers
+- Film grain, quantization matrices sent with the video, videos with several layers, and bridge
+  frames, which are smaller copies of other frames
 
 ## Use
 
@@ -44,6 +45,8 @@ for packet in StreamReader::new(&file)? {
         }
     }
 }
+// The frames that are still waiting, because others could have been shown before them
+let last_frames = decoder.finish();
 ```
 
 An example writes the decoded frames as raw samples, one plane after the other:
@@ -55,9 +58,10 @@ cargo run --release --example av2dec -- input.ivf output.yuv
 ## Tests
 
 `cargo test` decodes the small videos in `tests/data`, and damaged versions of them. The videos show
-pictures that FFmpeg generates, or made-up screens. `cargo test --release -- --ignored` encodes more
-videos and compares every pixel with the reference software. It needs `ffmpeg`, and `avmenc` and
-`avmdec` from [AVM](https://github.com/AOMediaCodec/avm).
+pictures that FFmpeg generates, made-up screens, or patterns that move.
+`cargo test --release -- --ignored` encodes more videos and compares every pixel with the reference
+software. It needs `ffmpeg`, and `avmenc` and `avmdec` from
+[AVM](https://github.com/AOMediaCodec/avm).
 
 ## Origin
 

@@ -10,6 +10,7 @@ fn decode_all(packets: &[Vec<u8>]) {
     for packet in packets {
         let _ = decoder.decode(packet);
     }
+    decoder.finish();
 }
 
 /// Numbers that look random, but are the same each time.
@@ -59,8 +60,9 @@ fn goes_on_after_an_error() {
     let mut decoder = Decoder::new();
     let first = &packets[0];
     assert!(decoder.decode(&first[..first.len() - 1]).is_err());
-    let frames: Vec<_> =
+    let mut frames: Vec<_> =
         packets.iter().flat_map(|packet| decoder.decode(packet).unwrap()).collect();
+    frames.extend(decoder.finish());
     assert_eq!(checksum(&frames), checksum(&decode(video("small.ivf")).unwrap()));
 }
 

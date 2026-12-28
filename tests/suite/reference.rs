@@ -22,26 +22,26 @@ const FILTERS: [&str; 5] = [
 const FORMATS: [&str; 6] =
     ["yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le"];
 
-/// Encodes a generated video, and compares the frames of both decoders.
+/// Only intra frames.
+const INTRA: [&str; 2] = ["--lag-in-frames=0", "--kf-max-dist=0"];
+
+/// Encodes a generated video of intra frames, and compares the frames of both decoders.
 fn compare(name: &str, format: &str, options: &[&str]) {
+    compare_frames(name, format, 2, &[&INTRA, options].concat());
+}
+
+/// Like `compare`, for a number of frames of any kind.
+fn compare_frames(name: &str, format: &str, count: usize, options: &[&str]) {
+    let count = count.to_string();
     let folder = env!("CARGO_TARGET_TMPDIR");
     let path = |extension: &str| format!("{folder}/{name}-{format}.{extension}");
     let (source, encoded, raw) = (path("y4m"), path("ivf"), path("yuv"));
     let picture = "testsrc2=size=98x66:rate=5,noise=alls=9:all_seed=1";
     let input = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", picture];
-    let output = ["-frames:v", "2", "-pix_fmt", format, "-strict", "-1", source.as_str()];
+    let output = ["-frames:v", &count, "-pix_fmt", format, "-strict", "-1", source.as_str()];
     run("ffmpeg", &[&input[..], &output].concat());
 
-    // Only intra frames, without the tools that the decoder does not have yet.
-    let common = [
-        "--ivf",
-        "--passes=1",
-        "--pass=1",
-        "--end-usage=q",
-        "--cpu-used=5",
-        "--lag-in-frames=0",
-        "--kf-max-dist=0",
-    ];
+    let common = ["--ivf", "--passes=1", "--pass=1", "--end-usage=q", "--cpu-used=5"];
     let depth = ["--bit-depth=10", "--input-bit-depth=10"];
     let depth = if format.ends_with("10le") { &depth[..] } else { &[] };
     let files = ["-o", encoded.as_str(), source.as_str()];
@@ -104,5 +104,36 @@ fn tools() {
     ];
     for (name, options) in settings {
         compare(name, "yuv420p", options);
+    }
+}
+
+#[test]
+#[ignore = "needs the reference software"]
+fn inter_formats() {
+    for format in FORMATS {
+        compare_frames("inter", format, 5, &["--qp=110", "--lag-in-frames=4"]);
+        compare_frames("inter-lossless", format, 2, &["--lossless=1", "--lag-in-frames=0"]);
+    }
+}
+
+#[test]
+#[ignore = "needs the reference software"]
+fn inter_tools() {
+    let settings: &[(&str, &[&str])] = &[
+        ("inter-past", &["--qp=110", "--lag-in-frames=0"]),
+        ("inter-best", &["--qp=20", "--lag-in-frames=4"]),
+        ("inter-worst", &["--qp=230", "--lag-in-frames=4"]),
+        ("inter-screen", &["--qp=80", "--tune-content=screen", "--lag-in-frames=0"]),
+        ("inter-resized", &["--qp=110", "--resize-mode=3", "--lag-in-frames=0"]),
+        ("inter-updates", &["--qp=110", "--enable-bru=1", "--lag-in-frames=0"]),
+        ("inter-warped", &["--qp=110", "--enable-global-motion=1", "--lag-in-frames=0"]),
+        ("inter-switch", &["--qp=110", "--sframe-dist=2", "--sframe-mode=1", "--lag-in-frames=0"]),
+        ("inter-flow", &["--qp=110", "--enable-opfl-refine=2", "--lag-in-frames=4"]),
+        ("inter-few-tools", &["--qp=110", "--enable-tip=0", "--enable-refinemv=0"]),
+        ("inter-tiles", &["--qp=110", "--tile-columns=1", "--sb-size=64", "--lag-in-frames=4"]),
+        ("inter-fixed-probabilities", &["--qp=110", "--cdf-update-mode=0", "--lag-in-frames=0"]),
+    ];
+    for (name, options) in settings {
+        compare_frames(name, "yuv420p", 5, options);
     }
 }

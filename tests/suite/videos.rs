@@ -1,7 +1,7 @@
 //! The small videos in `tests/data`.
 //!
-//! They show pictures that FFmpeg generates, such as `testsrc2` and `mandelbrot`, or that look like
-//! screens with text. All of them are encoded with the AV2 reference software.
+//! They show pictures that FFmpeg generates, such as `testsrc2` and `mandelbrot`, that look like
+//! screens with text, or patterns that move. All of them are encoded with the AV2 reference software.
 
 use av2_tracer::{DecodeError, Decoder, Frame, StreamReader};
 
@@ -20,6 +20,38 @@ pub const VIDEOS: &[(&str, &[u8], u64)] = &[
     ("filters-444.ivf", include_bytes!("../data/filters-444.ivf"), 0xa7aa_223b_80f1_8414),
     ("filters-tiles.ivf", include_bytes!("../data/filters-tiles.ivf"), 0x411e_c9d7_c507_16e3),
     ("frame-filters.ivf", include_bytes!("../data/frame-filters.ivf"), 0xb51f_f8d3_0413_5655),
+    ("inter.ivf", include_bytes!("../data/inter.ivf"), 0xe765_ef23_f653_82ff),
+    (
+        "inter-10-bits-422.ivf",
+        include_bytes!("../data/inter-10-bits-422.ivf"),
+        0xf3b5_50cd_cb11_e8df,
+    ),
+    ("inter-444.ivf", include_bytes!("../data/inter-444.ivf"), 0xfcc0_0fa5_98c8_5f1d),
+    ("inter-few-modes.ivf", include_bytes!("../data/inter-few-modes.ivf"), 0xe490_cb8e_ae8c_5af4),
+    ("inter-lossless.ivf", include_bytes!("../data/inter-lossless.ivf"), 0x39ab_9066_0520_312f),
+    ("inter-monochrome.ivf", include_bytes!("../data/inter-monochrome.ivf"), 0x887a_0fc9_30e7_2254),
+    (
+        "inter-one-direction.ivf",
+        include_bytes!("../data/inter-one-direction.ivf"),
+        0x1e46_8443_b9c3_472d,
+    ),
+    ("inter-resized.ivf", include_bytes!("../data/inter-resized.ivf"), 0xeaef_d229_0a44_44f4),
+    ("inter-screen.ivf", include_bytes!("../data/inter-screen.ivf"), 0x6daa_cc8a_f9ed_847c),
+    ("inter-segments.ivf", include_bytes!("../data/inter-segments.ivf"), 0xf723_deca_1e66_e3d8),
+    (
+        "inter-shown-again.ivf",
+        include_bytes!("../data/inter-shown-again.ivf"),
+        0xef84_3d13_ab00_78e1,
+    ),
+    ("inter-switch.ivf", include_bytes!("../data/inter-switch.ivf"), 0xa73c_a994_bc86_1d97),
+    ("inter-warped.ivf", include_bytes!("../data/inter-warped.ivf"), 0x8233_f4cd_d5db_d0c0),
+    ("interpolated.ivf", include_bytes!("../data/interpolated.ivf"), 0xc2e7_4528_da93_fe37),
+    (
+        "interpolated-from-the-past.ivf",
+        include_bytes!("../data/interpolated-from-the-past.ivf"),
+        0x7fd8_f1a8_cba9_c11f,
+    ),
+    ("partial-updates.ivf", include_bytes!("../data/partial-updates.ivf"), 0x9f51_fdfe_cffe_6935),
     ("intra.ivf", include_bytes!("../data/intra.ivf"), 0x1ac9_1d70_130b_687d),
     (
         "intra-10-bits-422.ivf",
@@ -61,6 +93,7 @@ pub fn decode(data: &[u8]) -> Result<Vec<Frame>, DecodeError> {
     for packet in StreamReader::new(data)? {
         frames.extend(decoder.decode(packet?)?);
     }
+    frames.extend(decoder.finish());
     Ok(frames)
 }
 
