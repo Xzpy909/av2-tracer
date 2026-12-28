@@ -1,0 +1,438 @@
+//! Turns coefficients into the difference between the samples and their prediction.
+
+use crate::block::{Mode, TxSize, TxType};
+use crate::tables::quantizer::MATRICES;
+use crate::tables::transforms::*;
+
+/// How to scale the coefficients of a transform.
+pub(crate) struct Scale {
+    /// For the first coefficient, and for the others.
+    pub dc: u32,
+    pub ac: u32,
+    /// The level of the matrix, if there is one.
+    pub matrix: Option<u8>,
+    pub is_chroma: bool,
+    /// By how much to divide afterwards, as a shift.
+    pub shift: u32,
+}
+
+/// The step between the levels of coefficients, for a quantizer index.
+pub(crate) fn quantizer_step(index: usize, change: i32, max_index: usize) -> u32 {
+    const STEPS: [u32; 25] = [
+        64, 40, 41, 43, 44, 45, 47, 48, 49, 51, 52, 54, 55, 57, 59, 60, 62, 64, 66, 68, 70, 72, 74,
+        76, 78,
+    ];
+    if index == 0 && change <= 0 {
+        return STEPS[0];
+    }
+    let index = (index as i32 + change).clamp(1, max_index as i32) as usize - 1;
+    STEPS[index % 24 + 1] << (index / 24)
+}
+
+/// The largest absolute value of coefficients, as a power of two.
+fn coefficient_bits(bit_depth: u8) -> u32 {
+    7 + u32::from(bit_depth)
+}
+
+#[inline(always)]
+fn clamp_bits(value: i32, bits: u32) -> i32 {
+    value.clamp(-(1 << bits), (1 << bits) - 1)
+}
+
+#[inline(always)]
+fn round_shift(value: i32, shift: u32) -> i32 {
+    (value + (1 << shift >> 1)) >> shift
+}
+
+/// Like `round_shift`, but the same for negative and positive values.
+#[inline(always)]
+fn round_shift_even(value: i32, shift: u32) -> i32 {
+    let size = round_shift(value.abs(), shift);
+    if value < 0 {
+        -size
+    } else {
+        size
+    }
+}
+
+/// Where the matrix for a transform of up to 32x32 samples starts.
+fn matrix_offset(size: TxSize) -> usize {
+    match (size.width(), size.height()) {
+        (4, 4) => 0,
+        (8, 8) => 16,
+        (16, 16) => 80,
+        (32, 32) => 336,
+        (4, 8) => 1360,
+        (8, 4) => 1392,
+        (8, 16) => 1424,
+        (16, 8) => 1552,
+        (16, 32) => 1680,
+        (32, 16) => 2192,
+        (4, 16) => 2704,
+        (16, 4) => 2768,
+        (8, 32) => 2832,
+        (32, 8) => 3088,
+        (4, _) => 3344,
+        _ => 3472,
+    }
+}
+
+/// Scales the coefficients of a transform.
+pub(crate) fn scale(size: TxSize, scale: &Scale, bit_depth: u8, values: &mut [i32]) {
+    const STEP_BITS: u32 = 3;
+    let matrix = scale.matrix.map(|level| {
+        let matrices = &MATRICES[usize::from(level)][usize::from(scale.is_chroma)];
+        &matrices[matrix_offset(size.coded())..]
+    });
+    let bits = coefficient_bits(bit_depth);
+    for (i, value) in values.iter_mut().enumerate() {
+        if *value == 0 {
+            continue;
+        }
+        let mut step = if i == 0 { scale.dc } else { scale.ac };
+        if let Some(matrix) = matrix {
+            step = (step * u32::from(matrix[i]) + 16) >> 5;
+        }
+        let scaled = value.unsigned_abs().wrapping_mul(step) & 0xff_ffff;
+        let scaled = (((scaled + (1 << STEP_BITS >> 1)) >> STEP_BITS) >> scale.shift) as i32;
+        *value = clamp_bits(if *value < 0 { -scaled } else { scaled }, bits);
+    }
+}
+
+/// Turns the plane between both chroma planes by one of a few angles. They start at 1.
+pub(crate) fn rotate_chroma(rotation: usize, bit_depth: u8, u: &mut [i32], v: &mut [i32]) {
+    const ANGLES: [(i32, i32); 6] =
+        [(181, 181), (222, 128), (128, 222), (181, -181), (222, -128), (128, -222)];
+    let (cosine, sine) = ANGLES[rotation - 1];
+    let bits = coefficient_bits(bit_depth);
+    for (u, v) in u.iter_mut().zip(v) {
+        let turned = (*u * cosine - *v * sine, *u * sine + *v * cosine);
+        *u = clamp_bits(round_shift_even(turned.0, 8), bits);
+        *v = clamp_bits(round_shift_even(turned.1, 8), bits);
+    }
+}
+
+/// A second transform for the coefficients with the lowest frequencies.
+pub(crate) struct Secondary<'a> {
+    /// The kernel, for some modes the order of kernels, and a number that starts at 1.
+    pub mode: Mode,
+    pub set: usize,
+    pub number: usize,
+    pub kind: TxType,
+    /// The order in which the coefficients are in the stream.
+    pub scan: &'a [u16],
+}
+
+/// Undoes the second transform of the first coefficients.
+pub(crate) fn invert_secondary(
+    size: TxSize,
+    secondary: &Secondary,
+    bit_depth: u8,
+    values: &mut [i32],
+) {
+    /// The best sets of kernels for each mode, starting with the most probable one.
+    const SETS: [[u8; 7]; 12] = [
+        [6, 1, 0, 5, 4, 3, 2],
+        [1, 6, 0, 4, 2, 5, 3],
+        [1, 6, 0, 4, 2, 5, 3],
+        [2, 6, 0, 5, 1, 4, 3],
+        [3, 4, 6, 1, 0, 2, 5],
+        [4, 1, 3, 6, 0, 5, 2],
+        [4, 1, 3, 6, 0, 5, 2],
+        [5, 0, 6, 2, 1, 4, 3],
+        [5, 0, 6, 2, 1, 4, 3],
+        [6, 1, 0, 5, 4, 3, 2],
+        [1, 6, 0, 4, 2, 5, 3],
+        [1, 6, 0, 4, 2, 5, 3],
+    ];
+    const SINE_SETS: [[u8; 4]; 12] = [
+        [3, 1, 0, 2],
+        [1, 3, 0, 2],
+        [1, 3, 0, 2],
+        [1, 3, 0, 2],
+        [0, 2, 3, 1],
+        [2, 1, 0, 3],
+        [2, 1, 0, 3],
+        [1, 0, 3, 2],
+        [1, 0, 3, 2],
+        [3, 1, 0, 2],
+        [1, 3, 0, 2],
+        [1, 3, 0, 2],
+    ];
+    const ORDER_4X4: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+    const ORDER_8X8: [u8; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+
+    let is_sine = secondary.kind == TxType::AdstAdst;
+    let is_large = size.width().min(size.height()) >= 8;
+    let mode = secondary.mode as usize;
+    let mut kernel = match is_large && is_sine {
+        true => usize::from(SINE_SETS[mode][secondary.set]),
+        false => usize::from(SETS[mode][secondary.set]),
+    };
+    if is_sine {
+        kernel += 7;
+    }
+    let number = secondary.number - 1;
+    let is_transposed = matches!(
+        secondary.mode,
+        Mode::Horizontal | Mode::D157 | Mode::D67 | Mode::SmoothHorizontal
+    );
+
+    let mut output = [0; 48];
+    let count = match is_large {
+        false => 8,
+        true if is_sine || size == TxSize::new(3, 3) => 20,
+        true => 32,
+    };
+    for (i, &position) in secondary.scan[..count].iter().enumerate() {
+        let value = std::mem::take(&mut values[usize::from(position)]);
+        if value == 0 {
+            continue;
+        }
+        let row: &[i8] = if is_large {
+            &SECONDARY_8X8[kernel][number][i]
+        } else {
+            &SECONDARY_4X4[kernel][number][i]
+        };
+        for (sum, &factor) in output.iter_mut().zip(row) {
+            *sum += value * i32::from(factor);
+        }
+    }
+
+    let bits = coefficient_bits(bit_depth);
+    let width_log2 = size.coded().width_log2();
+    let (count, side_log2) = if is_large { (48, 3) } else { (16, 2) };
+    for (i, &sum) in output[..count].iter().enumerate() {
+        let position = if is_large {
+            ORDER_8X8[usize::from(SECONDARY_SCAN[kernel][number][i])]
+        } else {
+            ORDER_4X4[i]
+        };
+        let position = usize::from(position);
+        let (mut row, mut column) = (position >> side_log2, position & ((1 << side_log2) - 1));
+        if is_transposed {
+            (row, column) = (column, row);
+        }
+        values[(row << width_log2) + column] = clamp_bits(round_shift_even(sum, 7), bits);
+    }
+}
+
+/// A transform in one direction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Identity,
+    Dct,
+    Adst,
+    Flip,
+}
+
+impl TxType {
+    /// The transforms of the columns and of the rows.
+    fn lines(self) -> (Line, Line) {
+        use Line::*;
+        match self {
+            TxType::DctDct => (Dct, Dct),
+            TxType::AdstDct => (Adst, Dct),
+            TxType::DctAdst => (Dct, Adst),
+            TxType::AdstAdst => (Adst, Adst),
+            TxType::FlipDct => (Flip, Dct),
+            TxType::DctFlip => (Dct, Flip),
+            TxType::FlipFlip => (Flip, Flip),
+            TxType::AdstFlip => (Adst, Flip),
+            TxType::FlipAdst => (Flip, Adst),
+            TxType::Identity => (Identity, Identity),
+            TxType::DctIdentity => (Dct, Identity),
+            TxType::IdentityDct => (Identity, Dct),
+            TxType::AdstIdentity => (Adst, Identity),
+            TxType::IdentityAdst => (Identity, Adst),
+            TxType::FlipIdentity => (Flip, Identity),
+            TxType::IdentityFlip => (Identity, Flip),
+        }
+    }
+}
+
+impl Line {
+    /// The matrix with one row for each coefficient. Only cosine transforms have 32 of them.
+    fn matrix(self, length: usize) -> &'static [i8] {
+        match (self, length) {
+            (Line::Adst, 4) => ADST_4.as_flattened(),
+            (Line::Adst, 8) => ADST_8.as_flattened(),
+            (Line::Adst, 16) => ADST_16.as_flattened(),
+            (Line::Flip, 4) => FLIPPED_ADST_4.as_flattened(),
+            (Line::Flip, 8) => FLIPPED_ADST_8.as_flattened(),
+            (Line::Flip, 16) => FLIPPED_ADST_16.as_flattened(),
+            (_, 4) => DCT_4.as_flattened(),
+            (_, 8) => DCT_8.as_flattened(),
+            (_, 16) => DCT_16.as_flattened(),
+            _ => DCT_32.as_flattened(),
+        }
+    }
+
+    /// How much to scale if there is no transform, by the base two logarithm of the length.
+    fn identity_scale(length_log2: usize) -> i32 {
+        [128, 181, 256, 362][length_log2 - 2]
+    }
+}
+
+/// By how much to divide the results of the rows and columns, as shifts.
+fn shifts(size: TxSize) -> (u32, u32) {
+    let (width, height) = (size.width_log2(), size.height_log2());
+    match (width.min(height), width.max(height)) {
+        (2, 2 | 3) => (7, 10),
+        (3, 3 | 4) | (2, 5) => (7, 11),
+        (4, 5) | (5, 6) | (2, 4) | (3, 6) => (6, 12),
+        _ => (6, 13),
+    }
+}
+
+/// Turns coefficients into differences between samples, in rows of `size.coded().width()`.
+/// Larger transforms repeat each value.
+pub(crate) fn invert(
+    size: TxSize,
+    kind: TxType,
+    lossless: bool,
+    bit_depth: u8,
+    values: &[i32],
+    output: &mut [i32],
+) {
+    let coded = size.coded();
+    let (width, height) = (coded.width(), coded.height());
+    let area = width * height;
+    let output = &mut output[..area];
+    if lossless && kind == TxType::Identity {
+        let shift = 3 - u32::from(area > 256) - u32::from(area > 1024);
+        output.iter_mut().zip(values).for_each(|(output, &value)| *output = value >> shift);
+        return;
+    }
+    if lossless {
+        invert_lossless(values, output);
+        return;
+    }
+
+    let (column_line, row_line) = kind.lines();
+    let (row_shift, column_shift) = shifts(size);
+    let is_uneven = (size.width_log2() + size.height_log2()) % 2 == 1;
+    let bits = coefficient_bits(bit_depth);
+    let matrix = row_line.matrix(width);
+    let mut used_rows = 0;
+    for (i, (row, output)) in
+        values.chunks_exact(width).zip(output.chunks_exact_mut(width)).enumerate().take(height)
+    {
+        output.fill(0);
+        if row.iter().all(|&value| value == 0) {
+            continue;
+        }
+        used_rows = i + 1;
+        let prepare = |value: i32| if is_uneven { round_shift(value * 181, 8) } else { value };
+        if row_line == Line::Identity {
+            let factor = Line::identity_scale(coded.width_log2());
+            output.iter_mut().zip(row).for_each(|(sum, &value)| *sum = prepare(value) * factor);
+        } else {
+            for (&value, factors) in row.iter().zip(matrix.chunks_exact(width)) {
+                if value != 0 {
+                    let value = prepare(value);
+                    add_scaled(output, factors, value);
+                }
+            }
+        }
+        for value in output {
+            *value = clamp_bits(round_shift(*value, row_shift), bits);
+        }
+    }
+
+    let bits = u32::from(bit_depth);
+    if column_line == Line::Identity {
+        let factor = Line::identity_scale(coded.height_log2());
+        for value in &mut output[..used_rows * width] {
+            *value = clamp_bits(round_shift(*value * factor, column_shift), bits);
+        }
+        return;
+    }
+    // All columns go at once, one row after the other.
+    let mut rows = [0; 32 * 32];
+    let rows = &mut rows[..area];
+    rows.copy_from_slice(output);
+    let matrix = column_line.matrix(height);
+    for (i, output) in output.chunks_exact_mut(width).enumerate() {
+        output.fill(0);
+        for (j, row) in rows[..used_rows * width].chunks_exact(width).enumerate() {
+            let factor = i32::from(matrix[j * height + i]);
+            output.iter_mut().zip(row).for_each(|(sum, &value)| *sum += value * factor);
+        }
+        for value in output {
+            *value = clamp_bits(round_shift(*value, column_shift), bits);
+        }
+    }
+}
+
+#[inline(always)]
+fn add_scaled(sums: &mut [i32], factors: &[i8], value: i32) {
+    sums.iter_mut().zip(factors).for_each(|(sum, &factor)| *sum += value * i32::from(factor));
+}
+
+/// Undoes the Walsh-Hadamard transform, which loses nothing.
+fn invert_lossless(values: &[i32], output: &mut [i32]) {
+    let line = |values: [i32; 4]| {
+        let [mut a, mut c, mut d, mut b] = values;
+        a += c;
+        d -= b;
+        let e = (a - d) >> 1;
+        b = e - b;
+        c = e - c;
+        a -= b;
+        d += c;
+        [a, b, c, d]
+    };
+    for row in 0..4 {
+        let values = std::array::from_fn(|i| values[4 * row + i] >> 3);
+        output[4 * row..][..4].copy_from_slice(&line(values));
+    }
+    for column in 0..4 {
+        let values = line(std::array::from_fn(|i| output[4 * i + column]));
+        values.iter().enumerate().for_each(|(i, &value)| output[4 * i + column] = value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps() {
+        assert_eq!(quantizer_step(0, 0, 255), 64);
+        assert_eq!(quantizer_step(0, 2, 255), 41);
+        assert_eq!(quantizer_step(24, 0, 255), 78);
+        assert_eq!(quantizer_step(25, 0, 255), 80);
+        assert_eq!(quantizer_step(250, 20, 255), 60 << 10);
+    }
+
+    #[test]
+    fn first_coefficient_is_flat() {
+        let sides = [2, 3, 4, 5, 6];
+        for (width, height) in sides.iter().flat_map(|w| sides.map(|h| (*w, h))) {
+            let size = TxSize::new(width, height);
+            let mut values = [0; 1024];
+            values[0] = 1000;
+            let mut output = [1; 1024];
+            invert(size, TxType::DctDct, false, 8, &values, &mut output);
+            let area = size.coded().width() * size.coded().height();
+            assert!(output[0] > 0);
+            assert!(output[..area].iter().all(|&value| value == output[0]));
+        }
+    }
+
+    #[test]
+    fn lossless_transform() {
+        let mut output = [0; 16];
+        invert_lossless(&[8 * 16; 16].map(|v| v), &mut output);
+        assert_ne!(output, [0; 16]);
+        let mut values = [0; 16];
+        values[0] = 8 * 16;
+        invert_lossless(&values, &mut output);
+        assert_eq!(output, [4; 16]);
+    }
+}

@@ -1,0 +1,602 @@
+//! Reads the coefficients of transforms.
+
+use super::{Block, Tile, Tree};
+use crate::block::{TxClass, TxSize, TxType};
+use std::sync::LazyLock;
+
+/// The largest value of a coefficient that symbols can give, before the bits that follow.
+const BASE_LEVELS: usize = 2;
+const BASE_LEVELS_LOW: usize = 4;
+const LEVEL_RANGE: usize = 3;
+
+/// After this many coefficients, the parity of the first one is hidden in the others.
+const HIDING_THRESHOLD: usize = 4;
+
+/// Columns in `Levels`. There is one more than needed before each row, and four after it.
+const STRIDE: usize = 40;
+
+/// The levels of the coefficients, with zeros around them.
+pub(super) struct Levels {
+    levels: [u8; STRIDE * 37],
+    /// For coefficients without a transform: -1, 0 or 1.
+    signs: [i8; STRIDE * 37],
+}
+
+impl Default for Box<Levels> {
+    fn default() -> Self {
+        Box::new(Levels { levels: [0; STRIDE * 37], signs: [0; STRIDE * 37] })
+    }
+}
+
+impl Levels {
+    #[inline(always)]
+    fn index(row: usize, column: usize) -> usize {
+        (row + 1) * STRIDE + column + 1
+    }
+
+    /// The sum of some levels, each up to a limit, at these offsets from a position.
+    #[inline(always)]
+    fn sum<const N: usize>(&self, at: usize, offsets: [usize; N], limit: u8) -> usize {
+        offsets.iter().map(|offset| usize::from(self.levels[at + offset].min(limit))).sum()
+    }
+}
+
+/// The order of coefficients along diagonals, by the base two logarithms of width and height
+/// minus two.
+static DIAGONAL_SCANS: LazyLock<[[Vec<u16>; 4]; 4]> = LazyLock::new(|| {
+    std::array::from_fn(|width| {
+        std::array::from_fn(|height| diagonal_scan(4 << width, 4 << height))
+    })
+});
+
+/// The order of the coefficients in the stream, if the transform works in both directions.
+pub(super) fn diagonal_order(coded: TxSize) -> &'static [u16] {
+    &DIAGONAL_SCANS[coded.width_log2() - 2][coded.height_log2() - 2]
+}
+
+fn diagonal_scan(width: usize, height: usize) -> Vec<u16> {
+    let mut scan = Vec::with_capacity(width * height);
+    for diagonal in 0..width + height - 1 {
+        // Each diagonal goes from the bottom left to the top right.
+        for column in diagonal.saturating_sub(height - 1)..=diagonal.min(width - 1) {
+            scan.push(((diagonal - column) * width + column) as u16);
+        }
+    }
+    scan
+}
+
+/// The state that chooses one of two quantizers for each coefficient, by the last state and the
+/// parity of the coefficient.
+const NEXT_STATE: [[u8; 2]; 8] = [[0, 4], [4, 0], [1, 5], [5, 1], [6, 2], [2, 6], [7, 3], [3, 7]];
+
+/// Bits that follow large levels adapt to the last ones.
+struct LargeLevels {
+    average: u32,
+}
+
+impl Tile<'_> {
+    /// Reads the coefficients of a transform into `self.coefficients`. The position is that in
+    /// the plane, in units of four samples.
+    pub(super) fn read_coefficients(
+        &mut self,
+        block: &Block,
+        plane: usize,
+        (x, y): (usize, usize),
+        size: TxSize,
+    ) {
+        let is_skip_coded = block.info.skip_coding && block.tree != Tree::Chroma;
+        let (shift_x, shift_y) = self.shifts(plane);
+        // Contexts ignore what is outside the frame.
+        let visible_columns = size.columns().min((self.header.size.columns >> shift_x) - x);
+        let visible_rows = size.rows().min((self.header.size.rows >> shift_y) - y);
+        let collect = |values: &[u8]| values.iter().fold(0, |all, value| all | value);
+        let above_levels = collect(&self.above.levels[plane][x..][..visible_columns]);
+        let left_levels = collect(&self.left.levels[plane][y..][..visible_rows]);
+        let above_signs = &self.above.dc_signs[plane][x..][..visible_columns];
+        let left_signs = &self.left.dc_signs[plane][y..][..visible_rows];
+        let size_context = (size.inner_square() + size.outer_square() + 1) >> 1;
+
+        let cdfs = &mut self.cdfs.coeffs;
+        let all_zero = if plane == 0 {
+            let block_size = (block.size.width(), block.size.height());
+            let context = if is_skip_coded && self.sequence.transform.skip_coding {
+                9
+            } else if block_size == (size.width(), size.height()) {
+                0
+            } else {
+                usize::from(above_levels.min(4) + left_levels.min(4) + 3) >> 1
+            };
+            let kind = usize::from(is_skip_coded);
+            self.symbols.flag(&mut cdfs.txb_skip[kind][size_context][context])
+        } else {
+            let mut context = usize::from(above_levels | collect(above_signs) != 0)
+                + usize::from(left_levels | collect(left_signs) != 0);
+            if plane == 1 {
+                let kind = usize::from(is_skip_coded);
+                self.symbols.flag(&mut cdfs.txb_skip[kind][size_context][context + 6])
+            } else {
+                let area = 1 << (size.width_log2() + size.height_log2());
+                let is_split = block
+                    .chroma
+                    .is_some_and(|c| c.plane_size.width() * c.plane_size.height() > area);
+                context += 3 * usize::from(is_split);
+                context += 6 * usize::from(self.coefficients[1].count != 0);
+                self.symbols.flag(&mut cdfs.v_txb_skip[context])
+            }
+        };
+
+        let mut level_sum = 0;
+        let mut dc_sign = 0;
+        if all_zero {
+            self.coefficients[plane].count = 0;
+            if plane == 1 {
+                self.chroma_rotation = 0;
+            }
+        } else {
+            let signs = above_signs.iter().chain(left_signs).fold(0, |sum, &sign| match sign {
+                1 => sum - 1,
+                2 => sum + 1,
+                _ => sum,
+            });
+            let dc_context = match signs {
+                ..=-1 => 1,
+                0 => 0,
+                _ => 2,
+            };
+            let count = self.read_count(plane, size);
+            let mut coefficients = std::mem::take(&mut self.coefficients[plane]);
+            coefficients.count = count;
+            if plane == 0 {
+                self.read_transform_type(block, size, &mut coefficients);
+            } else {
+                coefficients.kind = self.chroma_transform_type(block, size);
+                coefficients.secondary = None;
+                if plane == 1 {
+                    let has_rotation = count != 1 && self.can_rotate_chroma(block);
+                    let cdf = &mut self.cdfs.modes.cctx_type;
+                    self.chroma_rotation = if has_rotation { self.symbols.symbol(cdf) } else { 0 };
+                }
+            }
+            let coded = size.coded();
+            let area = coded.width() * coded.height();
+            coefficients.values[..area].fill(0);
+            self.levels.levels[..(coded.height() + 5) * STRIDE].fill(0);
+            let reader = Reader { coded, plane, size_context, dc_context };
+            let is_identity = coefficients.kind == TxType::Identity;
+            (level_sum, dc_sign) = if is_identity
+                && plane == 0
+                && is_skip_coded
+                && self.sequence.transform.skip_coding
+            {
+                self.levels.signs[..(coded.height() + 1) * STRIDE].fill(0);
+                coefficients.count = area;
+                self.read_samples(&reader, count, &mut coefficients.values)
+            } else {
+                let kind = coefficients.kind;
+                let is_lossless = block.lossless;
+                self.read_levels(&reader, count, kind, is_lossless, &mut coefficients.values)
+            };
+            self.coefficients[plane] = coefficients;
+        }
+
+        self.above.levels[plane][x..][..size.columns()].fill(level_sum);
+        self.above.dc_signs[plane][x..][..size.columns()].fill(dc_sign);
+        self.left.levels[plane][y..][..size.rows()].fill(level_sum);
+        self.left.dc_signs[plane][y..][..size.rows()].fill(dc_sign);
+    }
+
+    /// Reads the number of coefficients up to the last one that is not zero.
+    fn read_count(&mut self, plane: usize, size: TxSize) -> usize {
+        let coded = size.coded();
+        let cdfs = &mut self.cdfs.coeffs;
+        let context = if plane > 0 { 2 } else { 0 };
+        let symbols = &mut self.symbols;
+        // The class of a number is about its base two logarithm.
+        let mut class = match coded.width_log2() + coded.height_log2() - 4 {
+            0 => symbols.symbol(&mut cdfs.eob_pt_16[context]),
+            1 => symbols.symbol(&mut cdfs.eob_pt_32[context]),
+            2 => symbols.symbol(&mut cdfs.eob_pt_64[context]),
+            3 => symbols.symbol(&mut cdfs.eob_pt_128[context]),
+            4 => symbols.symbol(&mut cdfs.eob_pt_256[context]),
+            5 => symbols.symbol(&mut cdfs.eob_pt_512[context]),
+            _ => symbols.symbol(&mut cdfs.eob_pt_1024[context]),
+        };
+        if class == 7 {
+            let area_log2 = coded.width_log2() + coded.height_log2();
+            class += match area_log2 {
+                ..=7 => 0,
+                8 => symbols.bits(1) as usize,
+                _ => symbols.bits(2) as usize,
+            };
+            class = class.min(area_log2);
+        }
+        if class < 2 {
+            return class + 1;
+        }
+        let mut count = (1 << (class - 1)) + 1;
+        if symbols.flag(&mut cdfs.eob_extra) {
+            count += 1 << (class - 2);
+        }
+        count + symbols.bits(class as u32 - 2) as usize
+    }
+
+    /// Whether the two chroma planes can be mixed.
+    pub(super) fn can_rotate_chroma(&self, block: &Block) -> bool {
+        let is_small = |size: crate::block::BlockSize| size.width().min(size.height()) < 32;
+        self.sequence.transform.cross_chroma
+            && !block.lossless
+            && (self.layout.shifts() == (1, 1)
+                || block.chroma.is_some_and(|chroma| is_small(chroma.plane_size)))
+    }
+
+    /// Reads coefficients that stand for samples. They go from the first one to the end.
+    ///
+    /// Gives the sum of the levels and the kind of sign of the first coefficient.
+    fn read_samples(&mut self, reader: &Reader, count: usize, values: &mut [i32]) -> (u8, u8) {
+        let coded = reader.coded;
+        let area = coded.width() * coded.height();
+        let first = area - count;
+        let size_context = reader.size_context.min(2);
+        let cdfs = &mut self.cdfs.coeffs;
+        let scan = diagonal_order(coded);
+        let around = [STRIDE - 1, 0];
+        for (i, &position) in scan.iter().enumerate().skip(first) {
+            let (row, column) = split_position(usize::from(position), coded);
+            let index = Levels::index(row, column);
+            let mut level = if i == first {
+                let context = if first <= area >> 3 {
+                    0
+                } else if first <= area >> 2 {
+                    1
+                } else {
+                    2
+                };
+                1 + self.symbols.symbol(&mut cdfs.coeff_base_bob[size_context][context])
+            } else {
+                let context = self.levels.sum(index - STRIDE, around, 3);
+                self.symbols.symbol(&mut cdfs.coeff_base_idtx[size_context][context])
+            };
+            if level > BASE_LEVELS {
+                let context = self.levels.sum(index - STRIDE, around, 5).min(6);
+                level += self.symbols.symbol(&mut cdfs.coeff_br_idtx[size_context][context]);
+            }
+            self.levels.levels[index] = level as u8;
+        }
+
+        let mut large = LargeLevels { average: 0 };
+        let mut level_sum = 0;
+        let mut dc_sign = 0;
+        for &position in scan.iter() {
+            let position = usize::from(position);
+            let (row, column) = split_position(position, coded);
+            let index = Levels::index(row, column);
+            let level = u32::from(self.levels.levels[index]);
+            if level == 0 {
+                continue;
+            }
+            let signs = &mut self.levels.signs;
+            let sum = signs[index - 1] + signs[index - STRIDE] + signs[index - STRIDE - 1];
+            let mut context = match sum {
+                3.. => 5,
+                1..=2 => 1,
+                0 => 0,
+                -2..=-1 => 2,
+                _ => 6,
+            };
+            if level as usize > LEVEL_RANGE && context != 0 {
+                context += 2;
+            }
+            let is_negative = self.symbols.flag(&mut cdfs.idtx_sign[size_context][context]);
+            signs[index] = if is_negative { -1 } else { 1 };
+            let max = BASE_LEVELS + LEVEL_RANGE + 1;
+            let value = large.finish(&mut self.symbols, level, max as u32, 0, 0);
+            if position == 0 {
+                dc_sign = if is_negative { 1 } else { 2 };
+            }
+            level_sum = (level_sum + value).min(4);
+            values[position] = if is_negative { -(value as i32) } else { value as i32 };
+        }
+        (level_sum as u8, dc_sign)
+    }
+
+    /// Reads the coefficients of a transform, from the last one to the first.
+    ///
+    /// Gives the sum of the levels and the kind of sign of the first coefficient.
+    fn read_levels(
+        &mut self,
+        reader: &Reader,
+        count: usize,
+        kind: TxType,
+        is_lossless: bool,
+        values: &mut [i32],
+    ) -> (u8, u8) {
+        let &Reader { coded, plane, dc_context, .. } = reader;
+        let class = kind.class();
+        let quantization = &self.header.quantization;
+        let hides_parity =
+            quantization.parity_hiding && !is_lossless && plane == 0 && kind != TxType::Identity;
+        let has_states =
+            quantization.trellis && !is_lossless && plane == 0 && class == TxClass::TwoD;
+        let scan = diagonal_order(coded);
+        let position_of = |i: usize| match class {
+            TxClass::TwoD => usize::from(scan[i]),
+            TxClass::Vertical => i,
+            TxClass::Horizontal => {
+                let row = i & (coded.height() - 1);
+                (row << coded.width_log2()) + (i >> coded.height_log2())
+            }
+        };
+
+        let mut state = 0;
+        let mut parity = 0;
+        let mut nonzero = 0;
+        for i in (0..count).rev() {
+            let (row, column) = split_position(position_of(i), coded);
+            let is_low = is_low_frequency(row, column, class, plane);
+            let is_hidden = i == 0 && hides_parity && nonzero >= HIDING_THRESHOLD;
+            let coefficient = Coefficient { row, column, class, is_low, is_hidden };
+            let mut level = if i == count - 1 {
+                1 + self.read_last_level(reader, &coefficient, i)
+            } else {
+                self.read_level(reader, &coefficient, state)
+            };
+            let base = if is_low { BASE_LEVELS_LOW } else { BASE_LEVELS };
+            if level > base && !(is_low && plane > 0) {
+                level += self.read_level_increase(reader, &coefficient);
+            }
+            if has_states {
+                state = NEXT_STATE[usize::from(state)][level & 1];
+            }
+            if hides_parity && i > 0 && level != 0 {
+                parity ^= level.min(BASE_LEVELS + LEVEL_RANGE + 1) & 1;
+                nonzero += 1;
+            }
+            self.levels.levels[Levels::index(row, column)] = level as u8;
+        }
+
+        state = 0;
+        let mut large = LargeLevels { average: 0 };
+        let mut level_sum = 0;
+        let mut dc_sign = 0;
+        for i in (0..count).rev() {
+            let position = position_of(i);
+            let (row, column) = split_position(position, coded);
+            let level = u32::from(self.levels.levels[Levels::index(row, column)]);
+            let is_hidden = i == 0 && hides_parity && nonzero >= HIDING_THRESHOLD;
+            if level == 0 && !(is_hidden && parity > 0) {
+                if has_states {
+                    state = NEXT_STATE[usize::from(state)][0];
+                }
+                continue;
+            }
+            let is_first_of_line = match class {
+                TxClass::TwoD => false,
+                TxClass::Horizontal => column == 0,
+                TxClass::Vertical => row == 0,
+            };
+            let signs = &mut self.cdfs.coeffs.dc_sign[usize::from(plane > 0)];
+            let signs = &mut signs[usize::from(hides_parity && nonzero >= HIDING_THRESHOLD)];
+            let is_negative = if position == 0 && plane == 0 {
+                self.symbols.flag(&mut signs[dc_context])
+            } else if is_first_of_line && plane == 0 {
+                self.symbols.flag(&mut signs[0])
+            } else {
+                self.symbols.bit()
+            };
+            let max = if is_hidden {
+                BASE_LEVELS + 1
+            } else if !is_low_frequency(row, column, class, plane) {
+                BASE_LEVELS + LEVEL_RANGE + 1
+            } else if plane == 0 {
+                BASE_LEVELS_LOW + LEVEL_RANGE + 1
+            } else {
+                BASE_LEVELS_LOW + 1
+            };
+            let shift = u32::from(is_hidden && position == 0);
+            let doubling = u32::from(has_states);
+            let mut value = large.finish(&mut self.symbols, level, max as u32, shift, doubling);
+            if is_hidden {
+                value = 2 * value + parity as u32;
+            }
+            if position == 0 && value > 0 {
+                dc_sign = if is_negative { 1 } else { 2 };
+            }
+            level_sum = (level_sum + value).min(4);
+            if has_states {
+                let is_shifted = u32::from(state) >> 1 & 1;
+                state = NEXT_STATE[usize::from(state)][value as usize & 1];
+                if value > 0 {
+                    value = 2 * value - is_shifted;
+                }
+            }
+            values[position] = if is_negative { -(value as i32) } else { value as i32 };
+        }
+        (level_sum as u8, dc_sign)
+    }
+
+    /// The first part of the last level, minus one. It is known not to be zero.
+    fn read_last_level(&mut self, reader: &Reader, at: &Coefficient, index: usize) -> usize {
+        let area = 1 << (reader.coded.width_log2() + reader.coded.height_log2());
+        let context = if index == 0 {
+            0
+        } else if index <= area / 8 {
+            1
+        } else if index <= area / 4 {
+            2
+        } else {
+            3
+        };
+        let cdfs = &mut self.cdfs.coeffs;
+        let size = reader.size_context;
+        match (reader.plane > 0, at.is_low) {
+            (true, true) => self.symbols.symbol(&mut cdfs.coeff_base_lf_eob_uv[context]),
+            (true, false) => self.symbols.symbol(&mut cdfs.coeff_base_eob_uv[context]),
+            (false, true) => self.symbols.symbol(&mut cdfs.coeff_base_lf_eob[size][context]),
+            (false, false) => self.symbols.symbol(&mut cdfs.coeff_base_eob[size][context]),
+        }
+    }
+
+    /// The first part of a level.
+    #[inline]
+    fn read_level(&mut self, reader: &Reader, at: &Coefficient, state: u8) -> usize {
+        const DOWN: usize = STRIDE;
+        let index = Levels::index(at.row, at.column);
+        let levels = &self.levels;
+        // Nearby levels at low frequencies can be larger.
+        let limit = if at.is_low && !at.is_hidden { 5 } else { 3 };
+        let plane = reader.plane;
+        let mut sum = levels.sum(index, [1, DOWN], limit);
+        sum += match (at.class, plane) {
+            (TxClass::TwoD, 0) => levels.sum(index, [DOWN + 1, 2, 2 * DOWN], limit),
+            (TxClass::TwoD, _) => levels.sum(index, [DOWN + 1], limit),
+            (_, 1..) => 0,
+            (TxClass::Horizontal, _) => levels.sum(index, [2, 3, 4], 3),
+            (TxClass::Vertical, _) => levels.sum(index, [2 * DOWN, 3 * DOWN, 4 * DOWN], 3),
+        };
+        let context = (sum + 1) >> 1;
+        let cdfs = &mut self.cdfs.coeffs;
+        if at.is_hidden {
+            return self.symbols.symbol(&mut cdfs.coeff_base_ph[context.min(4)]);
+        }
+        if plane > 0 {
+            let context = context.min(3)
+                + match at.class {
+                    TxClass::TwoD => 4 * (plane - 1),
+                    _ => 8,
+                };
+            return match at.is_low {
+                true => self.symbols.symbol(&mut cdfs.coeff_base_lf_uv[context]),
+                false => self.symbols.symbol(&mut cdfs.coeff_base_uv[context]),
+            };
+        }
+        let choice = usize::from(state >> 1 & 1);
+        let size = reader.size_context;
+        let distance = at.row + at.column;
+        if at.is_low {
+            let line = if at.class == TxClass::Horizontal { at.column } else { at.row };
+            let context = match (at.class, distance) {
+                (TxClass::TwoD, 0) => context.min(8),
+                (TxClass::TwoD, 1) => context.min(6) + 9,
+                (TxClass::TwoD, _) => context.min(4) + 16,
+                _ if line == 0 => context.min(6) + 21,
+                _ => context.min(4) + 28,
+            };
+            return self.symbols.symbol(&mut cdfs.coeff_base_lf[size][context][choice]);
+        }
+        let context = context.min(4)
+            + match (at.class, distance) {
+                (TxClass::TwoD, ..=5) => 0,
+                (TxClass::TwoD, 6..=7) => 5,
+                (TxClass::TwoD, _) => 10,
+                _ => 15,
+            };
+        self.symbols.symbol(&mut cdfs.coeff_base[size][context][choice])
+    }
+
+    /// What to add to a level that is not complete.
+    fn read_level_increase(&mut self, reader: &Reader, at: &Coefficient) -> usize {
+        const DOWN: usize = STRIDE;
+        let index = Levels::index(at.row, at.column);
+        let levels = &self.levels;
+        let mut sum = levels.sum(index, [1, DOWN], 5);
+        sum += match at.class {
+            TxClass::TwoD => levels.sum(index, [DOWN + 1], 5),
+            _ if reader.plane > 0 => 0,
+            TxClass::Horizontal => levels.sum(index, [2], 5),
+            TxClass::Vertical => levels.sum(index, [2 * DOWN], 5),
+        };
+        let context = ((sum + 1) >> 1).min(6);
+        let cdfs = &mut self.cdfs.coeffs;
+        if reader.plane > 0 {
+            return self.symbols.symbol(&mut cdfs.coeff_br_uv[context.min(3)]);
+        }
+        let is_dc = at.row + at.column == 0;
+        if at.is_low {
+            let context = if is_dc && at.class == TxClass::TwoD { context } else { context + 7 };
+            return self.symbols.symbol(&mut cdfs.coeff_br_lf[context]);
+        }
+        self.symbols.symbol(&mut cdfs.coeff_br[context])
+    }
+}
+
+/// What stays the same for all coefficients of a transform.
+struct Reader {
+    coded: TxSize,
+    plane: usize,
+    size_context: usize,
+    dc_context: usize,
+}
+
+struct Coefficient {
+    row: usize,
+    column: usize,
+    class: TxClass,
+    is_low: bool,
+    is_hidden: bool,
+}
+
+#[inline(always)]
+fn split_position(position: usize, coded: TxSize) -> (usize, usize) {
+    (position >> coded.width_log2(), position & (coded.width() - 1))
+}
+
+#[inline(always)]
+fn is_low_frequency(row: usize, column: usize, class: TxClass, plane: usize) -> bool {
+    match class {
+        TxClass::TwoD => row + column < if plane == 0 { 4 } else { 1 },
+        TxClass::Horizontal => column < if plane == 0 { 2 } else { 1 },
+        TxClass::Vertical => row < if plane == 0 { 2 } else { 1 },
+    }
+}
+
+impl LargeLevels {
+    /// Reads the rest of a level, if it is as large as the symbols allow. `shift` says how much
+    /// smaller the rest is than usual, and `doubling` how much larger it becomes.
+    #[inline]
+    fn finish(
+        &mut self,
+        symbols: &mut crate::symbol::SymbolDecoder,
+        level: u32,
+        max: u32,
+        shift: u32,
+        doubling: u32,
+    ) -> u32 {
+        const MAX_ZEROS: u32 = 20;
+        if level < max - doubling {
+            return level;
+        }
+        let expected = self.average >> shift;
+        let bits = expected.checked_ilog2().unwrap_or(0).clamp(1, 6);
+        let limit = (bits + 4).min(6);
+        let mut prefix = 0;
+        while prefix < limit && !symbols.bit() {
+            prefix += 1;
+        }
+        let mut base = prefix << bits;
+        let mut length = bits;
+        if prefix == limit {
+            length = bits + 1;
+            while length < bits + 1 + MAX_ZEROS && !symbols.bit() {
+                length += 1;
+            }
+            base += (1 << length) - (1 << (bits + 1));
+        }
+        let rest = base + symbols.bits(length);
+        self.average = ((rest << shift) + self.average) >> 1;
+        level + (rest << doubling)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagonals() {
+        assert_eq!(diagonal_scan(4, 4)[..7], [0, 4, 1, 8, 5, 2, 12]);
+        assert_eq!(diagonal_scan(4, 8)[26..], [29, 26, 23, 30, 27, 31]);
+        let mut scan = diagonal_scan(32, 8);
+        scan.sort();
+        assert!(scan.into_iter().eq(0..256));
+    }
+}

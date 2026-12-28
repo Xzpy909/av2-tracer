@@ -1,0 +1,88 @@
+//! Decoded frames.
+
+use crate::grid::Grid;
+use crate::header::{ChromaLayout, FrameSize};
+use std::sync::Arc;
+
+/// The samples of a frame.
+#[derive(Clone, Debug)]
+pub(crate) struct Picture {
+    pub size: FrameSize,
+    pub bit_depth: u8,
+    pub layout: ChromaLayout,
+    /// The planes may be larger than the frame.
+    pub planes: Vec<Grid<u16>>,
+}
+
+/// A decoded frame of a video.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub(crate) picture: Arc<Picture>,
+}
+
+impl Frame {
+    /// The width in samples of the first plane.
+    pub fn width(&self) -> usize {
+        let size = &self.picture.size;
+        size.shown_width
+    }
+
+    /// The height in samples of the first plane.
+    pub fn height(&self) -> usize {
+        let size = &self.picture.size;
+        size.shown_height
+    }
+
+    /// The number of bits per sample: 8 or 10.
+    pub fn bit_depth(&self) -> u8 {
+        self.picture.bit_depth
+    }
+
+    /// Whether there are color planes, and how large they are.
+    pub fn layout(&self) -> ChromaLayout {
+        self.picture.layout
+    }
+
+    /// The planes: Y, U and V, or only Y. For RGB videos they are G, B and R.
+    pub fn planes(&self) -> impl ExactSizeIterator<Item = Plane<'_>> {
+        self.picture.planes.iter().enumerate().map(|(i, samples)| {
+            let (x, y) = if i > 0 { self.picture.layout.shifts() } else { (0, 0) };
+            let size = &self.picture.size;
+            Plane {
+                samples,
+                left: size.left >> x,
+                top: size.top >> y,
+                width: (size.shown_width + x) >> x,
+                height: (size.shown_height + y) >> y,
+            }
+        })
+    }
+}
+
+/// One color component of a frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Plane<'a> {
+    samples: &'a Grid<u16>,
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+}
+
+impl<'a> Plane<'a> {
+    /// The number of samples in a row.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The number of rows.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// The rows from top to bottom.
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = &'a [u16]> {
+        let (samples, columns) = (self.samples, self.left..self.left + self.width);
+        (self.top..self.top + self.height).map(move |y| samples.row(y, columns.clone()))
+    }
+}

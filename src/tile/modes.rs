@@ -1,0 +1,468 @@
+//! Reads how blocks are predicted.
+
+use super::{Accumulate, Block, ChromaBlock, Tile, Tree};
+use crate::block::{BlockInfo, BlockSize, Mode};
+use crate::error::{DecodeError, Result};
+use crate::header::max_index;
+
+/// The number of modes without a direction. In joint modes they come first.
+const NON_DIRECTIONAL: usize = 5;
+const DIRECTIONAL: usize = 56;
+
+/// The angles of a mode are up to three steps away from the main one, in both directions.
+const ANGLES: usize = 7;
+
+const JOINT_MODES: [Mode; 13] = [
+    Mode::Dc,
+    Mode::Smooth,
+    Mode::SmoothVertical,
+    Mode::SmoothHorizontal,
+    Mode::Paeth,
+    Mode::D45,
+    Mode::D67,
+    Mode::Vertical,
+    Mode::D113,
+    Mode::D135,
+    Mode::D157,
+    Mode::Horizontal,
+    Mode::D203,
+];
+
+/// Directional joint modes, starting with the most common ones.
+const COMMON_DIRECTIONS: [u8; DIRECTIONAL] = [
+    17, 45, 3, 10, 24, 31, 38, 52, 15, 19, 43, 47, 1, 5, 8, 12, 22, 26, 29, 33, 36, 40, 50, 54, 16,
+    18, 44, 46, 2, 4, 9, 11, 23, 25, 30, 32, 37, 39, 51, 53, 14, 20, 42, 48, 0, 6, 7, 13, 21, 27,
+    28, 34, 35, 41, 49, 55,
+];
+
+const CHROMA_MODES: [Mode; 13] = [
+    Mode::Dc,
+    Mode::Smooth,
+    Mode::SmoothVertical,
+    Mode::SmoothHorizontal,
+    Mode::Paeth,
+    Mode::Vertical,
+    Mode::Horizontal,
+    Mode::D45,
+    Mode::D135,
+    Mode::D67,
+    Mode::D113,
+    Mode::D157,
+    Mode::D203,
+];
+
+/// Contexts for forward skip coding, by block size.
+const SKIP_CODING_CONTEXTS: [u8; 29] =
+    [0, 1, 1, 2, 3, 3, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 3, 3, 4, 4, 6, 6, 4, 4, 6, 6];
+
+/// How chroma samples are predicted from the luma samples of the same block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChromaFromLuma {
+    /// With these factors for the two planes, in eighths.
+    Scaled([i32; 2]),
+    /// With factors that the samples around the block give.
+    Derived,
+    /// With several factors for each sample, which the samples around the block give. The
+    /// direction says which samples to use.
+    Filtered(usize),
+}
+
+impl Block {
+    /// A block whose modes are not known yet.
+    pub(super) fn new(
+        row: usize,
+        column: usize,
+        size: BlockSize,
+        tree: Tree,
+        has_above: bool,
+        has_left: bool,
+        chroma: Option<ChromaBlock>,
+    ) -> Self {
+        Block {
+            row,
+            column,
+            size,
+            tree,
+            has_above,
+            has_left,
+            chroma,
+            info: BlockInfo { size, ..Default::default() },
+            lossless: false,
+            line: 0,
+            second_line: false,
+            accumulate: Accumulate::No,
+            accumulate_chroma: Accumulate::No,
+            chroma_mode: Mode::Dc,
+            chroma_angle_delta: 0,
+            from_luma: None,
+            matrix_mode: 0,
+            matrix_transposed: false,
+        }
+    }
+}
+
+impl Tile<'_> {
+    pub(super) fn read_modes(&mut self, block: &mut Block) -> Result<()> {
+        let size = block.size;
+        let is_luma = block.tree != Tree::Chroma;
+        let is_small = size.width() <= 64 && size.height() <= 64;
+        if is_luma {
+            let comes_first = self.header.segmentation.before_skip;
+            if comes_first {
+                block.info.segment = self.read_segment(block)?;
+            }
+            if self.header.intra_block_copy && is_small && size != BlockSize::B64X64 {
+                let cdf = &mut self.cdfs.modes.intrabc[0];
+                if self.symbols.flag(cdf) {
+                    return Err(DecodeError::Unsupported("intra block copy"));
+                }
+            }
+            if !comes_first {
+                block.info.segment = self.read_segment(block)?;
+            }
+            block.lossless = self.header.quantization.lossless[usize::from(block.info.segment)];
+            self.read_quantizer_change();
+            self.read_luma_mode(block);
+        } else {
+            // The luma part was decoded earlier.
+            block.info = self.output.blocks[(block.row, block.column)];
+            block.lossless = self.header.quantization.lossless[usize::from(block.info.segment)];
+        }
+        self.index_can_change = false;
+        if let Some(chroma) = block.chroma {
+            self.read_chroma_mode(block, &chroma);
+        }
+        if is_luma {
+            let can_have_palette =
+                size >= BlockSize::B8X8 && is_small && self.header.screen_content;
+            if can_have_palette && block.info.mode == Mode::Dc {
+                self.read_palette(block);
+            }
+            let is_large_enough = size.width().min(size.height()) > 4
+                && size.width() * size.height() >= 128
+                && self.sequence.intra.matrix;
+            if is_large_enough && block.info.mode == Mode::Dc && block.info.palette_size == 0 {
+                let context = self.neighbors(block).filter(|info| info.matrix).count();
+                block.info.matrix = self.symbols.flag(&mut self.cdfs.modes.use_dip[context]);
+                if block.info.matrix {
+                    block.matrix_transposed = self.symbols.bit();
+                    block.matrix_mode = self.symbols.symbol(&mut self.cdfs.modes.dip_mode);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_segment(&mut self, block: &Block) -> Result<u8> {
+        let segmentation = &self.header.segmentation;
+        if !segmentation.enabled {
+            return Ok(0);
+        }
+        let (row, column) = (block.row, block.column);
+        let segment = |row: usize, column: usize| self.output.blocks[(row, column)].segment;
+        let above = block.has_above.then(|| segment(row - 1, column));
+        let left = block.has_left.then(|| segment(row, column - 1));
+        let corner = (block.has_above && block.has_left).then(|| segment(row - 1, column - 1));
+        let expected = match (above, left) {
+            (Some(above), Some(_)) if corner == Some(above) => above,
+            (_, Some(left)) => left,
+            (Some(above), None) => above,
+            (None, None) => 0,
+        };
+        let context = match (corner, above, left) {
+            (Some(corner), Some(above), Some(left)) => match (corner == above, corner == left) {
+                (true, true) => 2,
+                (false, false) => usize::from(above == left),
+                _ => 1,
+            },
+            _ => 0,
+        };
+        let cdfs = &mut self.cdfs.modes;
+        let is_high =
+            self.sequence.max_segments > 8 && self.symbols.flag(&mut cdfs.seg_id_ext_flag[context]);
+        let difference = if is_high {
+            8 + self.symbols.symbol(&mut cdfs.segment_id_ext[context])
+        } else {
+            self.symbols.symbol(&mut cdfs.segment_id[context])
+        };
+        let count = segmentation.last_active + 1;
+        let segment = undo_difference(difference, usize::from(expected), count);
+        match segment {
+            Some(segment) if segment < count => Ok(segment as u8),
+            _ => Err(DecodeError::Invalid("a segment does not exist")),
+        }
+    }
+
+    fn read_quantizer_change(&mut self) {
+        const SMALL: usize = 7;
+        let Some(shift) = self.header.quantization.block_change_shift else { return };
+        let mut index = self.quantizer_index as i32;
+        if self.index_can_change {
+            let mut size = self.symbols.symbol(&mut self.cdfs.modes.delta_q);
+            if size == SMALL {
+                let bits = self.symbols.bits(3) + 1;
+                size = self.symbols.bits(bits) as usize + (1 << bits) + SMALL - 2;
+            }
+            if size > 0 {
+                let is_negative = self.symbols.bit();
+                let change = if is_negative { -(size as i32) } else { size as i32 };
+                index += change << shift;
+            }
+        }
+        let max = max_index(self.sequence.info.bit_depth) as i32;
+        self.quantizer_index = index.clamp(1, max) as usize;
+    }
+
+    fn read_luma_mode(&mut self, block: &mut Block) {
+        let size = block.size;
+        let can_skip_coding =
+            self.sequence.transform.intra_identity && size.width() <= 32 && size.height() <= 32;
+        if block.lossless && self.symbols.flag(&mut self.cdfs.modes.use_dpcm_y) {
+            if self.symbols.flag(&mut self.cdfs.modes.dpcm_mode_y) {
+                block.info.mode = Mode::Horizontal;
+                block.info.joint_mode = 50;
+                block.accumulate = Accumulate::Horizontal;
+            } else {
+                block.info.mode = Mode::Vertical;
+                block.info.joint_mode = 22;
+                block.accumulate = Accumulate::Vertical;
+            }
+            if can_skip_coding {
+                self.read_skip_coding(block);
+            }
+            return;
+        }
+
+        const FIRST_MODES: usize = 13;
+        let (left, above) = self.joint_modes_around(block);
+        let context = usize::from(left >= NON_DIRECTIONAL) + usize::from(above >= NON_DIRECTIONAL);
+        let cdfs = &mut self.cdfs.modes;
+        let index = match self.symbols.symbol(&mut cdfs.y_mode_set) {
+            0 => {
+                let index = self.symbols.symbol(&mut cdfs.y_mode_index[context]);
+                if index == 7 {
+                    index + self.symbols.symbol(&mut cdfs.y_mode_offset[context])
+                } else {
+                    index
+                }
+            }
+            set => FIRST_MODES + 16 * (set - 1) + self.symbols.bits(4) as usize,
+        };
+        let joint = choose_joint_mode(size, index, [left, above]);
+        block.info.joint_mode = joint as u8;
+        (block.info.mode, block.info.angle_delta) = match joint.checked_sub(NON_DIRECTIONAL) {
+            None => (JOINT_MODES[joint], 0),
+            Some(direction) => {
+                (JOINT_MODES[NON_DIRECTIONAL + direction / ANGLES], (direction % ANGLES) as i8 - 3)
+            }
+        };
+        if can_skip_coding {
+            self.read_skip_coding(block);
+        }
+        if self.sequence.intra.multiple_lines && block.info.mode.is_directional() {
+            let context = self.neighbors(block).filter(|info| info.line_kind > 0).count();
+            block.line = self.symbols.symbol(&mut self.cdfs.modes.mrl_index[context]);
+            if block.line > 0 {
+                let context = self.neighbors(block).filter(|info| info.line_kind == 2).count();
+                block.second_line = self.symbols.flag(&mut self.cdfs.modes.mrl_sec_index[context]);
+                block.info.line_kind = 1 + u8::from(block.second_line);
+            }
+        }
+    }
+
+    fn read_skip_coding(&mut self, block: &mut Block) {
+        let context = self.neighbors(block).filter(|info| info.skip_coding).count();
+        let size_context = usize::from(SKIP_CODING_CONTEXTS[block.size.index()]);
+        // The last group is for blocks that are too large.
+        let Some(cdf) = self.cdfs.modes.fsc_mode[context].get_mut(size_context) else { return };
+        block.info.skip_coding = self.symbols.flag(cdf);
+    }
+
+    /// The joint modes at the bottom left and at the top right of a block.
+    fn joint_modes_around(&self, block: &Block) -> (usize, usize) {
+        let mode = |row, column| usize::from(self.output.blocks[(row, column)].joint_mode);
+        let last_row = block.row + block.size.rows() - 1;
+        let last_column = block.column + block.size.columns() - 1;
+        let mut modes = (0, 0);
+        if block.has_left && last_row < self.rows.end {
+            modes.0 = mode(last_row, block.column - 1);
+        }
+        if block.has_above && last_column < self.columns.end {
+            modes.1 = mode(block.row - 1, last_column);
+        }
+        modes
+    }
+
+    fn read_chroma_mode(&mut self, block: &mut Block, chroma: &ChromaBlock) {
+        let luma_mode = block.info.mode;
+        if block.lossless && self.symbols.flag(&mut self.cdfs.modes.use_dpcm_uv) {
+            if self.symbols.flag(&mut self.cdfs.modes.dpcm_mode_uv) {
+                block.chroma_mode = Mode::Horizontal;
+                block.accumulate_chroma = Accumulate::Horizontal;
+            } else {
+                block.chroma_mode = Mode::Vertical;
+                block.accumulate_chroma = Accumulate::Vertical;
+            }
+            if block.chroma_mode == luma_mode {
+                block.chroma_angle_delta = block.info.angle_delta;
+            }
+            return;
+        }
+        let tools = &self.sequence.intra;
+        let (width, height) = (chroma.plane_size.width(), chroma.plane_size.height());
+        let is_possible = block.tree != Tree::Chroma || self.partition.from_luma;
+        let (can_scale, can_filter) = if block.lossless {
+            let is_smallest = chroma.plane_size == BlockSize::B4X4;
+            (is_smallest, is_smallest)
+        } else {
+            (width <= 64 && height <= 64, width.max(height) > 4 && width.max(height) <= 32)
+        };
+        let can_scale = can_scale && is_possible && tools.chroma_from_luma;
+        let can_filter = can_filter && is_possible && tools.cross_component;
+        if can_scale || can_filter {
+            let info = &self.output.chroma;
+            let above = chroma.has_above && info[(chroma.row - 1, chroma.column)].from_luma;
+            let left = chroma.has_left && info[(chroma.row, chroma.column - 1)].from_luma;
+            let context = usize::from(above) + usize::from(left);
+            if self.symbols.flag(&mut self.cdfs.modes.is_cfl[context]) {
+                block.from_luma = Some(self.read_chroma_from_luma(block.size, can_filter));
+                return;
+            }
+        }
+        let context = usize::from(luma_mode.is_directional());
+        let mut index = self.symbols.symbol(&mut self.cdfs.modes.uv_mode[context]);
+        if index == 7 {
+            index += self.symbols.bits(3) as usize;
+        }
+        block.chroma_mode = choose_chroma_mode(luma_mode, index);
+        if block.chroma_mode == luma_mode {
+            block.chroma_angle_delta = block.info.angle_delta;
+        }
+    }
+
+    fn read_chroma_from_luma(&mut self, size: BlockSize, can_filter: bool) -> ChromaFromLuma {
+        use crate::tables::sizes::SIZE_GROUPS;
+        let cdfs = &mut self.cdfs.modes;
+        let is_filtered = !self.sequence.intra.chroma_from_luma
+            || can_filter && self.symbols.flag(&mut cdfs.cfl_mhccp);
+        if is_filtered {
+            let context = usize::from(SIZE_GROUPS[size.index()]);
+            return ChromaFromLuma::Filtered(self.symbols.symbol(&mut cdfs.cfl_mh_dir[context]));
+        }
+        if self.symbols.flag(&mut cdfs.cfl_index) {
+            return ChromaFromLuma::Derived;
+        }
+        // The signs of both planes: 0 for no prediction, 1 for negative and 2 for positive.
+        let signs = self.symbols.symbol(&mut cdfs.cfl_sign) + 1;
+        let signs = [signs / 3, signs % 3];
+        let mut factors = [0; 2];
+        for (plane, factor) in factors.iter_mut().enumerate() {
+            if signs[plane] > 0 {
+                let context = (signs[plane] - 1) * 3 + signs[1 - plane];
+                let size = self.symbols.symbol(&mut cdfs.cfl_alpha[context]) as i32 + 1;
+                *factor = if signs[plane] == 1 { -size } else { size };
+            }
+        }
+        ChromaFromLuma::Scaled(factors)
+    }
+}
+
+/// Finds a joint mode by its place in a list that starts with the modes around the block.
+fn choose_joint_mode(size: BlockSize, index: usize, around: [usize; 2]) -> usize {
+    let Some(mut index) = index.checked_sub(NON_DIRECTIONAL) else { return index };
+    let mut is_listed = [false; DIRECTIONAL];
+    let mut found = None;
+    let mut list = |direction: usize| {
+        if !is_listed[direction] && found.is_none() {
+            is_listed[direction] = true;
+            if index == 0 {
+                found = Some(direction);
+            } else {
+                index -= 1;
+            }
+        }
+    };
+    if size >= BlockSize::B8X8 {
+        let directions = around.map(|mode| mode.checked_sub(NON_DIRECTIONAL));
+        directions.into_iter().flatten().for_each(&mut list);
+        if size.width() * size.height() > 64 {
+            let second = directions[1].filter(|_| directions[0] != directions[1]);
+            for distance in 1..=4 {
+                for direction in [directions[0], second].into_iter().flatten() {
+                    list((direction + DIRECTIONAL - distance) % DIRECTIONAL);
+                    list((direction + distance) % DIRECTIONAL);
+                }
+            }
+        }
+    }
+    COMMON_DIRECTIONS.into_iter().for_each(|direction| list(usize::from(direction)));
+    NON_DIRECTIONAL + found.unwrap_or(0)
+}
+
+/// Finds a chroma mode by its place in a list that starts with the luma mode, if that one has a
+/// direction.
+fn choose_chroma_mode(luma: Mode, index: usize) -> Mode {
+    if !luma.is_directional() {
+        return CHROMA_MODES[index.min(CHROMA_MODES.len() - 1)];
+    }
+    let others = CHROMA_MODES.into_iter().filter(|&mode| mode != luma);
+    [luma].into_iter().chain(others).nth(index).unwrap_or(Mode::D203)
+}
+
+/// Finds a segment from its difference to the expected one. Small differences come first, and
+/// differences in both directions take turns while that is possible.
+fn undo_difference(difference: usize, expected: usize, count: usize) -> Option<usize> {
+    if expected == 0 {
+        return Some(difference);
+    }
+    if expected >= count - 1 {
+        return (count - 1).checked_sub(difference);
+    }
+    let is_low = 2 * expected < count;
+    let both_ways = if is_low { 2 * expected } else { 2 * (count - expected - 1) };
+    if difference > both_ways {
+        return if is_low { Some(difference) } else { (count - 1).checked_sub(difference) };
+    }
+    if difference % 2 == 1 {
+        Some(expected + difference.div_ceil(2))
+    } else {
+        expected.checked_sub(difference / 2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_near_the_expected_one() {
+        let segments = |expected, count| {
+            (0..count).map(|i| undo_difference(i, expected, count).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(segments(0, 4), [0, 1, 2, 3]);
+        assert_eq!(segments(2, 8), [2, 3, 1, 4, 0, 5, 6, 7]);
+        assert_eq!(segments(5, 8), [5, 6, 4, 7, 3, 2, 1, 0]);
+        assert_eq!(segments(7, 8), [7, 6, 5, 4, 3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn joint_modes() {
+        let modes = |size, around| {
+            (0..61).map(|index| choose_joint_mode(size, index, around)).collect::<Vec<_>>()
+        };
+        assert_eq!(modes(BlockSize::B4X4, [30, 31])[..8], [0, 1, 2, 3, 4, 22, 50, 8]);
+        let list = modes(BlockSize::B8X16, [5, 30]);
+        assert_eq!(list[5..11], [5, 30, 60, 6, 29, 31]);
+        let mut sorted = list.clone();
+        sorted.sort();
+        assert!(sorted.into_iter().eq(0..61));
+    }
+
+    #[test]
+    fn chroma_modes() {
+        assert_eq!(choose_chroma_mode(Mode::Dc, 0), Mode::Dc);
+        assert_eq!(choose_chroma_mode(Mode::D45, 0), Mode::D45);
+        assert_eq!(choose_chroma_mode(Mode::D45, 8), Mode::D135);
+        assert_eq!(choose_chroma_mode(Mode::D45, 12), Mode::D203);
+    }
+}

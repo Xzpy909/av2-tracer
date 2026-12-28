@@ -1,0 +1,84 @@
+//! Two-dimensional arrays.
+
+use std::ops::{Index, IndexMut, Range};
+
+/// An array with rows and columns.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Grid<T> {
+    data: Vec<T>,
+    stride: usize,
+}
+
+impl<T: Copy> Grid<T> {
+    pub fn new(rows: usize, columns: usize, value: T) -> Self {
+        Grid { data: vec![value; rows * columns], stride: columns }
+    }
+
+    #[inline]
+    fn index(&self, row: usize, column: usize) -> usize {
+        row * self.stride + column
+    }
+
+    /// The distance between a value and the one below it in `tail`.
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Everything from a position to the end of the array, row after row.
+    #[inline]
+    pub fn tail(&self, row: usize, column: usize) -> &[T] {
+        &self.data[self.index(row, column)..]
+    }
+
+    /// Part of a row.
+    #[inline]
+    pub fn row(&self, row: usize, columns: Range<usize>) -> &[T] {
+        let index = self.index(row, columns.start);
+        &self.data[index..index + columns.len()]
+    }
+
+    #[inline]
+    pub fn row_mut(&mut self, row: usize, columns: Range<usize>) -> &mut [T] {
+        let index = self.index(row, columns.start);
+        &mut self.data[index..index + columns.len()]
+    }
+
+    pub fn fill(&mut self, rows: Range<usize>, columns: Range<usize>, value: T) {
+        for row in rows {
+            self.row_mut(row, columns.clone()).fill(value);
+        }
+    }
+}
+
+impl<T: Copy> Index<(usize, usize)> for Grid<T> {
+    type Output = T;
+
+    /// The value at a row and column.
+    #[inline]
+    fn index(&self, (row, column): (usize, usize)) -> &T {
+        &self.data[Grid::index(self, row, column)]
+    }
+}
+
+impl<T: Copy> IndexMut<(usize, usize)> for Grid<T> {
+    #[inline]
+    fn index_mut(&mut self, (row, column): (usize, usize)) -> &mut T {
+        let index = Grid::index(self, row, column);
+        &mut self.data[index]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_and_columns() {
+        let mut grid = Grid::new(3, 4, 0);
+        grid[(2, 3)] = 7;
+        grid.fill(1..3, 1..3, 9);
+        assert_eq!(grid.row(0, 0..4), [0, 0, 0, 0]);
+        assert_eq!(grid.row(1, 0..4), [0, 9, 9, 0]);
+        assert_eq!(grid.tail(2, 1), [9, 9, 7]);
+    }
+}
