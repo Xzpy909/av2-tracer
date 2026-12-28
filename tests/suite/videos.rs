@@ -7,6 +7,17 @@ use av2_tracer::{DecodeError, Decoder, Frame, StreamReader};
 
 /// The name of each video, its data, and the checksum of what the reference decoder makes of it.
 pub const VIDEOS: &[(&str, &[u8], u64)] = &[
+    ("bridges.ivf", include_bytes!("../data/bridges.ivf"), 0x9143_67e6_c8da_6a8b),
+    (
+        "bridges-10-bits-444.ivf",
+        include_bytes!("../data/bridges-10-bits-444.ivf"),
+        0x0961_bd38_a498_62cf,
+    ),
+    (
+        "bridges-after-switch.ivf",
+        include_bytes!("../data/bridges-after-switch.ivf"),
+        0xeddc_405a_5d80_8af4,
+    ),
     ("copies.ivf", include_bytes!("../data/copies.ivf"), 0x2dcb_af31_24ee_8228),
     ("copies-10-bits.ivf", include_bytes!("../data/copies-10-bits.ivf"), 0xe511_7ac1_ec8f_02ef),
     ("copies-444.ivf", include_bytes!("../data/copies-444.ivf"), 0x636d_0305_37f7_2d5a),
@@ -49,6 +60,11 @@ pub const VIDEOS: &[(&str, &[u8], u64)] = &[
         0xf3b5_50cd_cb11_e8df,
     ),
     ("inter-444.ivf", include_bytes!("../data/inter-444.ivf"), 0xfcc0_0fa5_98c8_5f1d),
+    (
+        "inter-beside-intra.ivf",
+        include_bytes!("../data/inter-beside-intra.ivf"),
+        0xb2f9_fd5b_4c11_103e,
+    ),
     ("inter-few-modes.ivf", include_bytes!("../data/inter-few-modes.ivf"), 0xe490_cb8e_ae8c_5af4),
     ("inter-lossless.ivf", include_bytes!("../data/inter-lossless.ivf"), 0x39ab_9066_0520_312f),
     ("inter-monochrome.ivf", include_bytes!("../data/inter-monochrome.ivf"), 0x887a_0fc9_30e7_2254),
@@ -66,6 +82,11 @@ pub const VIDEOS: &[(&str, &[u8], u64)] = &[
         0xef84_3d13_ab00_78e1,
     ),
     ("inter-switch.ivf", include_bytes!("../data/inter-switch.ivf"), 0xa73c_a994_bc86_1d97),
+    (
+        "inter-switch-restricted.ivf",
+        include_bytes!("../data/inter-switch-restricted.ivf"),
+        0x0047_cbe1_3e02_3316,
+    ),
     ("inter-warped.ivf", include_bytes!("../data/inter-warped.ivf"), 0x8233_f4cd_d5db_d0c0),
     ("interpolated.ivf", include_bytes!("../data/interpolated.ivf"), 0xc2e7_4528_da93_fe37),
     (

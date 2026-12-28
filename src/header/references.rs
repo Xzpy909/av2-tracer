@@ -81,6 +81,13 @@ impl Default for Slots {
 impl Slots {
     pub const COUNT: usize = 16;
 
+    /// The same frames without their places in the order, so that only their samples can be used.
+    pub fn without_order(&self) -> Self {
+        let mut slots = self.slots.clone();
+        slots.iter_mut().flatten().for_each(|slot| slot.order = None);
+        Slots { slots, allowed: self.allowed }
+    }
+
     pub fn get(&self, index: usize) -> Result<&Slot> {
         let slot = self.slots.get(index).and_then(Option::as_ref);
         slot.ok_or(DecodeError::Invalid("an earlier frame is missing"))

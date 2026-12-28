@@ -128,6 +128,11 @@ fn inter_tools() {
         ("inter-updates", &["--qp=110", "--enable-bru=1", "--lag-in-frames=0"]),
         ("inter-warped", &["--qp=110", "--enable-global-motion=1", "--lag-in-frames=0"]),
         ("inter-switch", &["--qp=110", "--sframe-dist=2", "--sframe-mode=1", "--lag-in-frames=0"]),
+        (
+            "inter-switch-restricted",
+            &["--qp=110", "--enable-sframe=1", "--sframe-dist=2", "--lag-in-frames=0"],
+        ),
+        ("inter-bridge", &["--qp=110", "--resize-mode=5", "--lag-in-frames=0"]),
         ("inter-flow", &["--qp=110", "--enable-opfl-refine=2", "--lag-in-frames=4"]),
         ("inter-few-tools", &["--qp=110", "--enable-tip=0", "--enable-refinemv=0"]),
         ("inter-tiles", &["--qp=110", "--tile-columns=1", "--sb-size=64", "--lag-in-frames=4"]),
