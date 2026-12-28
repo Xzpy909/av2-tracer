@@ -8,7 +8,7 @@ use crate::filter::filter_frame;
 use crate::frame::{Frame, Picture};
 use crate::grid::Grid;
 use crate::header::{
-    parse_models, ExistingFrame, FrameHeader, FrameKind, InterHeader, KnownHeaders,
+    parse_models, ColorInfo, ExistingFrame, FrameHeader, FrameKind, InterHeader, KnownHeaders,
     MultiFrameHeader, SequenceHeader, Slot, Slots, StoredFrame,
 };
 use crate::matrices::OwnMatrices;
@@ -24,6 +24,10 @@ pub(crate) struct StreamDecoder {
     /// The quantization matrices of the video.
     matrices: OwnMatrices,
     slots: Slots,
+    /// What the colors of each version mean, if the video says it.
+    colors: [Option<ColorInfo>; 8],
+    /// The versions whose colors this packet has told, as bits.
+    new_colors: u8,
     /// What later frames can use after an open key frame.
     open_key: Option<OpenKey>,
     /// Whether no frame of this packet was decoded yet.
@@ -32,6 +36,8 @@ pub(crate) struct StreamDecoder {
     current: Option<Current>,
     /// The frames to give out.
     pub shown: Vec<Frame>,
+    /// How many frames of this packet were decoded, or shown again.
+    pub frame_count: usize,
 }
 
 /// An open key frame: a key frame followed by some that are shown before it and can still use
@@ -49,6 +55,7 @@ struct Current {
     layer: Layer,
     sequence: Arc<SequenceHeader>,
     header: FrameHeader,
+    color: ColorInfo,
     /// The probabilities for the start of each tile, and those for later frames.
     cdfs: Cdfs,
     ends: Vec<Cdfs>,
@@ -67,10 +74,13 @@ impl Default for StreamDecoder {
             headers: KnownHeaders::default(),
             matrices: OwnMatrices::default(),
             slots: Slots::default(),
+            colors: [None; 8],
+            new_colors: 0,
             open_key: None,
             is_first: true,
             current: None,
             shown: Vec::new(),
+            frame_count: 0,
         }
     }
 }
@@ -80,6 +90,8 @@ impl StreamDecoder {
     pub fn start_packet(&mut self) {
         self.is_first = true;
         self.current = None;
+        self.new_colors = 0;
+        self.frame_count = 0;
     }
 
     /// Shows the frames that are still missing at the end of the video.
@@ -107,6 +119,11 @@ impl StreamDecoder {
                 self.headers.add_multi(MultiFrameHeader::parse(obu.payload)?);
             }
             ObuKind::FilmGrain => parse_models(obu.payload, &mut self.headers.grain_models)?,
+            ObuKind::ContentInterpretation => {
+                let version = obu.layer.version;
+                self.colors[usize::from(version)] = Some(ColorInfo::parse(obu.payload)?);
+                self.new_colors |= 1 << version;
+            }
             ObuKind::QuantizationMatrix => self.matrices.parse(obu.payload, obu.layer.version)?,
             ObuKind::ClosedLoopKey
             | ObuKind::OpenLoopKey
@@ -154,6 +171,7 @@ impl StreamDecoder {
     /// Shows an earlier frame.
     fn show_existing(&mut self, obu: &Obu) -> Result<()> {
         self.check_complete()?;
+        self.frame_count += 1;
         self.prepare_slots(obu);
         let mut r = BitReader::new(obu.payload);
         let (sequence, existing) = ExistingFrame::parse(&mut r, &self.headers, &self.slots)?;
@@ -210,6 +228,7 @@ impl StreamDecoder {
     /// Reads the header of a frame.
     fn start_frame(&mut self, r: &mut BitReader, obu: &Obu, max_samples: usize) -> Result<()> {
         self.check_complete()?;
+        self.frame_count += 1;
         let is_first = self.is_first;
         self.prepare_slots(obu);
         let kind = obu.kind;
@@ -263,10 +282,20 @@ impl StreamDecoder {
             return Err(DecodeError::Invalid("there are no frames to interpolate between"));
         }
         let decoded = Decoded::new(&sequence, &header, &references);
+        if is_first && matches!(kind, ObuKind::ClosedLoopKey | ObuKind::OpenLoopKey) {
+            // Nothing from before a key frame counts.
+            for (i, color) in self.colors.iter_mut().enumerate() {
+                *color = color.filter(|_| self.new_colors >> i & 1 == 1);
+            }
+        }
+        // Without a description, the colors are those of the version below.
+        let mut known = (0..=version).rev().filter(|&other| layers.depends(version, other));
+        let color = known.find_map(|other| self.colors[usize::from(other)]).unwrap_or_default();
         self.current = Some(Current {
             layer: obu.layer,
             sequence,
             header,
+            color,
             cdfs,
             ends: Vec::new(),
             references,
@@ -483,6 +512,7 @@ impl Current {
             size: header.size,
             bit_depth: self.sequence.info.bit_depth,
             layout: self.sequence.info.layout,
+            color: self.color,
             planes: self.decoded.planes,
         };
         let inter = header.inter.as_ref();

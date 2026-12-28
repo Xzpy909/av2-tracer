@@ -15,6 +15,8 @@ use crate::stream_decoder::StreamDecoder;
 /// come out, and [`Frame::layer`] tells them apart.
 pub struct Decoder {
     max_samples: usize,
+    /// Whether the packets are images, and not a video.
+    is_image: bool,
     /// The videos in the stream with their numbers. Usually there is only one.
     streams: Vec<(u8, StreamDecoder)>,
     /// The frames to give out for this packet.
@@ -30,7 +32,12 @@ impl Default for Decoder {
 impl Decoder {
     /// A decoder that has not seen any data yet.
     pub fn new() -> Self {
-        Decoder { max_samples: 16384 * 16384, streams: Vec::new(), shown: Vec::new() }
+        Decoder {
+            max_samples: 16384 * 16384,
+            is_image: false,
+            streams: Vec::new(),
+            shown: Vec::new(),
+        }
     }
 
     /// Frames with more luma samples than this give an error. The default is 16384 * 16384.
@@ -39,6 +46,12 @@ impl Decoder {
     /// using up the memory.
     pub fn set_max_samples(&mut self, max_samples: usize) {
         self.max_samples = max_samples;
+    }
+
+    /// Prepares the decoder for the images of an AVIF file. A file whose packets have a lot of
+    /// frames then gives an error, because it would only take time and memory.
+    pub(crate) fn set_image(&mut self) {
+        self.is_image = true;
     }
 
     /// Decodes a packet of a video, which is called a temporal unit. Usually this gives one
@@ -80,8 +93,26 @@ impl Decoder {
                     result?;
                 }
             }
+            if self.is_image {
+                self.check_image()?;
+            }
         }
         self.streams.iter().try_for_each(|(_, stream)| stream.check_complete())
+    }
+
+    /// Checks that a packet does not have more frames than an image can need.
+    fn check_image(&self) -> Result<()> {
+        /// An image can have some hidden frames and layers.
+        const MAX_FRAMES: usize = 64;
+        const MAX_LARGE_FRAMES: usize = 8;
+        let count: usize = self.streams.iter().map(|(_, stream)| stream.frame_count).sum();
+        // Tiny frames take some memory too.
+        let samples = self.shown.iter().map(|frame| (frame.width() * frame.height()).max(4096));
+        let max_samples = self.max_samples.max(4096).saturating_mul(MAX_LARGE_FRAMES);
+        if count > MAX_FRAMES || samples.sum::<usize>() > max_samples {
+            return Err(DecodeError::Unsupported("images made of so many frames"));
+        }
+        Ok(())
     }
 }
 

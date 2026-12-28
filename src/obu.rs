@@ -27,6 +27,8 @@ pub(crate) enum ObuKind {
     RandomAccess,
     QuantizationMatrix,
     FilmGrain,
+    /// What the colors of a video mean.
+    ContentInterpretation,
     /// Metadata, padding and kinds that are not defined yet. These are skipped.
     Other,
 }
@@ -74,6 +76,7 @@ pub(crate) fn read_obu(data: &[u8]) -> Result<(Obu<'_>, &[u8])> {
         21 => ObuKind::RandomAccess,
         22 => ObuKind::QuantizationMatrix,
         23 => ObuKind::FilmGrain,
+        24 => ObuKind::ContentInterpretation,
         _ => ObuKind::Other,
     };
     let is_leading = matches!(header >> 2 & 31, 6 | 11 | 13);

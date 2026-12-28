@@ -91,6 +91,18 @@ impl<'a> BitReader<'a> {
         Ok(self.bits(zeros)? + ((1u64 << zeros) - 1) as u32)
     }
 
+    /// A number with `count` bits after some that count in larger steps (Rice-Golomb coding).
+    pub fn rice(&mut self, count: u32) -> Result<u32> {
+        let mut steps = 0;
+        while self.flag()? {
+            steps += 1;
+            if steps == 32 {
+                return Err(DecodeError::Invalid("a number in a header is too large"));
+            }
+        }
+        Ok((steps << count) + self.bits(count)?)
+    }
+
     /// Like `variable_length`, but positive and negative numbers take turns.
     pub fn signed_variable_length(&mut self) -> Result<i64> {
         let value = i64::from(self.variable_length()?);
