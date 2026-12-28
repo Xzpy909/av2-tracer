@@ -1,5 +1,6 @@
 //! Headers of the video and of frames.
 
+mod color;
 mod filters;
 mod grain;
 mod inter;
@@ -10,6 +11,7 @@ mod segmentation;
 mod sequence;
 mod tiles;
 
+pub use color::{ChromaPosition, ColorInfo};
 pub(crate) use filters::{
     coefficient_count, filter_set, has_coefficient, FilterContext, Filters, GuidedFilter,
     Restoration, RestorationKind, WienerFilter, WIENER_RANGES,
@@ -45,6 +47,20 @@ pub(crate) struct FrameSize {
 }
 
 impl FrameSize {
+    /// A frame that is shown as a whole.
+    pub fn whole(width: usize, height: usize) -> Self {
+        FrameSize {
+            width,
+            height,
+            rows: size_in_units(height),
+            columns: size_in_units(width),
+            left: 0,
+            top: 0,
+            shown_width: width,
+            shown_height: height,
+        }
+    }
+
     fn new((width, height): (usize, usize), sequence: &SequenceHeader) -> Self {
         // Cropping is given for the largest size.
         let scale_x = |x: usize| x * width / sequence.info.max_width as usize;

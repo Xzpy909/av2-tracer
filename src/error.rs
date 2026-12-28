@@ -1,12 +1,12 @@
-//! Why a video could not be decoded.
+//! Why a video or an image could not be decoded.
 
 use std::fmt;
 
-/// Why a video could not be decoded.
+/// Why a video or an image could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodeError {
-    /// The data is not AV2, or it is damaged. The text says what is wrong.
+    /// The data is not AV2 or AVIF, or it is damaged. The text says what is wrong.
     Invalid(&'static str),
     /// The data may be fine, but it uses something this crate does not handle. The text says what.
     Unsupported(&'static str),
@@ -18,8 +18,8 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DecodeError::Invalid(what) => write!(f, "invalid AV2 data: {what}"),
-            DecodeError::Unsupported(what) => write!(f, "unsupported AV2 data: {what}"),
+            DecodeError::Invalid(what) => write!(f, "invalid data: {what}"),
+            DecodeError::Unsupported(what) => write!(f, "not supported: {what}"),
             DecodeError::MissingReference => write!(f, "an earlier frame is missing"),
         }
     }

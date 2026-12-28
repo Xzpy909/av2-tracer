@@ -2,7 +2,7 @@
 
 use crate::grain::add_grain;
 use crate::grid::Grid;
-use crate::header::{ChromaLayout, FrameSize, Grain};
+use crate::header::{ChromaLayout, ColorInfo, FrameSize, Grain};
 use std::sync::Arc;
 
 /// The samples of a frame.
@@ -11,6 +11,7 @@ pub(crate) struct Picture {
     pub size: FrameSize,
     pub bit_depth: u8,
     pub layout: ChromaLayout,
+    pub color: ColorInfo,
     /// The planes may be larger than the frame.
     pub planes: Vec<Grid<u16>>,
 }
@@ -67,6 +68,11 @@ impl Frame {
         self.picture.layout
     }
 
+    /// How to turn the samples into colors, as far as the video says it.
+    pub fn color(&self) -> ColorInfo {
+        self.picture.color
+    }
+
     /// The planes: Y, U and V, or only Y. For RGB videos they are G, B and R.
     pub fn planes(&self) -> impl ExactSizeIterator<Item = Plane<'_>> {
         self.picture.planes.iter().enumerate().map(|(i, samples)| {
@@ -106,7 +112,12 @@ impl<'a> Plane<'a> {
 
     /// The rows from top to bottom.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &'a [u16]> {
-        let (samples, columns) = (self.samples, self.left..self.left + self.width);
-        (self.top..self.top + self.height).map(move |y| samples.row(y, columns.clone()))
+        let plane = *self;
+        (0..self.height).map(move |y| plane.row(y))
+    }
+
+    /// The row with the number `y`, counted from the top.
+    pub(crate) fn row(&self, y: usize) -> &'a [u16] {
+        self.samples.row(self.top + y, self.left..self.left + self.width)
     }
 }
