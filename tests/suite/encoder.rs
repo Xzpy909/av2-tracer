@@ -17,15 +17,18 @@ pub const FORMATS: [&str; 6] = [
     "monochrome.ivf",
 ];
 
-fn encoder(quantizer: u8) -> Encoder {
+/// An encoder that keeps the bit depth of its input.
+fn encoder(quantizer: u8, frame: &Frame) -> Encoder {
     let mut settings = EncoderSettings::default();
     settings.quantizer = quantizer;
+    settings.bit_depth = Some(frame.bit_depth());
     Encoder::new(settings).unwrap()
 }
 
 /// Encodes the same frame once with each quantizer.
 pub fn encode(frame: &Frame, quantizers: &[u8]) -> Vec<Packet> {
-    quantizers.iter().flat_map(|&quantizer| encoder(quantizer).encode(frame).unwrap()).collect()
+    let encode = |&quantizer| encoder(quantizer, frame).encode(frame).unwrap();
+    quantizers.iter().flat_map(encode).collect()
 }
 
 /// The upper left corner of a frame. If that is too small, its edges are repeated.
@@ -80,10 +83,11 @@ fn error(a: &Frame, b: &Frame) -> f64 {
 #[test]
 fn videos_stay_similar() {
     for name in FORMATS {
+        let frames = decode(video(name)).unwrap();
         for (quantizer, limit) in [(1, 0.7), (50, 3.0), (120, 40.0)] {
-            let mut encoder = encoder(quantizer);
+            let mut encoder = encoder(quantizer, &frames[0]);
             let mut decoder = Decoder::new();
-            for frame in decode(video(name)).unwrap().iter().take(2) {
+            for frame in frames.iter().take(2) {
                 let packets = encoder.encode(frame).unwrap();
                 assert_eq!(packets.len(), 1);
                 let decoded = decoder.decode(&packets[0].data).unwrap();
@@ -122,7 +126,7 @@ fn wrong_input() {
     settings.quantizer = 0;
     assert!(matches!(Encoder::new(settings), Err(EncodeError::Unsupported(_))));
 
-    let mut encoder = encoder(100);
+    let mut encoder = Encoder::new(EncoderSettings::default()).unwrap();
     encoder.encode(&new(3, 1, &[&[0, 9, 255]])).unwrap();
     let other = encoder.encode(&new(1, 3, &[&[0, 9, 255]]));
     assert!(matches!(other, Err(EncodeError::Invalid(_))));
@@ -130,5 +134,27 @@ fn wrong_input() {
 
     let rgb = ColorInfo { matrix: 0, ..color };
     let frame = Frame::new(1, 1, 8, yuv, rgb, &[&[0_u8], &[0], &[0]]).unwrap();
-    assert!(self::encoder(100).encode(&frame).is_err());
+    assert!(self::encoder(100, &frame).encode(&frame).is_err());
+}
+
+/// Without a setting, videos get 10 bits per sample.
+#[test]
+fn bit_depths() {
+    let source = &decode(video("intra.ivf")).unwrap()[0];
+    let mut settings = EncoderSettings::default();
+    for (setting, bit_depth) in [(None, 10), (Some(8), 8), (Some(10), 10)] {
+        settings.bit_depth = setting;
+        for frame in [source.clone(), source.with_bit_depth(10).unwrap()] {
+            let mut encoder = Encoder::new(settings.clone()).unwrap();
+            let packet = encoder.encode(&frame).unwrap().remove(0);
+            assert_eq!(encoder.info().unwrap().bit_depth, bit_depth);
+            let decoded = Decoder::new().decode(&packet.data).unwrap().remove(0);
+            assert_eq!(decoded.bit_depth(), bit_depth);
+            let difference = error(&source.with_bit_depth(bit_depth).unwrap(), &decoded);
+            let scale = f64::from(1u32 << (bit_depth - 8)).powi(2);
+            assert!(difference / scale < 20.0, "{setting:?}: {}", difference / scale);
+        }
+    }
+    settings.bit_depth = Some(12);
+    assert!(matches!(Encoder::new(settings), Err(EncodeError::Invalid(_))));
 }

@@ -1,0 +1,216 @@
+//! Encodes a PPM, PGM or PAM file as an AVIF image.
+//!
+//! Usage: `ppm2avif [OPTIONS] INPUT OUTPUT`. FFmpeg can make the input from any other image:
+//!
+//! ```text
+//! ffmpeg -i input.png output.pam
+//! ```
+//!
+//! `--help` explains the options.
+
+mod shared;
+
+use av2_tracer::avif::{self, EncodeOptions, Image, ImageProgress, Pixels};
+use av2_tracer::ChromaLayout;
+use shared::{duration, file_error, layout_name, size, Arguments, Screen, Style};
+use std::process::ExitCode;
+use std::time::Instant;
+
+const NAME: &str = "ppm2avif";
+
+/// All options, and whether there is a value behind them.
+const OPTIONS: [(&str, bool); 5] = [
+    ("--quality", true),
+    ("--lossless", false),
+    ("--420", false),
+    ("--bits", true),
+    ("--quiet", false),
+];
+
+const HELP: &str = "\
+Encodes a PPM, PGM or PAM image as an AVIF file.
+
+ppm2avif [OPTIONS] INPUT OUTPUT
+
+Picture
+  --quality 0-100     100 loses nothing, but needs much more data. Default: 80
+  --lossless          The same as --quality 100
+  --420               Smaller files, but colored edges get blurry
+  --bits 8|10         Bits per sample. Default: as the input
+
+Output
+  --quiet             Only one line at the end
+  --help, --version
+
+Any other image:
+  ffmpeg -v error -i in.png image.pam";
+
+fn main() -> ExitCode {
+    shared::run(NAME, HELP, run)
+}
+
+fn run(screen: &mut Screen) -> Result<(), String> {
+    let arguments = Arguments::read(std::env::args().skip(1), &OPTIONS)?;
+    let mut options = EncodeOptions::default();
+    if let Some(quality) = arguments.number("--quality", 0..=100)? {
+        options.quality = quality;
+    }
+    options.lossless = arguments.has("--lossless");
+    if arguments.has("--420") {
+        options.layout = Some(ChromaLayout::Yuv420);
+    }
+    options.bit_depth = arguments.bits()?;
+    let is_quiet = arguments.has("--quiet");
+    let [input, output] = arguments.input_and_output(NAME)?;
+
+    let file = std::fs::read(input).map_err(|error| file_error("open", input, &error))?;
+    let image = read_image(&file).ok_or_else(|| wrong_format(input))?;
+    if !is_quiet {
+        let (width, height, bits) = (image.width, image.height, image.bit_depth);
+        let channels = ["gray", "gray with alpha", "RGB", "RGB with alpha"];
+        let channels = channels[(image.channels as usize).clamp(1, 4) - 1];
+        screen.title(NAME);
+        screen.fact("Input", &format!("{input}, {width}x{height}, {channels}, {bits} bits"));
+    }
+
+    let start = Instant::now();
+    let progress = ImageProgress::default();
+    let mut has_facts = is_quiet;
+    let mut show = |screen: &mut Screen| {
+        if !has_facts {
+            has_facts = show_facts(screen, output, &options, &progress);
+        }
+        let seconds = start.elapsed().as_secs_f64();
+        // Most images are ready before anybody can read this.
+        if has_facts && !is_quiet && screen.is_terminal && seconds > 0.5 {
+            let share = f64::from(progress.share());
+            let text = match share {
+                ..1.0 if share > 0.05 => {
+                    let left = shared::clock((seconds / share - seconds).ceil());
+                    format!("choosing blocks  {left} left")
+                }
+                ..1.0 => "choosing blocks".to_string(),
+                _ => "filters".to_string(),
+            };
+            // The filters take some time too, so it is not finished yet.
+            screen.live(&screen.bar(0.97 * share, &text));
+        }
+    };
+    let file = shared::watch(screen, &mut show, || {
+        avif::encode_with_progress(&image, &options, &progress)
+    });
+    let file = file.map_err(|error| error.to_string())?;
+    let seconds = start.elapsed().as_secs_f64();
+    show(screen);
+    screen.clear();
+    std::fs::write(output, &file).map_err(|error| file_error("write", output, &error))?;
+
+    let bytes = file.len();
+    if is_quiet {
+        screen.line(&format!("{bytes} bytes in {seconds:.2} seconds"));
+        return Ok(());
+    }
+    let pixels = f64::from(image.width) * f64::from(image.height);
+    let done = screen.paint(Style::Good, "Done");
+    let time = screen.paint(Style::Strong, &duration(seconds));
+    screen.line(&format!("{done} in {time}, {:.1} megapixels per second", pixels / 1e6 / seconds));
+    let raw = pixels * f64::from(image.channels) * if image.bit_depth > 8 { 2.0 } else { 1.0 };
+    let (bytes, text) = (bytes as f64, screen.paint(Style::Strong, &size(bytes as f64)));
+    let (rate, ratio) = (bytes * 8.0 / pixels, raw / bytes);
+    let ratio =
+        if ratio >= 1.0 { format!(", 1/{ratio:.0} of the raw image") } else { String::new() };
+    screen.fact("Size", &format!("{text}, {rate:.3} bits per pixel{ratio}"));
+    Ok(())
+}
+
+/// Shows how the image is stored, and tells whether this is known yet.
+fn show_facts(
+    screen: &mut Screen,
+    output: &str,
+    options: &EncodeOptions,
+    progress: &ImageProgress,
+) -> bool {
+    let Some(format) = progress.format() else { return false };
+    let (layout, bits) = (layout_name(format.layout), format.bit_depth);
+    let alpha = if format.has_alpha { ", transparency" } else { "" };
+    screen.fact("Output", &format!("{output}, {layout}, {bits} bits{alpha}"));
+    let quality = match (format.is_lossless, options.quality) {
+        (true, _) => "lossless".to_string(),
+        (false, 100) => "quality 100 (not lossless)".to_string(),
+        (false, quality) => format!("quality {quality}"),
+    };
+    screen.fact("Settings", &quality);
+    screen.line("");
+    true
+}
+
+fn wrong_format(name: &str) -> String {
+    format!(
+        "{name} is not a PPM, PGM or PAM file. FFmpeg can turn it into one:\n\n  \
+         ffmpeg -v error -i {name} image.pam"
+    )
+}
+
+fn read_image(file: &[u8]) -> Option<Image> {
+    let mut reader = Reader { rest: file };
+    let format = reader.word()?;
+    let (mut width, mut height, mut channels, mut max) = (0, 0, 0, 0);
+    match format {
+        "P5" | "P6" => {
+            channels = if format == "P6" { 3 } else { 1 };
+            (width, height, max) = (reader.number()?, reader.number()?, reader.number()?);
+        }
+        "P7" => loop {
+            match reader.word()? {
+                "WIDTH" => width = reader.number()?,
+                "HEIGHT" => height = reader.number()?,
+                "DEPTH" => channels = reader.number()?,
+                "MAXVAL" => max = reader.number()?,
+                "TUPLTYPE" => drop(reader.word()?),
+                "ENDHDR" => break,
+                _ => return None,
+            }
+        },
+        _ => return None,
+    }
+    let count = width as usize * height as usize * channels as usize;
+    // For example 8 bits for values up to 255
+    let bit_depth = (max + 1).checked_ilog2().filter(|&bits| max + 1 == 1 << bits)?;
+    let pixels = if bit_depth <= 8 {
+        Pixels::U8(reader.rest.get(..count)?.to_vec())
+    } else {
+        let samples = reader.rest.get(..2 * count)?.chunks_exact(2);
+        Pixels::U16(samples.map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]])).collect())
+    };
+    let image = Image::srgb(width, height, channels, Vec::new());
+    Some(Image { bit_depth, pixels, ..image })
+}
+
+/// Reads the text at the start of a file.
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    /// The next word. Exactly one space or line break after it is skipped.
+    fn word(&mut self) -> Option<&'a str> {
+        loop {
+            let start = self.rest.iter().position(|byte| !byte.is_ascii_whitespace())?;
+            self.rest = &self.rest[start..];
+            if self.rest[0] != b'#' {
+                break;
+            }
+            // Comments go on to the end of the line.
+            let end = self.rest.iter().position(|&byte| byte == b'\n')?;
+            self.rest = &self.rest[end..];
+        }
+        let end = self.rest.iter().position(u8::is_ascii_whitespace)?;
+        let word = &self.rest[..end];
+        self.rest = &self.rest[end + 1..];
+        std::str::from_utf8(word).ok()
+    }
+
+    fn number(&mut self) -> Option<u32> {
+        self.word()?.parse().ok()
+    }
+}

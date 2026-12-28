@@ -4,11 +4,17 @@
 //! output stands for the standard output. Samples with more than 8 bits are written as two bytes,
 //! the lower one first.
 
+#[path = "shared/version.rs"]
+mod version;
+
 use av2_tracer::{Decoder, Frame, StreamReader};
 use std::error::Error;
 use std::io::{BufWriter, Write};
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if version::is_asked("av2dec") {
+        return Ok(());
+    }
     let mut decoder = Decoder::new();
     let mut arguments = std::env::args().skip(1);
     let input = arguments.next().ok_or("usage: av2dec INPUT [OUTPUT]")?;

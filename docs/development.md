@@ -1,0 +1,46 @@
+# Development
+
+## Tests
+
+`cargo test` decodes the small videos and images in `tests/data`, and damaged versions of them. The
+videos show pictures that FFmpeg generates, made-up screens, or patterns that move. The images were
+made with libavif and AVM, and show patterns that the tests can calculate. It also encodes frames and
+images, and checks that the decoder gets what the encoder expects.
+
+`cargo test --release -- --ignored` encodes more videos and images, and compares every pixel with the
+reference software: what our decoder makes of its videos, and what it makes of ours. This needs
+`ffmpeg`, `avmenc` and `avmdec` from [AVM](https://github.com/AOMediaCodec/avm), and `avifdec` from
+[libavif](https://github.com/AOMediaCodec/libavif), built with AVM.
+
+## Versions
+
+The number and the codename are in `Cargo.toml`. The library and all programs share them. Programs show
+them with `--version`, and `av2enc` and `ppm2avif` also in their first line, together with the commit.
+So builds between two versions can be told apart too.
+
+- **Most changes do not touch it.** If people who use the library or the programs would notice a
+  change, it gets a line under "Unreleased" in [CHANGELOG.md](../CHANGELOG.md).
+- **The middle number** (0.2.0 to 0.3.0) goes up with new features, and if something that worked
+  before needs a change: a removed or renamed option, function or field, or another meaning of one.
+  The changelog says what to change.
+- **The last number** (0.2.0 to 0.2.1) goes up if there are only fixes, more speed, or smaller files.
+  Encoded files can differ between any two versions.
+
+**Each version has a new codename**, also if only the last number goes up.
+
+A new version is a commit of its own. It changes the number and the codename in `Cargo.toml`, and puts a
+title such as `## 1.2.3 "Moonforge" (2030-01-31)` above the lines under "Unreleased". A test checks that
+they belong together, and that no codename comes twice. There is a new version when enough has changed
+to be worth it, not on a schedule.
+
+### Version 1.0.0
+
+It comes when
+
+- the options of the programs and the public parts of the library have stayed the same for a while,
+  with no change planned that would break something,
+- other programs have used both for real videos and photos without serious errors,
+- the AVIF specification says how to store AV2, and the files follow it, and
+- the list of what is not supported has nothing that most people would miss.
+
+After that, only the first number goes up if something that worked before needs a change.

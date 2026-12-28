@@ -11,5 +11,12 @@ Applies to code, comments, tests, commit messages, README.md and every other fil
 - No real names from the owner's library or from real life, real titles, authors, artists, circles, publishers, other real people.
   Use made-up names in tests, comments and examples ("Whiplash", "Moonforge", "Calypso"…), even when a bug was found on a real file.
 
+## Versions
+The rules are in docs/development.md. In short:
+- Do not change the version number in a normal push. Only do it if the owner asks for a new version.
+- If users would notice a change (feature, fix, clearly faster or smaller, anything that breaks), add one short line under "Unreleased" in CHANGELOG.md. Start it with "Breaking:" if they have to change something.
+- Every new version gets a new codename, also if only the last number changes (`codename` in Cargo.toml and the title in CHANGELOG.md). The owner chooses it, so suggest a few.
+- Tags, releases and crates.io are the owner's choice.
+
 ## Before pushing
 Read through the diff for anything above.
