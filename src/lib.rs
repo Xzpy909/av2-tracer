@@ -1,0 +1,52 @@
+//! An AV2 video decoder in pure Rust, with no dependencies and no unsafe code.
+//!
+//! This is work in progress: for now it decodes intra frames without filters.
+//!
+//! [`Decoder`] takes the packets of a video and gives frames. For files that hold nothing but AV2,
+//! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets.
+//!
+//! ```
+//! use av2_tracer::{DecodeError, Decoder, StreamReader};
+//!
+//! fn print_frames(file: &[u8]) -> Result<(), DecodeError> {
+//!     let mut decoder = Decoder::new();
+//!     for packet in StreamReader::new(file)? {
+//!         for frame in decoder.decode(packet?)? {
+//!             println!("{}x{}, {} bits", frame.width(), frame.height(), frame.bit_depth());
+//!             for plane in frame.planes() {
+//!                 for row in plane.rows() {
+//!                     // `row` is a slice with the samples, as `u16` for all bit depths.
+//!                     assert_eq!(row.len(), plane.width());
+//!                 }
+//!             }
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! # print_frames(include_bytes!("../tests/data/intra.ivf")).unwrap();
+//! ```
+//!
+//! Damaged videos give errors, never a panic. After an error, decoding can go on with the next
+//! packet.
+
+mod bits;
+mod block;
+mod cdf;
+mod decoder;
+mod error;
+mod frame;
+mod grid;
+mod header;
+mod obu;
+mod predict;
+mod stream;
+mod symbol;
+mod tables;
+mod tile;
+mod transform;
+
+pub use decoder::{read_info, Decoder};
+pub use error::DecodeError;
+pub use frame::{Frame, Plane};
+pub use header::{ChromaLayout, StreamInfo};
+pub use stream::StreamReader;
