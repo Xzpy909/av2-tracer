@@ -162,8 +162,7 @@ impl Tile<'_> {
         let segment = |row: usize, column: usize| self.output.blocks[(row, column)].segment;
         let above = block.has_above.then(|| segment(row - 1, column));
         let left = block.has_left.then(|| segment(row, column - 1));
-        let corner =
-            (block.has_above && block.has_left).then(|| segment(row - 1, column - 1));
+        let corner = (block.has_above && block.has_left).then(|| segment(row - 1, column - 1));
         let expected = match (above, left) {
             (Some(above), Some(_)) if corner == Some(above) => above,
             (_, Some(left)) => left,
@@ -179,8 +178,8 @@ impl Tile<'_> {
             _ => 0,
         };
         let cdfs = &mut self.cdfs.modes;
-        let is_high = self.sequence.max_segments > 8
-            && self.symbols.flag(&mut cdfs.seg_id_ext_flag[context]);
+        let is_high =
+            self.sequence.max_segments > 8 && self.symbols.flag(&mut cdfs.seg_id_ext_flag[context]);
         let difference = if is_high {
             8 + self.symbols.symbol(&mut cdfs.segment_id_ext[context])
         } else {
@@ -236,8 +235,7 @@ impl Tile<'_> {
 
         const FIRST_MODES: usize = 13;
         let (left, above) = self.joint_modes_around(block);
-        let context =
-            usize::from(left >= NON_DIRECTIONAL) + usize::from(above >= NON_DIRECTIONAL);
+        let context = usize::from(left >= NON_DIRECTIONAL) + usize::from(above >= NON_DIRECTIONAL);
         let cdfs = &mut self.cdfs.modes;
         let index = match self.symbols.symbol(&mut cdfs.y_mode_set) {
             0 => {
@@ -254,10 +252,9 @@ impl Tile<'_> {
         block.info.joint_mode = joint as u8;
         (block.info.mode, block.info.angle_delta) = match joint.checked_sub(NON_DIRECTIONAL) {
             None => (JOINT_MODES[joint], 0),
-            Some(direction) => (
-                JOINT_MODES[NON_DIRECTIONAL + direction / ANGLES],
-                (direction % ANGLES) as i8 - 3,
-            ),
+            Some(direction) => {
+                (JOINT_MODES[NON_DIRECTIONAL + direction / ANGLES], (direction % ANGLES) as i8 - 3)
+            }
         };
         if can_skip_coding {
             self.read_skip_coding(block);
@@ -267,8 +264,7 @@ impl Tile<'_> {
             block.line = self.symbols.symbol(&mut self.cdfs.modes.mrl_index[context]);
             if block.line > 0 {
                 let context = self.neighbors(block).filter(|info| info.line_kind == 2).count();
-                block.second_line =
-                    self.symbols.flag(&mut self.cdfs.modes.mrl_sec_index[context]);
+                block.second_line = self.symbols.flag(&mut self.cdfs.modes.mrl_sec_index[context]);
                 block.info.line_kind = 1 + u8::from(block.second_line);
             }
         }

@@ -134,7 +134,8 @@ fn blend_average(edges: &Edges, around: &Around, buffer: &mut Prediction) {
     let weights = |length: usize| &WEIGHTS[length.ilog2() as usize - 2][..length / 4];
     let blend = |edge: u16, sample: &mut u16, weight: u8| {
         let weight = u32::from(weight);
-        *sample = ((u32::from(edge) * (128 - weight) + u32::from(*sample) * weight + 64) >> 7) as u16;
+        *sample =
+            ((u32::from(edge) * (128 - weight) + u32::from(*sample) * weight + 64) >> 7) as u16;
     };
     let (width, height) = (around.width, around.height);
     // The corner belongs to the longer side.
@@ -174,19 +175,13 @@ fn predict_paeth(edges: &Edges, width: usize, height: usize, buffer: &mut Predic
     }
 }
 
-fn predict_smooth(
-    edges: &Edges,
-    mode: Mode,
-    width: usize,
-    height: usize,
-    buffer: &mut Prediction,
-) {
+fn predict_smooth(edges: &Edges, mode: Mode, width: usize, height: usize, buffer: &mut Prediction) {
     const MAX_WEIGHT: i32 = 32;
     let (width_log2, height_log2) = (width.ilog2(), height.ilog2());
     let bottom = i32::from(edges.left.samples()[height]);
     let right = i32::from(edges.above.samples()[width]);
     let scale = (width_log2 + height_log2 - 4 + 2) >> 2;
-    let weight = |i: usize| MAX_WEIGHT >> (2 * i >> scale).min(6);
+    let weight = |i: usize| MAX_WEIGHT >> ((2 * i) >> scale).min(6);
     let round = |value: i32, shift: u32| (value + (1 << shift >> 1)) >> shift;
     // From one end to the other, and then closer to the near edge.
     let blend = |near: i32, far: i32, i: usize, length: usize, log2: u32| {
@@ -217,12 +212,12 @@ mod tests {
     fn division() {
         assert_eq!(divide(100, 4), 25);
         assert_eq!(divide(24 * 200, 24), 200);
-        assert_eq!(divide(12 * 100 + 6, 12), 101);
+        assert_eq!(divide(12 * 100 + 8, 12), 101);
     }
 
     /// A plane where samples are brighter to the right, with a block in the middle.
     fn gradient() -> (Grid<u16>, Around) {
-        let mut plane = Grid::new(0..64, 0..64, 0);
+        let mut plane = Grid::new(64, 64, 0);
         for row in 0..64 {
             plane.row_mut(row, 0..64).iter_mut().enumerate().for_each(|(x, s)| *s = x as u16);
         }

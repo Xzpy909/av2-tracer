@@ -1,41 +1,25 @@
-//! Two-dimensional arrays that may cover only a part of the frame.
+//! Two-dimensional arrays.
 
 use std::ops::{Index, IndexMut, Range};
 
-/// A rectangular part of a frame. Positions are always those within the frame, so the code for
-/// tiles can ignore where the tile is.
+/// An array with rows and columns.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Grid<T> {
     data: Vec<T>,
     stride: usize,
-    first_row: usize,
-    first_column: usize,
 }
 
 impl<T: Copy> Grid<T> {
-    pub fn new(rows: Range<usize>, columns: Range<usize>, value: T) -> Self {
-        Grid {
-            data: vec![value; rows.len() * columns.len()],
-            stride: columns.len(),
-            first_row: rows.start,
-            first_column: columns.start,
-        }
+    pub fn new(rows: usize, columns: usize, value: T) -> Self {
+        Grid { data: vec![value; rows * columns], stride: columns }
     }
 
     #[inline]
     fn index(&self, row: usize, column: usize) -> usize {
-        (row - self.first_row) * self.stride + (column - self.first_column)
+        row * self.stride + column
     }
 
-    pub fn columns(&self) -> Range<usize> {
-        self.first_column..self.first_column + self.stride
-    }
-
-    pub fn rows(&self) -> Range<usize> {
-        self.first_row..self.first_row + self.data.len() / self.stride.max(1)
-    }
-
-    /// The distance between a value and the one below it in `tail` and `tail_mut`.
+    /// The distance between a value and the one below it in `tail`.
     pub fn stride(&self) -> usize {
         self.stride
     }
@@ -44,12 +28,6 @@ impl<T: Copy> Grid<T> {
     #[inline]
     pub fn tail(&self, row: usize, column: usize) -> &[T] {
         &self.data[self.index(row, column)..]
-    }
-
-    #[inline]
-    pub fn tail_mut(&mut self, row: usize, column: usize) -> &mut [T] {
-        let index = self.index(row, column);
-        &mut self.data[index..]
     }
 
     /// Part of a row.
@@ -68,13 +46,6 @@ impl<T: Copy> Grid<T> {
     pub fn fill(&mut self, rows: Range<usize>, columns: Range<usize>, value: T) {
         for row in rows {
             self.row_mut(row, columns.clone()).fill(value);
-        }
-    }
-
-    /// Copies all values of a smaller array to the same positions here.
-    pub fn copy_from(&mut self, part: &Grid<T>) {
-        for row in part.rows() {
-            self.row_mut(row, part.columns()).copy_from_slice(part.row(row, part.columns()));
         }
     }
 }
@@ -102,14 +73,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parts() {
-        let mut whole = Grid::new(0..4, 0..6, 0);
-        let mut part = Grid::new(2..4, 3..6, 1);
-        part[(3, 5)] = 7;
-        part.fill(2..3, 3..5, 9);
-        whole.copy_from(&part);
-        assert_eq!(whole.row(1, 0..6), [0, 0, 0, 0, 0, 0]);
-        assert_eq!(whole.row(2, 0..6), [0, 0, 0, 9, 9, 1]);
-        assert_eq!(whole.tail(3, 2), [0, 1, 1, 7]);
+    fn rows_and_columns() {
+        let mut grid = Grid::new(3, 4, 0);
+        grid[(2, 3)] = 7;
+        grid.fill(1..3, 1..3, 9);
+        assert_eq!(grid.row(0, 0..4), [0, 0, 0, 0]);
+        assert_eq!(grid.row(1, 0..4), [0, 9, 9, 0]);
+        assert_eq!(grid.tail(2, 1), [9, 9, 7]);
     }
 }

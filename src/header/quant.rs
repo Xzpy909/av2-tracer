@@ -110,7 +110,7 @@ impl Quantization {
             }
         }
         self.large_matrix_levels = matrices.first().copied().unwrap_or_default();
-        self.matrix_levels = Some(levels).filter(|_| !matrices.is_empty());
+        self.matrix_levels = (!matrices.is_empty()).then_some(levels);
         if !self.all_lossless {
             let tools = &sequence.transform;
             self.trellis = match tools.trellis {

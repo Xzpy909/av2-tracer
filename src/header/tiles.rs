@@ -126,7 +126,7 @@ impl TileLayout {
         if !self.uniform {
             layout.shift = shift;
             let is_same = self.superblock_columns == columns && self.superblock_rows == rows;
-            return Some(layout).filter(|_| is_same);
+            return is_same.then_some(layout);
         }
         if !fits(self.columns_log2, columns) || !fits(self.rows_log2, rows) {
             return None;

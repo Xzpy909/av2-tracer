@@ -74,9 +74,4 @@ impl Segmentation {
         }
         Ok(Segmentation { enabled: true, segments, before_skip, last_active })
     }
-
-    /// Whether the blocks of a segment have no coefficients.
-    pub fn skips(&self, segment: u8) -> bool {
-        self.segments[usize::from(segment)].skip
-    }
 }

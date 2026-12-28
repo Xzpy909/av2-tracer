@@ -23,12 +23,14 @@ pub struct Frame {
 impl Frame {
     /// The width in samples of the first plane.
     pub fn width(&self) -> usize {
-        self.picture.size.shown_width
+        let size = &self.picture.size;
+        size.shown_width
     }
 
     /// The height in samples of the first plane.
     pub fn height(&self) -> usize {
-        self.picture.size.shown_height
+        let size = &self.picture.size;
+        size.shown_height
     }
 
     /// The number of bits per sample: 8 or 10.

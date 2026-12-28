@@ -44,7 +44,9 @@ impl Levels {
 /// The order of coefficients along diagonals, by the base two logarithms of width and height
 /// minus two.
 static DIAGONAL_SCANS: LazyLock<[[Vec<u16>; 4]; 4]> = LazyLock::new(|| {
-    std::array::from_fn(|width| std::array::from_fn(|height| diagonal_scan(4 << width, 4 << height)))
+    std::array::from_fn(|width| {
+        std::array::from_fn(|height| diagonal_scan(4 << width, 4 << height))
+    })
 });
 
 /// The order of the coefficients in the stream, if the transform works in both directions.
@@ -65,8 +67,7 @@ fn diagonal_scan(width: usize, height: usize) -> Vec<u16> {
 
 /// The state that chooses one of two quantizers for each coefficient, by the last state and the
 /// parity of the coefficient.
-const NEXT_STATE: [[u8; 2]; 8] =
-    [[0, 4], [4, 0], [1, 5], [5, 1], [6, 2], [2, 6], [7, 3], [3, 7]];
+const NEXT_STATE: [[u8; 2]; 8] = [[0, 4], [4, 0], [1, 5], [5, 1], [6, 2], [2, 6], [7, 3], [3, 7]];
 
 /// Bits that follow large levels adapt to the last ones.
 struct LargeLevels {
@@ -153,8 +154,7 @@ impl Tile<'_> {
                 if plane == 1 {
                     let has_rotation = count != 1 && self.can_rotate_chroma(block);
                     let cdf = &mut self.cdfs.modes.cctx_type;
-                    self.chroma_rotation =
-                        if has_rotation { self.symbols.symbol(cdf) } else { 0 };
+                    self.chroma_rotation = if has_rotation { self.symbols.symbol(cdf) } else { 0 };
                 }
             }
             let coded = size.coded();
@@ -232,12 +232,7 @@ impl Tile<'_> {
     /// Reads coefficients that stand for samples. They go from the first one to the end.
     ///
     /// Gives the sum of the levels and the kind of sign of the first coefficient.
-    fn read_samples(
-        &mut self,
-        reader: &Reader,
-        count: usize,
-        values: &mut [i32],
-    ) -> (u8, u8) {
+    fn read_samples(&mut self, reader: &Reader, count: usize, values: &mut [i32]) -> (u8, u8) {
         let coded = reader.coded;
         let area = coded.width() * coded.height();
         let first = area - count;
@@ -291,8 +286,7 @@ impl Tile<'_> {
             if level as usize > LEVEL_RANGE && context != 0 {
                 context += 2;
             }
-            let is_negative =
-                self.symbols.flag(&mut cdfs.idtx_sign[size_context][context]);
+            let is_negative = self.symbols.flag(&mut cdfs.idtx_sign[size_context][context]);
             signs[index] = if is_negative { -1 } else { 1 };
             let max = BASE_LEVELS + LEVEL_RANGE + 1;
             let value = large.finish(&mut self.symbols, level, max as u32, 0, 0);
@@ -319,10 +313,8 @@ impl Tile<'_> {
         let &Reader { coded, plane, dc_context, .. } = reader;
         let class = kind.class();
         let quantization = &self.header.quantization;
-        let hides_parity = quantization.parity_hiding
-            && !is_lossless
-            && plane == 0
-            && kind != TxType::Identity;
+        let hides_parity =
+            quantization.parity_hiding && !is_lossless && plane == 0 && kind != TxType::Identity;
         let has_states =
             quantization.trellis && !is_lossless && plane == 0 && class == TxClass::TwoD;
         let scan = diagonal_order(coded);

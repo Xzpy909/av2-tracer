@@ -45,12 +45,12 @@ impl Decoded {
         let layout = sequence.info.layout;
         let plane = |plane| {
             let (x, y) = if plane > 0 { layout.shifts() } else { (0, 0) };
-            Grid::new(0..(4 * rows) >> y, 0..(4 * columns) >> x, 0)
+            Grid::new((4 * rows) >> y, (4 * columns) >> x, 0)
         };
         Decoded {
             planes: (0..layout.planes()).map(plane).collect(),
-            blocks: Grid::new(0..rows, 0..columns, BlockInfo::default()),
-            chroma: Grid::new(0..rows, 0..columns, ChromaInfo::default()),
+            blocks: Grid::new(rows, columns, BlockInfo::default()),
+            chroma: Grid::new(rows, columns, ChromaInfo::default()),
         }
     }
 }
@@ -202,7 +202,6 @@ impl Default for Coefficients {
 
 /// The state of decoding a tile.
 pub(crate) struct Tile<'a> {
-    frame: &'a FrameContext<'a>,
     sequence: &'a SequenceHeader,
     header: &'a FrameHeader,
     layout: ChromaLayout,
@@ -244,7 +243,6 @@ impl<'a> Tile<'a> {
         let size = &frame.header.size;
         let units = DecodedUnits { rows: [0; MAX_BLOCK_UNITS + 2] };
         Tile {
-            frame,
             sequence: frame.sequence,
             header: frame.header,
             layout: frame.sequence.info.layout,
@@ -324,7 +322,8 @@ impl<'a> Tile<'a> {
         let last_row = row + block.size.rows() - 1;
         let last_column = column + block.size.columns() - 1;
         let positions = [
-            (block.has_left && last_row < self.rows.end).then(|| (last_row, column.wrapping_sub(1))),
+            (block.has_left && last_row < self.rows.end)
+                .then(|| (last_row, column.wrapping_sub(1))),
             (has_above && last_column < self.columns.end)
                 .then(|| (row.wrapping_sub(1), last_column)),
             block.has_left.then(|| (row, column.wrapping_sub(1))),

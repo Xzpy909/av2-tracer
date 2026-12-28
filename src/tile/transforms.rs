@@ -73,8 +73,8 @@ impl Tile<'_> {
             let is_large = size.index() > 0
                 && block.info.skip_coding
                 && self.symbols.flag(
-                    &mut self.cdfs.modes.lossless_tx_size
-                        [usize::from(SIZE_GROUPS[size.index()])][0],
+                    &mut self.cdfs.modes.lossless_tx_size[usize::from(SIZE_GROUPS[size.index()])]
+                        [0],
                 );
             let step = if is_large { whole.coded() } else { TxSize::T4X4 };
             for row in (0..whole.rows()).step_by(step.rows()) {
@@ -108,9 +108,7 @@ impl Tile<'_> {
                 };
                 let can_be_four = context > 0 && !self.sequence.transform.reduced_partitions;
                 let is_four = can_be_four
-                    && self
-                        .symbols
-                        .flag(&mut cdfs.tx_2or3_partition_type[group][0][context - 1]);
+                    && self.symbols.flag(&mut cdfs.tx_2or3_partition_type[group][0][context - 1]);
                 partition = 2 + usize::from(!can_halve_height) + 2 * usize::from(is_four);
             }
         }

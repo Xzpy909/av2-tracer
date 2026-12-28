@@ -23,7 +23,7 @@ pub(crate) enum FromLuma {
 pub(crate) struct LumaReference<'a> {
     pub plane: &'a Grid<u16>,
     pub shifts: (usize, usize),
-    /// One of a few filters.
+    /// One of three filters.
     pub filter: usize,
     /// The first row of the superblock. Only one line above it can be used.
     pub first_row: usize,
@@ -267,8 +267,7 @@ impl Filter {
         };
         for i in 0..(rows + shift_y) >> shift_y {
             for j in 0..(columns + shift_x) >> shift_x {
-                let is_known =
-                    (i < above || j < left + width) && (i < above + height || j < left);
+                let is_known = (i < above || j < left + width) && (i < above + height || j < left);
                 if is_known {
                     let sample = luma.sample(x + j - left, y + i - above, j == 0, i == 0);
                     filter.luma[i * FILTER_STRIDE + j] = (sample >> 3) as u16;

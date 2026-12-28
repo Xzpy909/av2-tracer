@@ -62,7 +62,7 @@ impl Tile<'_> {
                 };
                 let columns = size.columns() << usize::from(double_x);
                 let rows = size.rows() << usize::from(double_y);
-                let place = (CHUNK * row >> shift_y, CHUNK * column >> shift_x);
+                let place = ((CHUNK * row) >> shift_y, (CHUNK * column) >> shift_x);
                 let steps = Steps { read: true, predict: !waits };
                 self.decode_chroma_chunk(block, &chroma, place, (rows, columns), steps);
             }
@@ -72,7 +72,7 @@ impl Tile<'_> {
                 if self.has_rows_from(block.row + CHUNK * first_row)
                     && self.has_columns_from(block.column + CHUNK * first_column)
                 {
-                    let place = (CHUNK * first_row >> shift_y, CHUNK * first_column >> shift_x);
+                    let place = ((CHUNK * first_row) >> shift_y, (CHUNK * first_column) >> shift_x);
                     let steps = Steps { read: false, predict: true };
                     self.decode_chroma_chunk(block, &chroma, place, (1, 1), steps);
                 }
@@ -310,7 +310,8 @@ impl Tile<'_> {
         let luma = LumaReference {
             plane: &luma[0],
             shifts: self.layout.shifts(),
-            filter: self.sequence.intra.luma_filter.into(),
+            // The last number is not in use, and means the first filter.
+            filter: usize::from(self.sequence.intra.luma_filter) % 3,
             first_row: 4 * block.row / superblock * superblock,
             end: (4 * self.columns.end, 4 * self.rows.end),
         };
@@ -403,13 +404,7 @@ impl Tile<'_> {
     }
 
     /// Adds what the coefficients stand for to the prediction.
-    fn add_residual(
-        &mut self,
-        block: &Block,
-        plane: usize,
-        (x, y): (usize, usize),
-        size: TxSize,
-    ) {
+    fn add_residual(&mut self, block: &Block, plane: usize, (x, y): (usize, usize), size: TxSize) {
         let bit_depth = self.sequence.info.bit_depth;
         let coded = size.coded();
         let coefficients = &mut self.coefficients[plane];
@@ -422,8 +417,13 @@ impl Tile<'_> {
                     + LINE_ANGLES[block.line];
                 (mode, _) = wide_angle(mode, size, angle);
             }
-            let secondary =
-                Secondary { mode, set, number, kind: coefficients.kind, scan: diagonal_order(coded) };
+            let secondary = Secondary {
+                mode,
+                set,
+                number,
+                kind: coefficients.kind,
+                scan: diagonal_order(coded),
+            };
             transform::invert_secondary(size, &secondary, bit_depth, &mut coefficients.values);
         }
         let residual = &mut self.residual[..];

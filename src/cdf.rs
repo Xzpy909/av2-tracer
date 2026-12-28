@@ -35,7 +35,6 @@ pub(crate) struct ModeCdfs {
     pub use_dip: [[u16; 3]; 3],
     pub dip_mode: [u16; 7],
     pub intrabc: [[u16; 3]; 3],
-    pub skip: [[u16; 3]; 6],
     pub segment_id: [[u16; 9]; 3],
     pub segment_id_ext: [[u16; 9]; 3],
     pub seg_id_ext_flag: [[u16; 3]; 3],

@@ -193,8 +193,7 @@ impl FrameHeader {
         let mut quantization = Quantization::parse(r, sequence)?;
         let segmentation = match multi.and_then(|multi| multi.segments.as_ref()) {
             Some(known) => {
-                let segments =
-                    Some(&known.segments).filter(|_| known.count == sequence.max_segments);
+                let segments = (known.count == sequence.max_segments).then_some(&known.segments);
                 Segmentation::parse(r, segments, known.can_change, sequence.max_segments)?
             }
             None => {

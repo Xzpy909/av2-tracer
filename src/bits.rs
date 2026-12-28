@@ -72,13 +72,6 @@ impl<'a> BitReader<'a> {
         Ok(self.bits(zeros)? + ((1u64 << zeros) - 1) as u32)
     }
 
-    /// A signed number whose length is given by the zero bits in front of it.
-    pub fn signed_variable_length(&mut self) -> Result<i32> {
-        let value = self.variable_length()?;
-        let size = (value >> 1) as i32;
-        Ok(if value & 1 == 1 { size.saturating_add(1) } else { -size })
-    }
-
     /// Moves on to the next byte boundary.
     pub fn align(&mut self) {
         self.position = self.position.next_multiple_of(8);

@@ -41,9 +41,8 @@ impl Default for PartitionState {
 }
 
 /// Contexts for the first symbols, by block size.
-const SIZE_CONTEXTS: [u8; 29] = [
-    0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0,
-];
+const SIZE_CONTEXTS: [u8; 29] =
+    [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0];
 const DIRECTION_CONTEXTS: [u8; 29] = [
     0, 0, 0, 0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 13, 14, 13, 14, 0, 0, 0, 0,
 ];
@@ -61,8 +60,7 @@ impl Tile<'_> {
         column: usize,
         size: BlockSize,
     ) -> Result<()> {
-        let part =
-            Part { row, column, size, parent: None, shares_chroma: false, has_chroma: true };
+        let part = Part { row, column, size, parent: None, shares_chroma: false, has_chroma: true };
         self.decode_partition(part, Tree::Shared)
     }
 
@@ -245,9 +243,8 @@ impl Tile<'_> {
 
     /// Whether some parts are so small that they need to share a chroma block.
     fn is_chroma_shared(&self, partition: Partition, size: BlockSize) -> bool {
-        let is_small = |size: Option<BlockSize>| {
-            size.is_some_and(|size| self.is_too_small_for_chroma(size))
-        };
+        let is_small =
+            |size: Option<BlockSize>| size.is_some_and(|size| self.is_too_small_for_chroma(size));
         if is_small(size.split(partition)) {
             return true;
         }
@@ -286,8 +283,7 @@ impl Tile<'_> {
             + is_narrower(part.column, size.width_log2().max(3));
         let size_context = 4 * usize::from(SIZE_CONTEXTS[size.index()]);
         let cdfs = &mut self.cdfs.modes;
-        if is_allowed(None)
-            && !self.symbols.flag(&mut cdfs.do_split[plane][size_context + context])
+        if is_allowed(None) && !self.symbols.flag(&mut cdfs.do_split[plane][size_context + context])
         {
             return None;
         }
@@ -329,8 +325,7 @@ impl Tile<'_> {
             + match direction {
                 Direction::Horizontal => {
                     let log2 = (size.height_log2() - 1).max(3);
-                    2 * is_flatter(part.row, log2)
-                        + is_flatter(part.row + size.rows() / 2, log2)
+                    2 * is_flatter(part.row, log2) + is_flatter(part.row + size.rows() / 2, log2)
                 }
                 Direction::Vertical => {
                     let log2 = (size.width_log2() - 1).max(3);
@@ -426,9 +421,7 @@ impl Tile<'_> {
             Horizontal4A | Horizontal4B => self.has_rows_from(part.row + 7 * part_size.rows()),
             Vertical => self.has_columns_from(part.column + size.columns() / 2),
             Vertical3 => self.has_columns_from(part.column + 3 * (size.columns() / 4)),
-            Vertical4A | Vertical4B => {
-                self.has_columns_from(part.column + 7 * part_size.columns())
-            }
+            Vertical4A | Vertical4B => self.has_columns_from(part.column + 7 * part_size.columns()),
             None | Split => true,
         }
     }

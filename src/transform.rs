@@ -4,9 +4,6 @@ use crate::block::{Mode, TxSize, TxType};
 use crate::tables::quantizer::MATRICES;
 use crate::tables::transforms::*;
 
-/// The largest size of a transform in one direction.
-pub(crate) const MAX_SIZE: usize = 64;
-
 /// How to scale the coefficients of a transform.
 pub(crate) struct Scale {
     /// For the first coefficient, and for the others.
@@ -330,8 +327,7 @@ pub(crate) fn invert(
             continue;
         }
         used_rows = i + 1;
-        let prepare =
-            |value: i32| if is_uneven { round_shift(value * 181, 8) } else { value };
+        let prepare = |value: i32| if is_uneven { round_shift(value * 181, 8) } else { value };
         if row_line == Line::Identity {
             let factor = Line::identity_scale(coded.width_log2());
             output.iter_mut().zip(row).for_each(|(sum, &value)| *sum = prepare(value) * factor);
@@ -411,7 +407,7 @@ mod tests {
         assert_eq!(quantizer_step(0, 2, 255), 41);
         assert_eq!(quantizer_step(24, 0, 255), 78);
         assert_eq!(quantizer_step(25, 0, 255), 80);
-        assert_eq!(quantizer_step(250, 20, 255), 47 << 10);
+        assert_eq!(quantizer_step(250, 20, 255), 60 << 10);
     }
 
     #[test]

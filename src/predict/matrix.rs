@@ -8,8 +8,7 @@ use crate::tables::intra::MATRIX_WEIGHTS;
 fn features(edge: &Edge, length: usize) -> [i32; 5] {
     let group = length / 4;
     std::array::from_fn(|i| {
-        let sum: usize =
-            edge.samples()[i * group..][..group].iter().map(|&s| usize::from(s)).sum();
+        let sum: usize = edge.samples()[i * group..][..group].iter().map(|&s| usize::from(s)).sum();
         ((sum + group / 2) / group) as i32
     })
 }

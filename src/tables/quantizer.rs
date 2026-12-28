@@ -1,12 +1,5 @@
 //! Scales for coefficients, from the AV2 specification.
 
-/// Where the matrix of each transform size starts.
-#[rustfmt::skip]
-pub(crate) static MATRIX_OFFSETS: [u16; 25] = [
-    0, 16, 80, 336, 336, 1360, 1392, 1424, 1552, 1680, 2192, 336, 336, 2704, 2768, 2832, 3088, 1680,
-    2192, 3344, 3472, 2832, 3088, 3344, 3472,
-];
-
 /// Matrices for all transform sizes, by level and by whether they are for chroma.
 #[rustfmt::skip]
 pub(crate) static MATRICES: [[[u8; 3600]; 2]; 15] = [

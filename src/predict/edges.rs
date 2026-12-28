@@ -48,7 +48,9 @@ impl Edge {
         for i in 1..count {
             let taps = kernel.iter().enumerate();
             let sum: u32 = taps
-                .map(|(j, factor)| factor * u32::from(old[(i + j).saturating_sub(2).min(count - 1)]))
+                .map(|(j, factor)| {
+                    factor * u32::from(old[(i + j).saturating_sub(2).min(count - 1)])
+                })
                 .sum();
             self.0[ORIGIN - 1 + i] = ((sum + 8) >> 4) as u16;
         }

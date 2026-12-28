@@ -55,8 +55,7 @@ pub(super) fn predict(
     if direction.smooth_edges && around.line == 0 && angle != 90 && angle != 180 {
         smooth_edges(around, &mut edges, direction, blends);
     }
-    let shape =
-        Shape { width, height, line: around.line, is_luma: direction.is_luma, bit_depth };
+    let shape = Shape { width, height, line: around.line, is_luma: direction.is_luma, bit_depth };
     predict_one(&mut edges, angle, &shape, buffer);
 
     let mut second = [0; STRIDE * STRIDE];
@@ -86,8 +85,8 @@ pub(super) fn predict(
             let (row, column) = (i >> shift_y, j >> shift_x);
             let weight = if angle < 90 { weights[row][column] } else { weights[column][row] };
             let sample = &mut buffer[i * STRIDE + j];
-            let sum = u32::from(*sample) * weight
-                + u32::from(second[i * STRIDE + j]) * (128 - weight);
+            let sum =
+                u32::from(*sample) * weight + u32::from(second[i * STRIDE + j]) * (128 - weight);
             *sample = ((sum + 64) >> 7) as u16;
         }
     }

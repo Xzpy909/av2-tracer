@@ -1,0 +1,83 @@
+//! Compares every pixel with the reference software, AVM. These tests need `ffmpeg`, `avmenc` and
+//! `avmdec` in the path: `cargo test --release -- --ignored`.
+
+use crate::videos::{decode, raw_samples};
+use std::process::Command;
+
+fn run(program: &str, arguments: &[&str]) {
+    let output = Command::new(program).args(arguments).output().unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{program} {arguments:?}: {message}");
+}
+
+/// Encodes a generated video, and compares the frames of both decoders.
+fn compare(name: &str, format: &str, options: &[&str]) {
+    let folder = env!("CARGO_TARGET_TMPDIR");
+    let path = |extension: &str| format!("{folder}/{name}-{format}.{extension}");
+    let (source, encoded, raw) = (path("y4m"), path("ivf"), path("yuv"));
+    let picture = "testsrc2=size=98x66:rate=5,noise=alls=9:all_seed=1";
+    let input = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", picture];
+    let output = ["-frames:v", "2", "-pix_fmt", format, "-strict", "-1", source.as_str()];
+    run("ffmpeg", &[&input[..], &output].concat());
+
+    // Only intra frames, without the tools that the decoder does not have yet.
+    let common = [
+        "--ivf",
+        "--passes=1",
+        "--pass=1",
+        "--end-usage=q",
+        "--cpu-used=5",
+        "--lag-in-frames=0",
+        "--kf-max-dist=0",
+        "--enable-intrabc=0",
+        "--enable-deblocking=0",
+        "--enable-cdef=0",
+        "--enable-ccso=0",
+        "--enable-gdf=0",
+        "--enable-restoration=0",
+    ];
+    let depth = ["--bit-depth=10", "--input-bit-depth=10"];
+    let depth = if format.ends_with("10le") { &depth[..] } else { &[] };
+    let files = ["-o", encoded.as_str(), source.as_str()];
+    run("avmenc", &[&common[..], depth, options, &files].concat());
+    run("avmdec", &["--rawvideo", "-o", &raw, &encoded]);
+
+    let expected = std::fs::read(raw).unwrap();
+    let mut rest = &expected[..];
+    for (i, frame) in decode(&std::fs::read(encoded).unwrap()).unwrap().iter().enumerate() {
+        let samples = raw_samples(frame);
+        assert!(rest.starts_with(&samples), "{name} {format}: frame {i} is different");
+        rest = &rest[samples.len()..];
+    }
+    assert!(!expected.is_empty() && rest.is_empty(), "{name} {format}: frames are missing");
+}
+
+#[test]
+#[ignore = "needs the reference software"]
+fn formats() {
+    let formats = ["yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le"];
+    for format in formats {
+        compare("medium", format, &["--qp=110"]);
+        compare("lossless", format, &["--lossless=1"]);
+    }
+}
+
+#[test]
+#[ignore = "needs the reference software"]
+fn tools() {
+    let settings: &[(&str, &[&str])] = &[
+        ("best", &["--qp=20"]),
+        ("worst", &["--qp=230"]),
+        ("slow", &["--qp=100", "--cpu-used=1"]),
+        ("screen", &["--qp=80", "--tune-content=screen"]),
+        ("matrices", &["--qp=80", "--enable-qm=1", "--qm-min=0", "--qm-max=14"]),
+        ("block-quantizers", &["--qp=100", "--deltaq-mode=2"]),
+        ("tiles", &["--qp=100", "--tile-columns=1", "--sb-size=64"]),
+        ("few-tools", &["--qp=80", "--enable-ibp=0", "--enable-cctx=0", "--enable-fsc=0"]),
+        ("reduced", &["--qp=80", "--reduced-tx-type-set=1", "--reduced-tx-part-set=1"]),
+        ("fixed-probabilities", &["--qp=80", "--cdf-update-mode=0"]),
+    ];
+    for (name, options) in settings {
+        compare(name, "yuv420p", options);
+    }
+}
