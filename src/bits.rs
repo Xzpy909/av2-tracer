@@ -91,6 +91,12 @@ impl<'a> BitReader<'a> {
         Ok(self.bits(zeros)? + ((1u64 << zeros) - 1) as u32)
     }
 
+    /// Like `variable_length`, but positive and negative numbers take turns.
+    pub fn signed_variable_length(&mut self) -> Result<i64> {
+        let value = i64::from(self.variable_length()?);
+        Ok(if value % 2 == 1 { (value + 1) / 2 } else { -value / 2 })
+    }
+
     /// Moves on to the next byte boundary.
     pub fn align(&mut self) {
         self.position = self.position.next_multiple_of(8);

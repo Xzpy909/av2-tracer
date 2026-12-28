@@ -44,12 +44,12 @@ impl Stripe {
     }
 
     /// Luma samples at the places of chroma samples, for a plane in which the stripe covers
-    /// `area`. Some layouts use the mean of `four` samples.
+    /// `area`. Each is the mean of the samples at `places`, as rows and columns.
     pub fn subsampled(
         &self,
         area: &Area,
         (shift_x, shift_y): (usize, usize),
-        four: bool,
+        places: [(usize, usize); 4],
         frame_height: usize,
     ) -> Stripe {
         // Chroma filters do not look further than this.
@@ -65,15 +65,11 @@ impl Stripe {
             let y = ((area.y.start + i) << shift_y).saturating_sub(REACH << shift_y);
             let y = y.min(frame_height - 1 - shift_y) + BORDER - self.area.y.start;
             let all_columns = 0..self.area.x.len() + 2 * BORDER;
-            let first = self.samples.row(y, all_columns.clone());
-            let second = self.samples.row(y + 1, all_columns);
+            let rows = places
+                .map(|(down, right)| &self.samples.row(y + down, all_columns.clone())[right..]);
             let row = samples.row_mut(i + BORDER - REACH, BORDER - REACH..BORDER + width + REACH);
             for (sample, &x) in row.iter_mut().zip(&columns) {
-                *sample = if four {
-                    (first[x] + first[x + 1] + second[x] + second[x + 1]) >> 2
-                } else {
-                    first[x]
-                };
+                *sample = rows.iter().map(|row| row[x]).sum::<u16>() >> 2;
             }
         }
         Stripe { samples, area: area.clone() }
