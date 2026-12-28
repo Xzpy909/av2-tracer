@@ -145,12 +145,11 @@ impl Decoder {
             | ObuKind::TileGroup
             | ObuKind::Switch
             | ObuKind::RandomAccess => self.decode_tile_group(obu)?,
-            ObuKind::InterpolatedFrame => {
+            ObuKind::InterpolatedFrame | ObuKind::Bridge => {
                 self.start_frame(&mut BitReader::new(obu.payload), obu)?;
                 self.finish_frame()?;
             }
             ObuKind::ExistingFrame => self.show_existing(obu)?,
-            ObuKind::Bridge => return Err(DecodeError::Unsupported("bridge frames")),
             ObuKind::TemporalDelimiter => self.matrices.start_packet(),
             ObuKind::Other => {}
         }
@@ -258,7 +257,7 @@ impl Decoder {
         self.matrices.check(&header.quantization, sequence.info.layout.planes())?;
         if header.hides_references {
             self.slots.show_before(None, &mut self.shown);
-            self.slots.slots.iter_mut().flatten().for_each(|slot| slot.order = None);
+            self.slots = self.slots.without_order();
         }
         let is_shown = header.is_shown_now || header.is_shown_later;
         if kind == ObuKind::OpenLoopKey {
@@ -305,12 +304,15 @@ impl Decoder {
         let Some(current) = self.current.take() else { return Ok(()) };
         let header = &current.header;
         let (refreshes, order) = (header.refreshes, header.order);
+        // A copy of a frame without a place in the order has none either.
+        let is_bridge = header.inter.as_ref().is_some_and(|inter| inter.is_bridge);
+        let stored_order = if is_bridge { current.references[0].order } else { Some(order) };
         let (is_shown_now, is_waiting) = (header.is_shown_now, header.is_shown_later);
         let grain = header.grain.clone();
         let only_first = matches!(header.kind, FrameKind::Key | FrameKind::Switch);
-        let frame = Arc::new(current.finish());
+        let frame = Arc::new(current.finish()?);
         let picture = frame.picture.clone();
-        let mut slot = Some(Slot { frame, order: Some(order), is_waiting, grain: grain.clone() });
+        let mut slot = Some(Slot { frame, order: stored_order, is_waiting, grain: grain.clone() });
         let mut previous: Option<usize> = None;
         for index in (0..Slots::COUNT).filter(|index| refreshes >> index & 1 == 1) {
             if self.slots.is_waiting(index) {
@@ -397,6 +399,20 @@ impl Current {
             .interpolate_frame();
     }
 
+    /// Copies the reference to a frame of another size.
+    fn copy_resized(&mut self) -> Result<()> {
+        let context = frame_context(
+            &self.sequence,
+            &self.header,
+            (&self.references, &self.motion_field),
+            (&self.cdfs, &self.matrices),
+            &self.decoded.blocks,
+        );
+        let size = &self.header.size;
+        Tile::new(&context, &mut self.decoded, 0..size.rows, 0..size.columns, &[]).decode(false)?;
+        Ok(())
+    }
+
     /// Copies the reference if it is only updated, and nothing is new.
     fn copy_unchanged(&mut self) {
         let update = self.header.inter.as_ref().and_then(|inter| inter.update);
@@ -466,9 +482,12 @@ impl Current {
     }
 
     /// Runs the filters and puts together what later frames need.
-    fn finish(mut self) -> StoredFrame {
+    fn finish(mut self) -> Result<StoredFrame> {
         if self.header.inter.as_ref().is_some_and(InterHeader::is_interpolated) {
             self.interpolate();
+        }
+        if self.header.inter.as_ref().is_some_and(|inter| inter.is_bridge) {
+            self.copy_resized()?;
         }
         self.copy_unchanged();
         let header = &self.header;
@@ -493,7 +512,7 @@ impl Current {
             Some(known) => known.clone(),
             None => self.decoded.blocks.map(|block| block.segment),
         };
-        StoredFrame {
+        Ok(StoredFrame {
             picture: Arc::new(picture),
             kind: header.kind,
             long_term_id: header.long_term_id,
@@ -507,7 +526,7 @@ impl Current {
             cdfs,
             motion: self.decoded.motion,
             segments,
-        }
+        })
     }
 }
 

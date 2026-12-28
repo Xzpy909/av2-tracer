@@ -160,10 +160,12 @@ impl KnownHeaders {
 /// Reads which headers a frame refers to.
 fn parse_start<'a>(
     r: &mut BitReader,
+    kind: ObuKind,
     known: &'a KnownHeaders,
 ) -> Result<(&'a Arc<SequenceHeader>, Option<&'a MultiFrameHeader>)> {
     let mut multi = None;
-    let sequence_id = match r.variable_length()? {
+    let multi_id = if kind == ObuKind::Bridge { 0 } else { r.variable_length()? };
+    let sequence_id = match multi_id {
         0 => r.variable_length()?,
         id => {
             multi = known.multi.iter().find(|header| header.id == id);
@@ -175,7 +177,7 @@ fn parse_start<'a>(
 
 impl ExistingFrame {
     pub fn parse(r: &mut BitReader, known: &KnownHeaders, slots: &Slots) -> Result<Self> {
-        let (sequence, _) = parse_start(r, known)?;
+        let (sequence, _) = parse_start(r, ObuKind::ExistingFrame, known)?;
         let fields = &sequence.fields;
         let slot = r.bits(fields.slot_bits())? as usize;
         let mut order = None;
@@ -196,10 +198,46 @@ impl FrameHeader {
         known: &KnownHeaders,
         slots: &Slots,
     ) -> Result<(Arc<SequenceHeader>, Self)> {
-        let (sequence, multi) = parse_start(r, known)?;
+        let (sequence, multi) = parse_start(r, kind, known)?;
         let grain_models = &known.grain_models;
-        let parser = Parser { obu: kind, sequence, multi, grain_models, slots };
-        Ok((sequence.clone(), parser.parse(r)?))
+        let is_switch = matches!(kind, ObuKind::Switch | ObuKind::RandomAccess);
+        let hides_references = is_switch && !sequence.single_picture && r.flag()?;
+        let hidden = hides_references.then(|| slots.without_order());
+        let slots = hidden.as_ref().unwrap_or(slots);
+        let parser = Parser { obu: kind, sequence, multi, grain_models, slots, hides_references };
+        let header = match kind {
+            ObuKind::Bridge => parser.parse_bridge(r)?,
+            _ => parser.parse(r)?,
+        };
+        Ok((sequence.clone(), header))
+    }
+
+    /// A header with nothing but the size and the number of the frame.
+    fn new(kind: FrameKind, order: i32, size: (usize, usize), sequence: &SequenceHeader) -> Self {
+        FrameHeader {
+            kind,
+            is_shown_now: false,
+            is_shown_later: false,
+            order,
+            long_term_id: None,
+            refreshes: 0,
+            hides_references: false,
+            size: FrameSize::new(size, sequence),
+            superblock_size: sequence.superblock_size,
+            screen_content: false,
+            whole_vectors: false,
+            block_copy: None,
+            inter: None,
+            adapt_cdfs: false,
+            tiles: TileInfo::single(size),
+            quantization: Quantization::default(),
+            segmentation: Segmentation::default(),
+            filters: Filters::default(),
+            deblocks_interpolation: false,
+            select_transform_size: false,
+            reduced_transforms: 0,
+            grain: None,
+        }
     }
 
     /// The part of a header for inter frames.
@@ -220,6 +258,8 @@ struct Parser<'a> {
     multi: Option<&'a MultiFrameHeader>,
     grain_models: &'a GrainModels,
     slots: &'a Slots,
+    /// Whether later frames can only use the samples of earlier ones.
+    hides_references: bool,
 }
 
 impl Parser<'_> {
@@ -228,14 +268,10 @@ impl Parser<'_> {
         let fields = &sequence.fields;
         let is_interpolated = self.obu == ObuKind::InterpolatedFrame;
         let is_key = matches!(self.obu, ObuKind::ClosedLoopKey | ObuKind::OpenLoopKey);
-        let mut hides_references = false;
         let kind = match self.obu {
             _ if is_key || sequence.single_picture => FrameKind::Key,
             ObuKind::InterpolatedFrame => FrameKind::Inter,
-            ObuKind::Switch | ObuKind::RandomAccess => {
-                hides_references = r.flag()?;
-                FrameKind::Switch
-            }
+            ObuKind::Switch | ObuKind::RandomAccess => FrameKind::Switch,
             _ if r.flag()? => FrameKind::Inter,
             _ => FrameKind::IntraOnly,
         };
@@ -272,7 +308,7 @@ impl Parser<'_> {
                 }
             }
         }
-        let order = if self.obu == ObuKind::ClosedLoopKey || hides_references {
+        let order = if self.obu == ObuKind::ClosedLoopKey || self.hides_references {
             low_order
         } else {
             self.slots.whole_order(low_order, fields.order_hint_bits)
@@ -302,28 +338,14 @@ impl Parser<'_> {
         }
 
         let mut header = FrameHeader {
-            kind,
             is_shown_now,
             is_shown_later,
-            order,
             long_term_id,
             refreshes,
-            hides_references,
-            size: FrameSize::new(size, sequence),
+            hides_references: self.hides_references,
             superblock_size,
-            screen_content: false,
-            whole_vectors: false,
-            block_copy: None,
             inter,
-            adapt_cdfs: false,
-            tiles: TileInfo::single(size),
-            quantization: Quantization::default(),
-            segmentation: Segmentation::default(),
-            filters: Filters::default(),
-            deblocks_interpolation: false,
-            select_transform_size: false,
-            reduced_transforms: 0,
-            grain: None,
+            ..FrameHeader::new(kind, order, size, sequence)
         };
         if header.has_no_blocks() {
             self.parse_without_blocks(r, &mut header, origin)?;
@@ -336,6 +358,38 @@ impl Parser<'_> {
         if is_shown_now || is_shown_later {
             header.grain = Grain::parse(r, sequence, self.grain_models)?;
         }
+        Ok(header)
+    }
+
+    /// Reads the header of a frame that is a smaller copy of another one.
+    fn parse_bridge(&self, r: &mut BitReader) -> Result<FrameHeader> {
+        let sequence = self.sequence;
+        let fields = &sequence.fields;
+        if sequence.single_picture {
+            return Err(DecodeError::Invalid("a single picture has no other frames"));
+        }
+        let index = r.bits(fields.slot_bits())? as usize;
+        let refreshes = match r.flag()? {
+            true => self.parse_refreshes(r, FrameKind::Inter, &[])?,
+            false => 1 << index,
+        };
+        let reference = self.slots.get(index)?;
+        let known = reference.frame.size();
+        let width = r.bits(fields.width_bits)? as usize + 1;
+        let height = r.bits(fields.height_bits)? as usize + 1;
+        let size = (width.min(known.width), height.min(known.height));
+        self.check_reference(index, size)?;
+
+        let order = reference.order.unwrap_or(0);
+        let mut inter = InterHeader::new(&[index], order, self.slots)?;
+        inter.is_bridge = true;
+        let mut header = FrameHeader {
+            refreshes,
+            inter: Some(inter),
+            ..FrameHeader::new(FrameKind::Inter, order, size, sequence)
+        };
+        let quality = (reference.frame.base_index, reference.frame.chroma_change);
+        header.quantization = Quantization::between(quality, quality);
         Ok(header)
     }
 

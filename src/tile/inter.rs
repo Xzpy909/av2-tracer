@@ -199,7 +199,11 @@ impl Tile<'_> {
         }
         let near = self.all_near(block, true);
         let intra = near.count(|near| !near.info.has_motion());
-        let context = if intra == 2 { 3 } else { intra };
+        let context = match (near.len(), intra) {
+            (2, 2) => 3,
+            (1, 1) => 2,
+            _ => intra,
+        };
         self.symbols.flag(&mut self.cdfs.modes.is_inter[context])
     }
 

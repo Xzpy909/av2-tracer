@@ -62,6 +62,8 @@ pub(crate) struct InterHeader {
     pub segment_reference: usize,
     pub same_reference_pairs: usize,
     pub update: Option<PartialUpdate>,
+    /// The whole frame is a copy of its only reference, which can be larger.
+    pub is_bridge: bool,
     /// Whether motion vectors of earlier frames are candidates.
     pub temporal_vectors: bool,
     /// At which places motion is projected, in steps of eight samples.
@@ -148,6 +150,7 @@ impl InterHeader {
             segment_reference: current.map(|(i, _)| i).or(closest_past).unwrap_or(0),
             same_reference_pairs: 0,
             update: None,
+            is_bridge: false,
             temporal_vectors: false,
             projection_step: 1,
             interpolation: None,
@@ -169,7 +172,14 @@ impl InterHeader {
 
     /// Whether nothing else follows in the header, because there are no blocks.
     pub fn has_no_blocks(&self) -> bool {
-        self.is_interpolated() || self.update.is_some_and(|update| update.is_empty)
+        self.is_interpolated()
+            || self.is_bridge
+            || self.update.is_some_and(|update| update.is_empty)
+    }
+
+    /// The reference that some or all superblocks are copies of.
+    pub fn copied_reference(&self) -> Option<usize> {
+        self.update.map(|update| update.reference).or(self.is_bridge.then_some(0))
     }
 
     pub fn is_interpolated(&self) -> bool {

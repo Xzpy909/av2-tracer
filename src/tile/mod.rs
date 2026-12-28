@@ -19,7 +19,7 @@ use crate::block::{
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
-use crate::header::{size_in_units, ChromaLayout, FrameHeader, SequenceHeader, Slot};
+use crate::header::{size_in_units, ChromaLayout, FrameHeader, InterHeader, SequenceHeader, Slot};
 use crate::matrices::OwnMatrices;
 use crate::motion::{MotionField, SavedMotion, SavedVectors};
 use crate::predict::{Layer, Mask, Prediction, Scale, MASK_STRIDE};
@@ -89,7 +89,7 @@ impl Decoded {
             false => Grid::default(),
         });
         let superblock = header.superblock_size / 4;
-        let active = match header.inter.as_ref().and_then(|inter| inter.update) {
+        let active = match header.inter.as_ref().and_then(InterHeader::copied_reference) {
             Some(_) => Grid::new(rows / superblock, columns / superblock, true),
             None => Grid::default(),
         };
@@ -310,7 +310,7 @@ pub(crate) struct Tile<'a> {
     /// Whether blocks have no references to other frames, in a frame where others have.
     is_intra_region: bool,
     /// The reference of superblocks that are copied, if there are any.
-    updated: Option<i8>,
+    copied: Option<i8>,
     /// Whether the current superblock is not a copy.
     is_active: bool,
     /// The predictions from up to two references, before they are put together.
@@ -330,7 +330,7 @@ impl<'a> Tile<'a> {
     ) -> Self {
         let size = &frame.header.size;
         let units = DecodedUnits { rows: [0; MAX_BLOCK_UNITS + 2] };
-        let updated = frame.header.inter.as_ref().and_then(|inter| inter.update);
+        let copied = frame.header.inter.as_ref().and_then(InterHeader::copied_reference);
         Tile {
             sequence: frame.sequence,
             header: frame.header,
@@ -368,8 +368,8 @@ impl<'a> Tile<'a> {
             motion_field: frame.motion_field,
             known_segments: frame.known_segments,
             is_intra_region: false,
-            updated: updated.map(|update| update.reference as i8),
-            is_active: updated.is_none(),
+            copied: copied.map(|reference| reference as i8),
+            is_active: copied.is_none(),
             layers: Box::new([[0; 64 * 64]; 2]),
             mask: Box::new([0; MASK_STRIDE * MASK_STRIDE]),
             refined: Box::new([[RefinedVectors::default(); 64]; 64]),
@@ -400,7 +400,7 @@ impl<'a> Tile<'a> {
                     let size = (step >> x, step >> y);
                     self.decoded_units[plane] = DecodedUnits::new(width, height, size);
                 }
-                if self.updated.is_some() {
+                if self.copied.is_some() {
                     // The number 1 is for copies that filters can use.
                     self.is_active =
                         has_changes && self.symbols.symbol(&mut self.cdfs.modes.bru_mode) == 2;
@@ -409,7 +409,7 @@ impl<'a> Tile<'a> {
                 self.decode_superblock(row, column, largest)?;
             }
         }
-        if self.symbols.is_exhausted() {
+        if has_changes && self.symbols.is_exhausted() {
             return Err(DecodeError::Invalid("a tile is cut off"));
         }
         Ok(self.cdfs)

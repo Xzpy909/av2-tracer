@@ -18,18 +18,19 @@ In development, but most AV2 videos can be decoded. What works:
   transforms
 - Inter frames: motion vectors with all their predictions, warps, two references with masks, optical
   flow, interpolated blocks and frames, references of another size, and partial updates
+- Bridge frames, which are smaller copies of other frames
 - Intra block copy, which videos of screens use
 - Lossless videos, palettes, segments and tiles
 - Quantization matrices, also those that are sent with the video
 - All filters: deblocking, CDEF, CCSO, the guided detail filter and loop restoration
 - Film grain, which is added to the frames that are shown
 
-Every pixel is the same as with the reference software in 380 test videos made for this
+Every pixel is the same as with the reference software in 520 test videos made for this
 project. Damaged videos give errors, and never a panic.
 
 What is missing gives an error that says so:
 
-- Videos with several layers, and bridge frames, which are smaller copies of other frames
+- Videos with several layers
 
 ## Use
 

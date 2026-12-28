@@ -129,7 +129,7 @@ impl Tile<'_> {
     }
 
     pub(super) fn read_modes(&mut self, block: &mut Block) -> Result<()> {
-        if let Some(reference) = self.updated.filter(|_| !self.is_active) {
+        if let Some(reference) = self.copied.filter(|_| !self.is_active) {
             self.copy_reference(block, reference);
             return Ok(());
         }
