@@ -339,6 +339,9 @@ pub(crate) fn estimate(
     if let (Some(interpolation), Some(pair)) = (inter.interpolation, pair) {
         tracer.prepare_interpolation(pair, interpolation.fills_holes);
     }
+    if step == 2 {
+        tracer.fill_gaps();
+    }
     tracer.field
 }
 
@@ -528,9 +531,6 @@ impl Tracer {
             self.fill_holes();
             self.smooth();
         }
-        if self.step == 2 {
-            self.fill_gaps(span);
-        }
     }
 
     /// The positions next to another one, in the same square.
@@ -595,12 +595,12 @@ impl Tracer {
     }
 
     /// Fills in the positions that were left out.
-    fn fill_gaps(&mut self, span: i32) {
+    fn fill_gaps(&mut self) {
         for y in (0..self.rows).step_by(2) {
             for x in (0..self.columns).step_by(2) {
                 for (down, right) in [(0, 1), (1, 0), (1, 1)] {
                     let vectors = &self.field.vectors;
-                    let Some((mut sum, _)) = vectors[(y, x)] else { continue };
+                    let Some((mut sum, span)) = vectors[(y, x)] else { continue };
                     if y + down == self.rows || x + right == self.columns {
                         continue;
                     }
