@@ -146,10 +146,14 @@ fn round_off(value: i32, shift: u32) -> i32 {
 }
 
 /// The most rows that are needed for a block. References can be twice as large.
-const MAX_ROWS: usize = 2 * STRIDE + 8;
+pub(crate) const MAX_ROWS: usize = 2 * STRIDE + 8;
+
+/// Room for the rows between both filters. Clearing it takes longer than filtering a small block,
+/// so it is kept for the next one.
+pub(crate) type Rows = [[i32; STRIDE]; MAX_ROWS];
 
 /// Gets a block from any place in a reference. `shift` is the number of bits to remove at the
-/// end: 11 for samples as in a frame.
+/// end: 11 for samples as in a frame. What was in `rows` before does not matter.
 pub(crate) fn interpolate(
     source: &Source,
     start: (i32, i32),
@@ -157,7 +161,7 @@ pub(crate) fn interpolate(
     (width, height): (usize, usize),
     filter: usize,
     shift: u32,
-    output: &mut Layer,
+    (rows, output): (&mut Rows, &mut Layer),
 ) {
     const ONE: i32 = 1 << PLACE_BITS;
     let phase = |place: i32| (place >> 6 & 15) as usize;
@@ -166,7 +170,6 @@ pub(crate) fn interpolate(
     let last_row = whole((start.1 & (ONE - 1)) + (height as i32 - 1) * step.1) as usize;
     let count = whole((start.0 & (ONE - 1)) + (width as i32 - 1) * step.0) as usize + 8;
 
-    let mut rows = [[0i32; STRIDE]; MAX_ROWS];
     let mut samples = [0u16; 2 * STRIDE + 8];
     let horizontal = filters(filter, width);
     for (i, output) in rows.iter_mut().enumerate().take(last_row + 8) {
