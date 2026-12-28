@@ -73,6 +73,23 @@ pub const VIDEOS: &[(&str, &[u8], u64)] = &[
         include_bytes!("../data/interpolated-from-the-past.ivf"),
         0x7fd8_f1a8_cba9_c11f,
     ),
+    ("own-matrices.ivf", include_bytes!("../data/own-matrices.ivf"), 0x918e_4424_eacf_e498),
+    ("own-matrices-444.ivf", include_bytes!("../data/own-matrices-444.ivf"), 0x92e8_234f_5788_3835),
+    (
+        "own-matrices-monochrome.ivf",
+        include_bytes!("../data/own-matrices-monochrome.ivf"),
+        0x74f7_8be3_c375_ac5a,
+    ),
+    (
+        "own-matrices-segments.ivf",
+        include_bytes!("../data/own-matrices-segments.ivf"),
+        0x1e88_3a2b_229c_6aed,
+    ),
+    (
+        "own-matrices-shown-later.ivf",
+        include_bytes!("../data/own-matrices-shown-later.ivf"),
+        0x0a55_ddb3_51e5_ab52,
+    ),
     ("partial-updates.ivf", include_bytes!("../data/partial-updates.ivf"), 0x9f51_fdfe_cffe_6935),
     ("intra.ivf", include_bytes!("../data/intra.ivf"), 0x1ac9_1d70_130b_687d),
     (

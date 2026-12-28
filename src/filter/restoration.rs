@@ -118,10 +118,16 @@ impl<'a> Restorer<'a> {
         for (deblocked, current) in deblocked.iter().zip(planes).skip(1) {
             source.chroma.push(Stripe::new(deblocked, current, &region, rows.clone()));
         }
-        let four = shifts == (1, 1) && self.context.sequence.intra.luma_filter % 3 == 0;
+        // The same choice as when chroma is predicted from luma.
+        let places = match self.context.sequence.intra.luma_filter {
+            _ if shifts != (1, 1) => [(0, 0); 4],
+            0 | 3 => [(0, 0), (0, 1), (1, 0), (1, 1)],
+            1 => [(0, 0), (0, 0), (1, 0), (1, 0)],
+            _ => [(0, 0); 4],
+        };
         let height = 4 * self.context.header.size.rows;
         let area = Area { x: region.x, y: rows };
-        source.luma_for_chroma = Some(source.luma.subsampled(&area, shifts, four, height));
+        source.luma_for_chroma = Some(source.luma.subsampled(&area, shifts, places, height));
         source
     }
 

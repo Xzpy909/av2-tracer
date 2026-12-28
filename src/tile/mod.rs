@@ -20,10 +20,12 @@ use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
 use crate::header::{size_in_units, ChromaLayout, FrameHeader, SequenceHeader, Slot};
+use crate::matrices::OwnMatrices;
 use crate::motion::{MotionField, SavedMotion, SavedVectors};
 use crate::predict::{Layer, Mask, Prediction, Scale, MASK_STRIDE};
 use crate::symbol::SymbolDecoder;
 use candidates::{VectorBank, WarpBank};
+pub(crate) use coefficients::diagonal_order;
 use compensation::{RefinedBlock, RefinedVectors};
 use filters::FilterBank;
 pub(crate) use filters::{count_units, FilterChoices, UnitFilter};
@@ -41,6 +43,8 @@ pub(crate) struct FrameContext<'a> {
     pub header: &'a FrameHeader,
     /// The probabilities for the start of each tile.
     pub cdfs: &'a Cdfs,
+    /// The quantization matrices of the video.
+    pub own_matrices: &'a OwnMatrices,
     /// The references, in the order of the header.
     pub references: &'a [Slot],
     /// How large the references are compared to the frame.
@@ -300,6 +304,7 @@ pub(crate) struct Tile<'a> {
     warp_bank: WarpBank,
     references: &'a [Slot],
     scales: &'a [Scale],
+    own_matrices: &'a OwnMatrices,
     motion_field: &'a MotionField,
     known_segments: Option<&'a Grid<u8>>,
     /// Whether blocks have no references to other frames, in a frame where others have.
@@ -359,6 +364,7 @@ impl<'a> Tile<'a> {
             warp_bank: WarpBank::default(),
             references: frame.references,
             scales: &frame.scales,
+            own_matrices: frame.own_matrices,
             motion_field: frame.motion_field,
             known_segments: frame.known_segments,
             is_intra_region: false,

@@ -50,7 +50,7 @@ static DIAGONAL_SCANS: LazyLock<[[Vec<u16>; 4]; 4]> = LazyLock::new(|| {
 });
 
 /// The order of the coefficients in the stream, if the transform works in both directions.
-pub(super) fn diagonal_order(coded: TxSize) -> &'static [u16] {
+pub(crate) fn diagonal_order(coded: TxSize) -> &'static [u16] {
     &DIAGONAL_SCANS[coded.width_log2() - 2][coded.height_log2() - 2]
 }
 

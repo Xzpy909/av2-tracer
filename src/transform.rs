@@ -5,13 +5,12 @@ use crate::tables::quantizer::MATRICES;
 use crate::tables::transforms::*;
 
 /// How to scale the coefficients of a transform.
-pub(crate) struct Scale {
+pub(crate) struct Scale<'a> {
     /// For the first coefficient, and for the others.
     pub dc: u32,
     pub ac: u32,
-    /// The level of the matrix, if there is one.
-    pub matrix: Option<u8>,
-    pub is_chroma: bool,
+    /// More exact scales for each coefficient, in units of 1/32.
+    pub matrix: Option<&'a [u8]>,
     /// By how much to divide afterwards, as a shift.
     pub shift: u32,
 }
@@ -77,20 +76,21 @@ fn matrix_offset(size: TxSize) -> usize {
     }
 }
 
+/// The matrix of the specification for a level.
+pub(crate) fn matrix(level: u8, is_chroma: bool, size: TxSize) -> &'static [u8] {
+    &MATRICES[usize::from(level)][usize::from(is_chroma)][matrix_offset(size.coded())..]
+}
+
 /// Scales the coefficients of a transform.
-pub(crate) fn scale(size: TxSize, scale: &Scale, bit_depth: u8, values: &mut [i32]) {
+pub(crate) fn scale(scale: &Scale, bit_depth: u8, values: &mut [i32]) {
     const STEP_BITS: u32 = 3;
-    let matrix = scale.matrix.map(|level| {
-        let matrices = &MATRICES[usize::from(level)][usize::from(scale.is_chroma)];
-        &matrices[matrix_offset(size.coded())..]
-    });
     let bits = coefficient_bits(bit_depth);
     for (i, value) in values.iter_mut().enumerate() {
         if *value == 0 {
             continue;
         }
         let mut step = if i == 0 { scale.dc } else { scale.ac };
-        if let Some(matrix) = matrix {
+        if let Some(matrix) = scale.matrix {
             step = (step * u32::from(matrix[i]) + 16) >> 5;
         }
         let scaled = value.unsigned_abs().wrapping_mul(step) & 0xff_ffff;

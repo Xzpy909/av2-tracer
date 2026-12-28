@@ -11,6 +11,7 @@ use crate::header::{
     parse_models, ExistingFrame, FrameHeader, FrameKind, InterHeader, KnownHeaders,
     MultiFrameHeader, SequenceHeader, Slot, Slots, StoredFrame, StreamInfo,
 };
+use crate::matrices::OwnMatrices;
 use crate::motion::{self, MotionField, SavedVectors};
 use crate::obu::{read_obu, Obu, ObuKind};
 use crate::predict::Scale;
@@ -24,8 +25,8 @@ use std::sync::Arc;
 pub struct Decoder {
     max_samples: usize,
     headers: KnownHeaders,
-    /// Whether the video has its own quantization matrices.
-    has_own_matrices: bool,
+    /// The quantization matrices of the video.
+    matrices: OwnMatrices,
     slots: Slots,
     /// What later frames can use after an open key frame.
     open_key: Option<OpenKey>,
@@ -56,6 +57,8 @@ struct Current {
     /// The references, in the order of the header.
     references: Vec<Slot>,
     motion_field: MotionField,
+    /// The quantization matrices of the video at the start of the frame.
+    matrices: OwnMatrices,
     decoded: Decoded,
     next_tile: usize,
 }
@@ -72,7 +75,7 @@ impl Decoder {
         Decoder {
             max_samples: 16384 * 16384,
             headers: KnownHeaders::default(),
-            has_own_matrices: false,
+            matrices: OwnMatrices::default(),
             slots: Slots::default(),
             open_key: None,
             is_first: true,
@@ -136,7 +139,7 @@ impl Decoder {
                 self.headers.add_multi(MultiFrameHeader::parse(obu.payload)?);
             }
             ObuKind::FilmGrain => parse_models(obu.payload, &mut self.headers.grain_models)?,
-            ObuKind::QuantizationMatrix => self.has_own_matrices = true,
+            ObuKind::QuantizationMatrix => self.matrices.parse(obu.payload)?,
             ObuKind::ClosedLoopKey
             | ObuKind::OpenLoopKey
             | ObuKind::TileGroup
@@ -148,7 +151,8 @@ impl Decoder {
             }
             ObuKind::ExistingFrame => self.show_existing(obu)?,
             ObuKind::Bridge => return Err(DecodeError::Unsupported("bridge frames")),
-            ObuKind::TemporalDelimiter | ObuKind::Other => {}
+            ObuKind::TemporalDelimiter => self.matrices.start_packet(),
+            ObuKind::Other => {}
         }
         Ok(())
     }
@@ -236,15 +240,22 @@ impl Decoder {
     /// Reads the header of a frame.
     fn start_frame(&mut self, r: &mut BitReader, obu: &Obu) -> Result<()> {
         self.check_complete()?;
+        let is_first = self.is_first;
         self.prepare_slots(obu);
         let kind = obu.kind;
         let (sequence, header) = FrameHeader::parse(r, kind, &self.headers, &self.slots)?;
         if header.size.width.saturating_mul(header.size.height) > self.max_samples {
             return Err(DecodeError::Unsupported("the frame is larger than allowed"));
         }
-        if self.has_own_matrices && header.quantization.matrix_levels.is_some() {
-            return Err(DecodeError::Unsupported("quantization matrices in the video"));
+        let starts_new = match header.kind {
+            FrameKind::Key => is_first,
+            FrameKind::Switch => header.hides_references || kind == ObuKind::RandomAccess,
+            _ => false,
+        };
+        if starts_new {
+            self.matrices.reset();
         }
+        self.matrices.check(&header.quantization, sequence.info.layout.planes())?;
         if header.hides_references {
             self.slots.show_before(None, &mut self.shown);
             self.slots.slots.iter_mut().flatten().for_each(|slot| slot.order = None);
@@ -282,6 +293,7 @@ impl Decoder {
             ends: Vec::new(),
             references,
             motion_field,
+            matrices: self.matrices.clone(),
             decoded,
             next_tile: 0,
         });
@@ -349,7 +361,8 @@ fn known_segments<'a>(
 fn frame_context<'a>(
     sequence: &'a SequenceHeader,
     header: &'a FrameHeader,
-    (references, motion_field, cdfs): (&'a [Slot], &'a MotionField, &'a Cdfs),
+    (references, motion_field): (&'a [Slot], &'a MotionField),
+    (cdfs, own_matrices): (&'a Cdfs, &'a OwnMatrices),
     blocks: &Grid<BlockInfo>,
 ) -> FrameContext<'a> {
     let size = (header.size.width, header.size.height);
@@ -361,6 +374,7 @@ fn frame_context<'a>(
         sequence,
         header,
         cdfs,
+        own_matrices,
         references,
         scales: references.iter().map(scale).collect(),
         motion_field,
@@ -374,7 +388,8 @@ impl Current {
         let context = frame_context(
             &self.sequence,
             &self.header,
-            (&self.references, &self.motion_field, &self.cdfs),
+            (&self.references, &self.motion_field),
+            (&self.cdfs, &self.matrices),
             &self.decoded.blocks,
         );
         let size = &self.header.size;
@@ -415,7 +430,8 @@ impl Current {
         let context = frame_context(
             &self.sequence,
             &self.header,
-            (&self.references, &self.motion_field, &self.cdfs),
+            (&self.references, &self.motion_field),
+            (&self.cdfs, &self.matrices),
             &self.decoded.blocks,
         );
         for number in first..=last {

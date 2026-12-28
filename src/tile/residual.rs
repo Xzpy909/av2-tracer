@@ -424,17 +424,20 @@ impl Tile<'_> {
             &self.header.segmentation,
             block.info.segment,
         );
+        let matrix = matrix.filter(|&level| level < MATRIX_NONE).map(|level| {
+            let own = self.own_matrices.get(level, plane, size);
+            own.unwrap_or_else(|| transform::matrix(level, plane > 0, size))
+        });
         let step = |change| transform::quantizer_step(index, change, max_index(bit_depth));
         let scale = Scale {
             dc: step(quantization.dc_change[plane]),
             ac: step(quantization.ac_change[plane]),
-            matrix: matrix.filter(|&level| level < MATRIX_NONE),
-            is_chroma: plane > 0,
+            matrix,
             shift: u32::from(whole_area > 256)
                 + u32::from(whole_area > 1024)
                 + u32::from(has_states),
         };
-        transform::scale(size, &scale, bit_depth, values);
+        transform::scale(&scale, bit_depth, values);
     }
 
     /// Mixes the coefficients of the color planes, if the block does that.
