@@ -1,7 +1,9 @@
 //! Reads how blocks are predicted.
 
 use super::{Accumulate, Block, ChromaBlock, Tile, Tree};
-use crate::block::{BlockInfo, BlockSize, Mode};
+use crate::block::{
+    reference, BlockInfo, BlockMotion, BlockSize, InterpolationFilter, Mode, MotionMode, Precision,
+};
 use crate::error::{DecodeError, Result};
 use crate::header::max_index;
 
@@ -86,7 +88,15 @@ impl Block {
             has_above,
             has_left,
             chroma,
-            info: BlockInfo { size, column: column as u16, ..Default::default() },
+            shares_chroma: false,
+            info: BlockInfo { size, row: row as u16, column: column as u16, ..Default::default() },
+            motion: BlockMotion {
+                size,
+                row: row as u32,
+                column: column as u32,
+                ..Default::default()
+            },
+            tools: Default::default(),
             lossless: false,
             line: 0,
             second_line: false,
@@ -102,42 +112,80 @@ impl Block {
 }
 
 impl Tile<'_> {
+    /// Sets the modes of a block that is a copy of a reference.
+    fn copy_reference(&mut self, block: &mut Block, reference: i8) {
+        block.info.skip = true;
+        block.lossless = self.header.quantization.lossless[0];
+        block.motion.references = [reference, reference::NONE];
+        block.motion.mode = MotionMode::New;
+        block.motion.precision = Precision::WHOLE;
+        block.motion.filter = InterpolationFilter::Sharp;
+        self.quantizer_index = self.header.quantization.base_index;
+        self.read_copy_choices(block);
+        let columns = block.column..block.column + block.size.columns();
+        let rows = block.row..block.row + block.size.rows();
+        self.above.known_segments[columns].fill(0);
+        self.left.known_segments[rows].fill(0);
+    }
+
     pub(super) fn read_modes(&mut self, block: &mut Block) -> Result<()> {
+        if let Some(reference) = self.updated.filter(|_| !self.is_active) {
+            self.copy_reference(block, reference);
+            return Ok(());
+        }
         let size = block.size;
         let is_luma = block.tree != Tree::Chroma;
         let is_small = size.width() <= 64 && size.height() <= 64;
         if is_luma {
             let comes_first = self.header.segmentation.before_skip;
-            if comes_first {
+            let mut is_inter = false;
+            if !self.header.is_intra() {
+                block.info.segment = self.read_inter_segment(block, true)?;
+                block.motion.is_skip_mode = self.read_skip_mode(block);
+                is_inter = self.read_is_inter(block);
+                if is_inter && self.references.is_empty() {
+                    return Err(DecodeError::Invalid("there is nothing to predict a block from"));
+                }
+            } else if comes_first {
                 block.info.segment = self.read_segment(block)?;
             }
-            let block_copy =
-                self.header.block_copy.filter(|_| is_small && size != BlockSize::B64X64);
+            let block_copy = self.header.block_copy.filter(|_| {
+                is_small && size != BlockSize::B64X64 && !is_inter && !self.is_intra_region
+            });
             let is_copy = block_copy.is_some() && {
-                let context = self.neighbors(block).filter(|info| info.vector.is_some()).count();
+                let motions = &self.output.motions;
+                let is_copy = |info: &&BlockInfo| motions[info.motion as usize].is_copy();
+                let context = self.neighbors(block).filter(is_copy).count();
                 self.symbols.flag(&mut self.cdfs.modes.intrabc[context])
             };
-            if is_copy {
+            if is_copy || is_inter {
                 block.info.skip = self.read_skip(block);
             }
             if !comes_first {
-                block.info.segment = self.read_segment(block)?;
+                block.info.segment = match self.header.is_intra() {
+                    true => self.read_segment(block)?,
+                    false => self.read_inter_segment(block, false)?,
+                };
             }
             block.lossless = self.header.quantization.lossless[usize::from(block.info.segment)];
             self.read_filter_choices(block);
             self.read_quantizer_change(block);
-            match block_copy.filter(|_| is_copy) {
-                Some(settings) => {
-                    self.index_can_change = false;
-                    self.read_block_copy(block, settings);
-                    return Ok(());
-                }
-                None => self.read_luma_mode(block),
+            if is_inter {
+                self.index_can_change = false;
+                self.read_inter_modes(block);
+                return Ok(());
             }
+            if let Some(settings) = block_copy.filter(|_| is_copy) {
+                self.index_can_change = false;
+                self.read_block_copy(block, settings);
+                return Ok(());
+            }
+            block.motion.references = [reference::NONE; 2];
+            self.read_luma_mode(block);
         } else {
             // The luma part was decoded earlier. It can be a copy, but this part is not.
             let info = self.output.blocks[(block.row, block.column)];
-            block.info = BlockInfo { skip: false, vector: None, is_adapted: false, ..info };
+            block.info = BlockInfo { skip: false, motion: 0, ..info };
             block.lossless = self.header.quantization.lossless[usize::from(block.info.segment)];
         }
         self.index_can_change = false;
@@ -165,7 +213,7 @@ impl Tile<'_> {
         Ok(())
     }
 
-    fn read_segment(&mut self, block: &Block) -> Result<u8> {
+    pub(super) fn read_segment(&mut self, block: &Block) -> Result<u8> {
         let segmentation = &self.header.segmentation;
         if !segmentation.enabled {
             return Ok(0);
@@ -208,13 +256,14 @@ impl Tile<'_> {
         }
     }
 
-    /// Reads whether a copied block has no coefficients.
+    /// Reads whether a block with motion has no coefficients.
     fn read_skip(&mut self, block: &Block) -> bool {
         let segmentation = &self.header.segmentation;
         if segmentation.before_skip && segmentation.segments[usize::from(block.info.segment)].skip {
             return true;
         }
         let context = self.all_neighbors(block).filter(|info| info.skip).count();
+        let context = context + 3 * usize::from(block.motion.is_skip_mode);
         self.symbols.flag(&mut self.cdfs.modes.skip[context])
     }
 
@@ -298,7 +347,11 @@ impl Tile<'_> {
     }
 
     fn read_skip_coding(&mut self, block: &mut Block) {
-        let context = self.neighbors(block).filter(|info| info.skip_coding).count();
+        let context = if self.header.is_intra() || self.is_intra_region {
+            self.neighbors(block).filter(|info| info.skip_coding).count()
+        } else {
+            3
+        };
         let size_context = usize::from(SKIP_CODING_CONTEXTS[block.size.index()]);
         // The last group is for blocks that are too large.
         let Some(cdf) = self.cdfs.modes.fsc_mode[context].get_mut(size_context) else { return };

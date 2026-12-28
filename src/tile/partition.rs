@@ -16,6 +16,9 @@ struct Part {
     shares_chroma: bool,
     /// Whether the chroma block belongs to this part. If it is shared, that is the last part.
     has_chroma: bool,
+    /// Whether luma and chroma of the part can be split in different ways, without references to
+    /// other frames.
+    can_be_intra_region: bool,
 }
 
 /// What is known about the partitions around the current block.
@@ -60,7 +63,16 @@ impl Tile<'_> {
         column: usize,
         size: BlockSize,
     ) -> Result<()> {
-        let part = Part { row, column, size, parent: None, shares_chroma: false, has_chroma: true };
+        let part = Part {
+            row,
+            column,
+            size,
+            parent: None,
+            shares_chroma: false,
+            has_chroma: true,
+            can_be_intra_region: self.sequence.partition.separate_chroma_inter
+                && !self.header.is_intra(),
+        };
         self.decode_partition(part, Tree::Shared)
     }
 
@@ -69,7 +81,7 @@ impl Tile<'_> {
         if !self.has_rows_from(row) || !self.has_columns_from(column) {
             return Ok(());
         }
-        let is_separate = self.sequence.partition.separate_chroma;
+        let is_separate = self.sequence.partition.separate_chroma && self.header.is_intra();
         if is_separate && tree == Tree::Shared && size == BlockSize::B64X64 {
             let part = Part { shares_chroma: false, has_chroma: true, ..part };
             self.decode_partition(part, Tree::Luma)?;
@@ -79,7 +91,12 @@ impl Tile<'_> {
             self.read_restoration(row, column, tree);
         }
         let partition = self.read_partition(&part, tree);
-        self.update_partition_state(&part, tree, partition);
+        let is_region = self.read_region(&part, tree, partition);
+        let tree = if is_region { Tree::Luma } else { tree };
+        self.is_intra_region |= is_region;
+        if self.header.is_intra() {
+            self.update_partition_state(&part, tree, partition);
+        }
 
         let mut shares = part.shares_chroma;
         if !shares && has_chroma {
@@ -89,12 +106,17 @@ impl Tile<'_> {
         let invalid = DecodeError::Invalid("a block cannot be split like that");
         let part_size = size.split(partition).ok_or(invalid)?;
         let (rows, columns) = (size.rows(), size.columns());
+        let is_large = |size: BlockSize| size.width() > 4 && size.height() > 4;
+        let has_middle = matches!(partition, Partition::Horizontal3 | Partition::Vertical3);
         // The first parts have no chroma if they share it with the last one.
         let first = Part {
             size: part_size,
             parent: Some(size),
             shares_chroma: shares,
             has_chroma: has_chroma && !shares,
+            can_be_intra_region: part.can_be_intra_region
+                && is_large(part_size)
+                && (!has_middle || size.split_middle().is_some_and(is_large)),
             ..part
         };
         let last = Part { has_chroma, ..first };
@@ -189,7 +211,38 @@ impl Tile<'_> {
                 self.decode_partition(Part { row: lower, column: right, ..part }, tree)?;
             }
         }
+        if is_region {
+            // All parts have one chroma block together.
+            self.partition.chroma = (row, column, size);
+            self.partition.from_luma = true;
+            let block = self.new_block(&Part { has_chroma: true, ..part }, Tree::Chroma);
+            self.decode_block(block)?;
+            self.is_intra_region = false;
+        }
         Ok(())
+    }
+
+    /// Reads whether a part has no references to other frames.
+    fn read_region(&mut self, part: &Part, tree: Tree, partition: Partition) -> bool {
+        use Partition::*;
+        let (width, height) = (part.size.width(), part.size.height());
+        let is_possible = part.can_be_intra_region
+            && self.is_active
+            && tree == Tree::Shared
+            && width.max(height) <= 64
+            && width.min(height) >= 8
+            && width.min(height) < self.header.superblock_size
+            && matches!(partition, Horizontal | Vertical | Horizontal3 | Vertical3);
+        if !is_possible {
+            return false;
+        }
+        let context = match width * height {
+            0..=128 => 0,
+            129..=512 => 1,
+            513..=1024 => 2,
+            _ => 3,
+        };
+        !self.symbols.flag(&mut self.cdfs.modes.region_type[context])
     }
 
     fn new_block(&self, part: &Part, tree: Tree) -> Block {
@@ -208,7 +261,8 @@ impl Tile<'_> {
         }
         let has_above = row > self.rows.start;
         let has_left = column > self.columns.start;
-        Block::new(row, column, size, tree, has_above, has_left, chroma)
+        let block = Block::new(row, column, size, tree, has_above, has_left, chroma);
+        Block { shares_chroma: part.shares_chroma && tree == Tree::Shared, ..block }
     }
 
     /// Keeps track of whether chroma has to be split like luma.
@@ -277,6 +331,9 @@ impl Tile<'_> {
             return Partition::ALL.into_iter().find(|&p| is_allowed(p)).unwrap_or(None);
         }
 
+        if !self.is_active {
+            return None;
+        }
         let plane = usize::from(tree == Tree::Chroma);
         let (left, above) = (&self.left.sizes[plane], &self.above.sizes[plane]);
         let is_flatter = |row: usize, log2: usize| usize::from(left[row].height_log2() < log2);
@@ -359,6 +416,9 @@ impl Tile<'_> {
         use Partition::*;
         let size = part.size;
         let Some(part_size) = size.split(partition) else { return false };
+        if !self.header.is_intra() && !self.is_intra_region && part_size == BlockSize::B4X4 {
+            return false;
+        }
         match implied_direction(size, tree) {
             Some(Direction::Vertical) if partition.is_horizontal() => return false,
             Some(Direction::Horizontal) if partition.is_vertical() => return false,
@@ -470,8 +530,12 @@ impl Tile<'_> {
 /// Narrow blocks can only be split along their long side.
 fn implied_direction(size: BlockSize, tree: Tree) -> Option<Direction> {
     match size {
-        BlockSize::B4X8 | BlockSize::B64X128 | BlockSize::B4X16 => Some(Direction::Horizontal),
-        BlockSize::B8X4 | BlockSize::B128X64 | BlockSize::B16X4 => Some(Direction::Vertical),
+        BlockSize::B4X8 | BlockSize::B64X128 | BlockSize::B128X256 | BlockSize::B4X16 => {
+            Some(Direction::Horizontal)
+        }
+        BlockSize::B8X4 | BlockSize::B128X64 | BlockSize::B256X128 | BlockSize::B16X4 => {
+            Some(Direction::Vertical)
+        }
         BlockSize::B8X16 | BlockSize::B8X32 if tree == Tree::Chroma => Some(Direction::Horizontal),
         BlockSize::B16X8 | BlockSize::B32X8 if tree == Tree::Chroma => Some(Direction::Vertical),
         _ => None,

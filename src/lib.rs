@@ -1,6 +1,6 @@
 //! An AV2 video decoder in pure Rust, with no dependencies and no unsafe code.
 //!
-//! This is work in progress: for now it decodes intra frames.
+//! This is work in progress: film grain and videos with several layers are missing.
 //!
 //! [`Decoder`] takes the packets of a video and gives frames. For files that hold nothing but AV2,
 //! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets.
@@ -10,14 +10,18 @@
 //!
 //! fn print_frames(file: &[u8]) -> Result<(), DecodeError> {
 //!     let mut decoder = Decoder::new();
+//!     let mut frames = Vec::new();
 //!     for packet in StreamReader::new(file)? {
-//!         for frame in decoder.decode(packet?)? {
-//!             println!("{}x{}, {} bits", frame.width(), frame.height(), frame.bit_depth());
-//!             for plane in frame.planes() {
-//!                 for row in plane.rows() {
-//!                     // `row` is a slice with the samples, as `u16` for all bit depths.
-//!                     assert_eq!(row.len(), plane.width());
-//!                 }
+//!         frames.extend(decoder.decode(packet?)?);
+//!     }
+//!     // Frames can be stored in another order than they are shown, so some come at the end.
+//!     frames.extend(decoder.finish());
+//!     for frame in &frames {
+//!         println!("{}x{}, {} bits", frame.width(), frame.height(), frame.bit_depth());
+//!         for plane in frame.planes() {
+//!             for row in plane.rows() {
+//!                 // `row` is a slice with the samples, as `u16` for all bit depths.
+//!                 assert_eq!(row.len(), plane.width());
 //!             }
 //!         }
 //!     }

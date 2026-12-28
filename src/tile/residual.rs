@@ -4,7 +4,7 @@ use super::coefficients::diagonal_order;
 use super::modes::ChromaFromLuma;
 use super::transforms::LINE_ANGLES;
 use super::{Accumulate, Block, ChromaBlock, Tile, Tree, TxPart};
-use crate::block::{wide_angle, BlockSize, Mode, TxClass, TxInfo, TxSize, TxType};
+use crate::block::{wide_angle, BlockSize, Mode, TxClass, TxEdge, TxInfo, TxSize, TxType};
 use crate::header::{max_index, MATRIX_NONE};
 use crate::predict::{self, Around, Direction, FromLuma, LumaReference, Method};
 use crate::transform::{self, Scale, Secondary};
@@ -87,7 +87,7 @@ impl Tile<'_> {
         if !self.has_rows_from(row) || !self.has_columns_from(column) {
             return;
         }
-        if block.info.vector.is_some() {
+        if block.info.has_motion() {
             // The whole block was predicted at once.
         } else if block.info.palette_size > 0 {
             self.predict_palette(part.size, (row, column), (inner_row, inner_column));
@@ -112,7 +112,7 @@ impl Tile<'_> {
             self.add_residual(block, 0, (column, row), part.size);
         }
         self.mark_decoded(0, (column, row), part.size);
-        self.store_transform(0, (column, row), part.size);
+        self.store_transform(block, 0, (inner_row, inner_column), part.size);
     }
 
     /// Decodes the color planes of a part of a block. The place and size are in units of four
@@ -164,10 +164,10 @@ impl Tile<'_> {
             self.rotate_chroma(size);
         }
         if steps.read && planes[0] == 1 {
-            self.store_transform(1, (x, y), size);
+            self.store_transform(block, 1, inner, size);
         }
         for &plane in planes {
-            if steps.predict && block.info.vector.is_none() {
+            if steps.predict && !block.info.has_motion() {
                 self.predict_chroma(block, chroma, plane, (x, y), inner, size);
             }
             if steps.read && planes.len() == 1 {
@@ -188,13 +188,31 @@ impl Tile<'_> {
         self.decoded_units[plane].mark(x, y, size.columns(), size.rows());
     }
 
-    /// Remembers a transform for the filters.
-    fn store_transform(&mut self, plane: usize, (x, y): (usize, usize), size: TxSize) {
+    /// Remembers a transform for the filters. The place is relative to the start of the block.
+    fn store_transform(
+        &mut self,
+        block: &Block,
+        plane: usize,
+        (row, column): (usize, usize),
+        size: TxSize,
+    ) {
+        let (mut first_row, mut first_column) = (block.row, block.column);
+        let mut is_skipped = block.info.skip;
+        if let Some(chroma) = block.chroma.filter(|_| plane > 0) {
+            let (shift_x, shift_y) = self.layout.shifts();
+            (first_row, first_column) = (chroma.row >> shift_y, chroma.column >> shift_x);
+            is_skipped &= block.tree == Tree::Shared;
+        }
+        let edge = |place| match place {
+            0 => TxEdge::Block,
+            _ if is_skipped => TxEdge::Skipped,
+            _ => TxEdge::Transform,
+        };
         let info = TxInfo {
             width: size.width() as u8,
             height: size.height() as u8,
-            is_first_row: false,
-            is_first_column: false,
+            row_edge: TxEdge::None,
+            column_edge: TxEdge::None,
             is_zero: self.coefficients[plane].count == 0,
             kind: match self.coefficients[plane].count {
                 0 => TxType::DctDct,
@@ -202,10 +220,11 @@ impl Tile<'_> {
             },
         };
         let transforms = &mut self.output.transforms[plane];
+        let start = first_column + column;
         for i in 0..size.rows() {
-            let row = transforms.row_mut(y + i, x..x + size.columns());
-            row.fill(TxInfo { is_first_row: i == 0, ..info });
-            row[0].is_first_column = true;
+            let cells = transforms.row_mut(first_row + row + i, start..start + size.columns());
+            cells.fill(TxInfo { row_edge: if i == 0 { edge(row) } else { TxEdge::None }, ..info });
+            cells[0].column_edge = edge(column);
         }
     }
 
@@ -216,7 +235,7 @@ impl Tile<'_> {
     }
 
     /// Finds out which samples around a transform there are.
-    fn around(
+    pub(super) fn around(
         &self,
         plane: usize,
         (x, y): (usize, usize),
@@ -284,6 +303,11 @@ impl Tile<'_> {
             is_smooth_left: false,
             second_line: false,
         }
+    }
+
+    /// The method for an intra prediction that is blended with another one.
+    pub(super) fn plain_method(&self, mode: Mode, size: TxSize, is_luma: bool) -> Method {
+        self.method(mode, 0, size, Direction { is_luma, ..self.direction() })
     }
 
     /// Finds the method for a mode. The angle in `direction` is added to that of the mode.
@@ -387,7 +411,7 @@ impl Tile<'_> {
         });
         let is_skip_coded = kind == TxType::Identity
             && self.sequence.transform.skip_coding
-            && (block.info.skip_coding || block.info.vector.is_some());
+            && (block.info.skip_coding || block.info.has_motion());
         let has_states = quantization.trellis
             && plane == 0
             && !block.lossless
@@ -455,7 +479,19 @@ impl Tile<'_> {
         }
         let residual = &mut self.residual[..];
         let values = &coefficients.values;
-        transform::invert(size, coefficients.kind, block.lossless, bit_depth, values, residual);
+        let has_motion_sines = self.sequence.transform.inter_sines
+            && block.info.has_motion()
+            && !block.motion.is_copy();
+        let kind = coefficients.kind;
+        transform::invert(
+            size,
+            kind,
+            has_motion_sines,
+            block.lossless,
+            bit_depth,
+            values,
+            residual,
+        );
 
         let stride = coded.width();
         let accumulate = if plane == 0 { block.accumulate } else { block.accumulate_chroma };

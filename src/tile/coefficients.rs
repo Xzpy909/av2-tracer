@@ -88,7 +88,7 @@ impl Tile<'_> {
             self.skip_coefficients(plane, (x, y), size);
             return;
         }
-        let is_copy = block.info.vector.is_some();
+        let is_copy = block.info.has_motion();
         let is_skip_coded = block.info.skip_coding && block.tree != Tree::Chroma;
         let (shift_x, shift_y) = self.shifts(plane);
         // Contexts ignore what is outside the frame.

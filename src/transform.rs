@@ -228,6 +228,8 @@ enum Line {
     Dct,
     Adst,
     Flip,
+    Motion,
+    FlippedMotion,
 }
 
 impl TxType {
@@ -265,10 +267,23 @@ impl Line {
             (Line::Flip, 4) => FLIPPED_ADST_4.as_flattened(),
             (Line::Flip, 8) => FLIPPED_ADST_8.as_flattened(),
             (Line::Flip, 16) => FLIPPED_ADST_16.as_flattened(),
+            (Line::Motion, 8) => MOTION_SINES_8.as_flattened(),
+            (Line::Motion, 16) => MOTION_SINES_16.as_flattened(),
+            (Line::FlippedMotion, 8) => FLIPPED_MOTION_SINES_8.as_flattened(),
+            (Line::FlippedMotion, 16) => FLIPPED_MOTION_SINES_16.as_flattened(),
             (_, 4) => DCT_4.as_flattened(),
             (_, 8) => DCT_8.as_flattened(),
             (_, 16) => DCT_16.as_flattened(),
             _ => DCT_32.as_flattened(),
+        }
+    }
+
+    /// What replaces a sine transform when a video has special ones for inter blocks.
+    fn for_motion(self, length: usize) -> Line {
+        match self {
+            Line::Adst if length > 4 => Line::Motion,
+            Line::Flip if length > 4 => Line::FlippedMotion,
+            _ => self,
         }
     }
 
@@ -290,10 +305,12 @@ fn shifts(size: TxSize) -> (u32, u32) {
 }
 
 /// Turns coefficients into differences between samples, in rows of `size.coded().width()`.
-/// Larger transforms repeat each value.
+/// Larger transforms repeat each value. `has_motion_sines` is for the blocks that use the special
+/// sine transforms of inter frames.
 pub(crate) fn invert(
     size: TxSize,
     kind: TxType,
+    has_motion_sines: bool,
     lossless: bool,
     bit_depth: u8,
     values: &[i32],
@@ -313,7 +330,10 @@ pub(crate) fn invert(
         return;
     }
 
-    let (column_line, row_line) = kind.lines();
+    let (mut column_line, mut row_line) = kind.lines();
+    if has_motion_sines {
+        (column_line, row_line) = (column_line.for_motion(height), row_line.for_motion(width));
+    }
     let (row_shift, column_shift) = shifts(size);
     let is_uneven = (size.width_log2() + size.height_log2()) % 2 == 1;
     let bits = coefficient_bits(bit_depth);
@@ -418,7 +438,7 @@ mod tests {
             let mut values = [0; 1024];
             values[0] = 1000;
             let mut output = [1; 1024];
-            invert(size, TxType::DctDct, false, 8, &values, &mut output);
+            invert(size, TxType::DctDct, false, false, 8, &values, &mut output);
             let area = size.coded().width() * size.coded().height();
             assert!(output[0] > 0);
             assert!(output[..area].iter().all(|&value| value == output[0]));

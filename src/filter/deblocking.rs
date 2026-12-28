@@ -1,7 +1,7 @@
 //! The deblocking filter, which makes the edges of transforms less visible.
 
 use super::Context;
-use crate::block::BlockQuantizer;
+use crate::block::{BlockQuantizer, PartInfo, TxEdge, TxInfo};
 use crate::grid::Grid;
 use crate::header::max_index;
 use crate::tables::filters::{EDGE_LIMITS, EDGE_SCALES, SIDE_THRESHOLDS, WIDTH_THRESHOLDS};
@@ -23,6 +23,19 @@ struct Strength {
     side: i32,
 }
 
+impl Strength {
+    /// The strength for a quantizer index.
+    fn new(level: i32, bit_depth: u8, max_index: usize) -> Self {
+        let bit_depth = i32::from(bit_depth);
+        let last = SIDE_THRESHOLDS.len() as i32 - 1;
+        let side = SIDE_THRESHOLDS[(level - 24 * (bit_depth - 8)).clamp(0, last) as usize];
+        Strength {
+            step: (quantizer_step(0, level, max_index) as i32 + 4) >> 9,
+            side: (i32::from(side) + (1 << (12 - bit_depth))).max(0) >> (13 - bit_depth),
+        }
+    }
+}
+
 pub(super) fn filter(context: &Context, planes: &mut [Grid<u16>]) {
     let changes = &context.header.filters.deblocking;
     for (plane, samples) in planes.iter_mut().enumerate() {
@@ -36,7 +49,6 @@ pub(super) fn filter(context: &Context, planes: &mut [Grid<u16>]) {
 
 /// The strength for each quantizer index.
 fn strengths(context: &Context, plane: usize, change: i32) -> Vec<Strength> {
-    let bit_depth = i32::from(context.bit_depth);
     let max = max_index(context.bit_depth);
     let plane_change = if plane > 0 { context.header.quantization.ac_change[plane] } else { 0 };
     let strength = |index: i32| {
@@ -45,13 +57,7 @@ fn strengths(context: &Context, plane: usize, change: i32) -> Vec<Strength> {
         } else {
             (index + plane_change).clamp(1, max as i32)
         };
-        let level = index + 8 * change;
-        let last = SIDE_THRESHOLDS.len() as i32 - 1;
-        let side = SIDE_THRESHOLDS[(level - 24 * (bit_depth - 8)).clamp(0, last) as usize];
-        Strength {
-            step: (quantizer_step(0, level, max) as i32 + 4) >> 9,
-            side: (i32::from(side) + (1 << (12 - bit_depth))).max(0) >> (13 - bit_depth),
-        }
+        Strength::new(index + 8 * change, context.bit_depth, max)
     };
     (0..=max as i32).map(strength).collect()
 }
@@ -62,6 +68,17 @@ fn combine(first: i32, second: i32) -> i32 {
         (first + second + 1) >> 1
     } else {
         first.max(second)
+    }
+}
+
+/// How long a transform is across an edge. `inner` is the length of the part of a block that starts
+/// or ends there. There is none if parts do not count, or if the edge is inside of it.
+fn length_with_part(length: u8, inner: u8, is_transform_edge: bool) -> u8 {
+    match (length, inner) {
+        _ if length < inner => length,
+        (8, _) if !is_transform_edge => 4,
+        (16, 16) if !is_transform_edge => 8,
+        _ => inner,
     }
 }
 
@@ -78,6 +95,13 @@ fn filter_plane(
     let size = &context.header.size;
     let (rows, columns) = (size.rows >> shift_y, size.columns >> shift_x);
     let transforms = &context.decoded.transforms[usize::from(is_chroma)];
+    let parts = &context.decoded.parts[usize::from(is_chroma)];
+    let has_parts = context.header.filters.deblocks_parts;
+    let tx_edge = |info: &TxInfo| if is_vertical { info.column_edge } else { info.row_edge };
+    let tx_length = |info: &TxInfo| if is_vertical { info.width } else { info.height };
+    let starts_part =
+        |info: &PartInfo| if is_vertical { info.is_first_column } else { info.is_first_row };
+    let part_length = |info: &PartInfo| if is_vertical { info.width } else { info.height };
     let quantizer = |row: usize, column: usize| -> BlockQuantizer {
         let place = (row << shift_y, column << shift_x);
         if is_chroma {
@@ -90,15 +114,17 @@ fn filter_plane(
     let starts = if is_vertical { &tiles.column_starts } else { &tiles.row_starts };
     let shift = if is_vertical { shift_x } else { shift_y };
     let across_tiles = context.sequence.filters.across_tiles;
-    let max = (1 << context.bit_depth) - 1;
-    let stride = samples.stride();
-    let (step, along) = if is_vertical { (1, stride) } else { (stride, 1) };
+    let line = EdgeLine { is_vertical, is_chroma, max: (1 << context.bit_depth) - 1 };
 
     for row in usize::from(!is_vertical)..rows {
         for column in usize::from(is_vertical)..columns {
             let info = &transforms[(row, column)];
-            let is_edge = if is_vertical { info.is_first_column } else { info.is_first_row };
-            if !is_edge {
+            if !context.decoded.is_active(context.header, (row << shift_y, column << shift_x)) {
+                continue;
+            }
+            let edge = tx_edge(info);
+            let is_part_edge = has_parts && starts_part(&parts[(row, column)]);
+            if edge == TxEdge::None && !is_part_edge {
                 continue;
             }
             let (place, count) = if is_vertical { (column, columns) } else { (row, rows) };
@@ -108,7 +134,19 @@ fn filter_plane(
             }
             let before = if is_vertical { (row, column - 1) } else { (row - 1, column) };
             let after = quantizer(row, column);
-            let other = &transforms[before];
+            let is_transform_edge = edge != TxEdge::None;
+            let (mut length, mut length_before) = (tx_length(info), tx_length(&transforms[before]));
+            let mut is_inside = false;
+            if is_part_edge {
+                let part = part_length(&parts[(row, column)]);
+                is_inside = edge != TxEdge::Block && length >= part;
+                length = length_with_part(length, part, is_transform_edge);
+                let part_before = part_length(&parts[before]);
+                length_before = length_with_part(length_before, part_before, is_transform_edge);
+            }
+            if !matches!(edge, TxEdge::Transform | TxEdge::Block) && !is_inside {
+                continue;
+            }
             let before = quantizer(before.0, before.1);
             if before.lossless && after.lossless {
                 continue;
@@ -119,53 +157,122 @@ fn filter_plane(
             if !is_used(first) && !is_used(second) {
                 continue;
             }
-            let strength = Strength {
+            let mut strength = Strength {
                 step: combine(first.step, second.step),
                 side: combine(first.side, second.side),
             };
+            if !is_transform_edge {
+                strength = Strength { step: strength.step >> 3, side: strength.side >> 3 };
+            }
 
-            let mut length = if is_vertical {
-                info.width.min(other.width)
-            } else {
-                info.height.min(other.height)
-            };
+            let mut length = length.min(length_before);
             // Do not use samples behind the end of the frame.
             let limit = if is_chroma { 8 } else { 16 };
             if 4 * place + usize::from(limit) > 4 * count {
                 length = length.min(limit);
             }
-            let after_width = match length {
-                ..=4 => 1,
-                8 => 3,
-                _ if is_chroma => 4,
-                16 => 6,
-                _ => 8,
-            };
             // Less memory is needed if few rows before an edge change.
             let is_narrow = if is_vertical { is_tile_edge } else { (4 * row) << shift_y & 63 == 0 };
-            let before_width = match is_narrow {
-                true if is_chroma => 2.min(after_width),
-                true => 6.min(after_width),
-                false => after_width,
-            };
+            let place = (4 * row, 4 * column);
+            let kept = [before.lossless, after.lossless];
+            line.filter(samples, place, length, is_narrow, strength, kept);
+        }
+    }
+}
 
-            let reach = (before_width + 1).clamp(3, 8);
-            let line = if is_vertical {
-                samples.tail_mut(4 * row, 4 * column - reach)
-            } else {
-                samples.tail_mut(4 * row - reach, 4 * column)
+/// Filters a frame that is made from others in squares of the same size.
+pub(super) fn filter_interpolated(context: &Context, planes: &mut [Grid<u16>]) {
+    let header = context.header;
+    let Some(inter) = &header.inter else { return };
+    let part = inter.interpolated_part_size(&context.sequence.motion);
+    let max_index = max_index(context.bit_depth);
+    for (plane, samples) in planes.iter_mut().enumerate() {
+        let (shift_x, shift_y) = context.shifts(plane);
+        let change = header.quantization.ac_change[plane];
+        let level = header.quantization.base_index as i32 + if plane > 0 { change } else { 0 };
+        let strength = Strength::new(level, context.bit_depth, max_index);
+        for edges in [Edges::Vertical, Edges::Horizontal] {
+            let is_vertical = edges == Edges::Vertical;
+            let line =
+                EdgeLine { is_vertical, is_chroma: plane > 0, max: (1 << context.bit_depth) - 1 };
+            let (starts, shift) = match edges {
+                Edges::Vertical => (&header.tiles.column_starts, shift_x),
+                Edges::Horizontal => (&header.tiles.row_starts, shift_y),
             };
-            let edge = Edge { at: reach * step, step, before: before_width, after: after_width };
-            let width = edge.choose_width(line, 3 * along, strength);
-            if width == 0 {
-                continue;
+            let (width, height) = (part >> shift_x, part >> shift_y);
+            let (length, step) = match edges {
+                Edges::Vertical => (width, (4, width)),
+                Edges::Horizontal => (height, (height, 4)),
+            };
+            let (rows, columns) = (4 * header.size.rows, 4 * header.size.columns);
+            for y in (0..rows >> shift_y).step_by(step.0) {
+                for x in (0..columns >> shift_x).step_by(step.1) {
+                    let place = if is_vertical { x } else { y };
+                    if place == 0 {
+                        continue;
+                    }
+                    let is_tile_edge = starts.contains(&((place << shift) / 4));
+                    if is_tile_edge && !context.sequence.filters.across_tiles {
+                        continue;
+                    }
+                    let is_narrow =
+                        if is_vertical { is_tile_edge } else { (y << shift_y) & 63 == 0 };
+                    line.filter(samples, (y, x), length as u8, is_narrow, strength, [false; 2]);
+                }
             }
-            let edge =
-                Edge { before: before_width.min(width), after: after_width.min(width), ..edge };
-            for i in 0..4 {
-                let kept = [before.lossless, after.lossless];
-                edge.smooth(&mut line[i * along..], strength.step, kept, max);
-            }
+        }
+    }
+}
+
+/// The edges in one direction of a plane.
+#[derive(Clone, Copy)]
+struct EdgeLine {
+    is_vertical: bool,
+    is_chroma: bool,
+    /// The largest sample.
+    max: i32,
+}
+
+impl EdgeLine {
+    /// Filters four lines of samples across an edge. `length` is that of the shorter transform,
+    /// and `kept` says on which sides the samples stay the same.
+    fn filter(
+        &self,
+        samples: &mut Grid<u16>,
+        (y, x): (usize, usize),
+        length: u8,
+        is_narrow: bool,
+        strength: Strength,
+        kept: [bool; 2],
+    ) {
+        let after = match length {
+            ..=4 => 1,
+            8 => 3,
+            _ if self.is_chroma => 4,
+            16 => 6,
+            _ => 8,
+        };
+        let before = match is_narrow {
+            true if self.is_chroma => 2.min(after),
+            true => 6.min(after),
+            false => after,
+        };
+        let stride = samples.stride();
+        let (step, along) = if self.is_vertical { (1, stride) } else { (stride, 1) };
+        let reach = (before + 1).clamp(3, 8);
+        let line = if self.is_vertical {
+            samples.tail_mut(y, x - reach)
+        } else {
+            samples.tail_mut(y - reach, x)
+        };
+        let edge = Edge { at: reach * step, step, before, after };
+        let width = edge.choose_width(line, 3 * along, strength);
+        if width == 0 {
+            return;
+        }
+        let edge = Edge { before: before.min(width), after: after.min(width), ..edge };
+        for i in 0..4 {
+            edge.smooth(&mut line[i * along..], strength.step, kept, self.max);
         }
     }
 }

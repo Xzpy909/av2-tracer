@@ -60,6 +60,11 @@ pub(super) fn filter(context: &Context, deblocked: &[Grid<u16>], planes: &mut [G
                     continue;
                 }
                 for x in tile.x.clone().step_by(PART) {
+                    let row = (y.start + STRIPE_OFFSET) / PART * PART;
+                    let place = (row.min(tile.y.end - 1) / 4, x / 4);
+                    if !context.decoded.is_active(context.header, place) {
+                        continue;
+                    }
                     let part = Area { x: x..(x + PART).min(tile.x.end), y: y.clone() };
                     restorer.filter_part(&source, planes, tile, &part);
                 }
@@ -82,7 +87,7 @@ impl<'a> Restorer<'a> {
             Some(PlaneFilters { restoration, frame })
         });
         let set = filter_set(base_index);
-        let guided = |filter| Guided::new(&filter, base_index, context.bit_depth);
+        let guided = |filter| Guided::new(&filter, header, context.bit_depth);
         Restorer {
             context,
             planes: planes.collect(),

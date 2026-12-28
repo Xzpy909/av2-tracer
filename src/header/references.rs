@@ -31,7 +31,6 @@ pub(crate) fn distance(first: Order, second: Order) -> i32 {
 pub(crate) struct StoredFrame {
     pub picture: Arc<Picture>,
     pub kind: FrameKind,
-    pub order: i32,
     pub long_term_id: Option<u32>,
     /// Whether the frame is shown at all, unless a later frame asks for it.
     pub is_shown: bool,
@@ -110,7 +109,7 @@ impl Slots {
         let is_allowed = |index: usize| self.allowed >> index & 1 == 1;
         let has_right_size = |slot: &Slot| {
             let known = slot.frame.size();
-            size.is_none_or(|size| can_scale(size, (known.width, known.height)))
+            size.map_or(true, |size| can_scale(size, (known.width, known.height)))
         };
         let slots = self.slots.iter().enumerate();
         let slots = slots.filter_map(|(i, slot)| slot.as_ref().map(|slot| (i, slot)));

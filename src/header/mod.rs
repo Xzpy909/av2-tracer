@@ -13,14 +13,12 @@ pub(crate) use filters::{
     coefficient_count, filter_set, has_coefficient, FilterContext, Filters, GuidedFilter,
     Restoration, RestorationKind, WienerFilter, WIENER_RANGES,
 };
-pub(crate) use inter::{InterHeader, Interpolation, Origins, PartialUpdate, Reference};
+pub(crate) use inter::InterHeader;
 pub(crate) use multi::MultiFrameHeader;
 pub(crate) use quant::{max_index, Quantization, MATRIX_NONE};
 pub(crate) use references::{can_scale, distance, Order, Slot, Slots, StoredFrame, MAX_REFERENCES};
-pub(crate) use segmentation::Segmentation;
-pub(crate) use sequence::{
-    CandidateOrder, Choice, MotionModes, MotionTools, OpticalFlow, SequenceHeader,
-};
+pub(crate) use segmentation::{Segment, Segmentation};
+pub(crate) use sequence::{CandidateOrder, Choice, OpticalFlow, SequenceHeader};
 pub use sequence::{ChromaLayout, StreamInfo};
 pub(crate) use tiles::{size_in_units, TileInfo, TileSettings};
 
@@ -410,12 +408,12 @@ impl Parser<'_> {
         if inter.is_interpolated() {
             if sequence.motion.interpolated_quantizer {
                 header.quantization = Quantization::parse(r, sequence, true)?;
-            } else if let (Some(past), Some(future)) = (inter.closest_past, inter.closest_future) {
-                let past = &self.slots.get(inter.references[past].slot)?.frame;
-                let future = &self.slots.get(inter.references[future].slot)?.frame;
+            } else if let Some((first, second)) = inter.interpolated_references(header.order) {
+                let first = &self.slots.get(inter.references[first].slot)?.frame;
+                let second = &self.slots.get(inter.references[second].slot)?.frame;
                 header.quantization = Quantization::between(
-                    (past.base_index, past.chroma_change),
-                    (future.base_index, future.chroma_change),
+                    (first.base_index, first.chroma_change),
+                    (second.base_index, second.chroma_change),
                 );
             }
             header.filters.deblocks_parts = sequence.motion.deblocks_parts && r.flag()?;

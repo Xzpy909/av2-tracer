@@ -334,7 +334,7 @@ impl Cdfs {
         let other = self.clone();
         self.combine(&other, |row, _| {
             if let Some(count) = row.last_mut() {
-                *count = 3 * *count >> 2;
+                *count = (3 * *count) >> 2;
             }
         });
     }

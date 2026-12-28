@@ -125,7 +125,7 @@ impl InterHeader {
         for &slot in indices {
             let other = slots.get(slot)?.order;
             let distance = distance(Some(order), other).abs();
-            let is_past = other.is_none_or(|other| other <= order);
+            let is_past = other.map_or(true, |other| other <= order);
             let distance = if is_past { distance } else { -distance };
             references.push(Reference { slot, order: other, distance });
         }
@@ -176,7 +176,43 @@ impl InterHeader {
         self.interpolation.is_some_and(|interpolation| interpolation.is_whole_frame)
     }
 
-    /// Whether there are references on both sides, or `None` if there are none at all.
+    /// The size of the squares that have vectors of their own if the whole frame is interpolated.
+    pub fn interpolated_part_size(&self, tools: &MotionTools) -> usize {
+        let is_sharp =
+            |interpolation: Interpolation| interpolation.filter == InterpolationFilter::Sharp;
+        let is_small = tools.refines_interpolation && self.interpolation.is_some_and(is_sharp);
+        if is_small {
+            8
+        } else {
+            16
+        }
+    }
+
+    /// The references from the first to the last, and how many of them are before the frame.
+    pub fn sorted_references(&self, order: i32) -> (Vec<usize>, usize) {
+        let order_of = |index: usize| self.references[index].order;
+        let mut sorted: Vec<usize> = (0..self.references.len()).collect();
+        for i in 0..sorted.len() {
+            for j in i + 1..sorted.len() {
+                if distance(order_of(sorted[j]), order_of(sorted[i])) < 0 {
+                    sorted.swap(i, j);
+                }
+            }
+        }
+        let is_past = |&&index: &&usize| distance(order_of(index), Some(order)) < 0;
+        let past = sorted.iter().take_while(is_past).count();
+        (sorted, past)
+    }
+
+    /// The references for interpolation: the closest ones on both sides, or else the last two.
+    pub fn interpolated_references(&self, order: i32) -> Option<(usize, usize)> {
+        let (sorted, past) = self.sorted_references(order);
+        let first = *sorted.get(past.checked_sub(1)?)?;
+        let second = if self.has_both_sides() { past } else { past.checked_sub(2)? };
+        Some((first, *sorted.get(second)?))
+    }
+
+    /// Whether there are references before and after the frame.
     pub fn has_both_sides(&self) -> bool {
         self.closest_past.is_some() && self.closest_future.is_some()
     }
@@ -194,7 +230,7 @@ impl InterHeader {
         self.same_reference_pairs = tools.same_reference_pairs.min(count);
         if tools.partial_updates && kind == FrameKind::Inter && !is_interpolated && r.flag()? {
             let reference = r.bits(count.next_power_of_two().ilog2())? as usize;
-            if self.references.get(reference).is_none_or(|known| known.order.is_none()) {
+            if self.references.get(reference).map_or(true, |known| known.order.is_none()) {
                 return Err(DecodeError::Invalid("a reference does not exist"));
             }
             self.update = Some(PartialUpdate { reference, is_empty: r.flag()? });
@@ -338,7 +374,7 @@ impl InterHeader {
             return Ok(());
         }
         if let Some(Some(index)) = signaled {
-            if self.references.get(index).is_none_or(|reference| reference.order.is_none()) {
+            if self.references.get(index).map_or(true, |reference| reference.order.is_none()) {
                 return Err(DecodeError::Invalid("a reference does not exist"));
             }
         }
@@ -357,7 +393,7 @@ impl InterHeader {
             let far = distance(Some(order), Some(slot_order)).abs() - 2 * area;
             let candidate = (difference, far, -slot_order, i);
             let is_better = |other: Option<(i32, i32, i32, usize)>| {
-                other.is_none_or(|other| {
+                other.map_or(true, |other| {
                     (candidate.0, candidate.1, candidate.2) < (other.0, other.1, other.2)
                 })
             };

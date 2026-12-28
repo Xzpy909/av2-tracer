@@ -1,15 +1,19 @@
 //! Puts the parts together: takes packets and gives frames.
 
 use crate::bits::BitReader;
+use crate::block::BlockInfo;
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::filter::filter_frame;
 use crate::frame::{Frame, Picture};
+use crate::grid::Grid;
 use crate::header::{
     ExistingFrame, FrameHeader, FrameKind, InterHeader, KnownHeaders, MultiFrameHeader,
     SequenceHeader, Slot, Slots, StoredFrame, StreamInfo,
 };
+use crate::motion::{self, MotionField, SavedVectors};
 use crate::obu::{read_obu, Obu, ObuKind};
+use crate::predict::Scale;
 use crate::tile::{Decoded, FrameContext, Tile};
 use std::sync::Arc;
 
@@ -51,6 +55,7 @@ struct Current {
     ends: Vec<Cdfs>,
     /// The references, in the order of the header.
     references: Vec<Slot>,
+    motion_field: MotionField,
     decoded: Decoded,
     next_tile: usize,
 }
@@ -251,7 +256,18 @@ impl Decoder {
         let references = header.inter.iter().flat_map(|inter| &inter.references);
         let references = references.map(|reference| self.slots.get(reference.slot).cloned());
         let references = references.collect::<Result<Vec<_>>>()?;
+        if let Some(update) = header.inter.as_ref().and_then(|inter| inter.update) {
+            let size = references[update.reference].frame.size();
+            if (size.width, size.height) != (header.size.width, header.size.height) {
+                return Err(DecodeError::Invalid("an update has another size than its reference"));
+            }
+        }
         let cdfs = start_cdfs(&sequence, &header, &references);
+        let motion_field = motion::estimate(&sequence, &header, &references);
+        let interpolation = header.inter.as_ref().and_then(|inter| inter.interpolation);
+        if interpolation.is_some() && motion_field.pair.is_none() {
+            return Err(DecodeError::Invalid("there are no frames to interpolate between"));
+        }
         let decoded = Decoded::new(&sequence, &header, &references);
         self.current = Some(Current {
             sequence,
@@ -259,6 +275,7 @@ impl Decoder {
             cdfs,
             ends: Vec::new(),
             references,
+            motion_field,
             decoded,
             next_tile: 0,
         });
@@ -310,7 +327,66 @@ fn start_cdfs(sequence: &SequenceHeader, header: &FrameHeader, references: &[Slo
     }
 }
 
+/// The segments of the earlier frame that a frame refers to, if it has the same size.
+fn known_segments<'a>(
+    header: &FrameHeader,
+    references: &'a [Slot],
+    blocks: &Grid<BlockInfo>,
+) -> Option<&'a Grid<u8>> {
+    let origin = header.inter.as_ref()?.origins.segments?;
+    let segments = &references.get(origin)?.frame.segments;
+    segments.is_like(blocks).then_some(segments)
+}
+
+/// What the tiles of a frame have in common.
+fn frame_context<'a>(
+    sequence: &'a SequenceHeader,
+    header: &'a FrameHeader,
+    (references, motion_field, cdfs): (&'a [Slot], &'a MotionField, &'a Cdfs),
+    blocks: &Grid<BlockInfo>,
+) -> FrameContext<'a> {
+    let size = (header.size.width, header.size.height);
+    let scale = |slot: &Slot| {
+        let known = slot.frame.size();
+        Scale::new((known.width, known.height), size)
+    };
+    FrameContext {
+        sequence,
+        header,
+        cdfs,
+        references,
+        scales: references.iter().map(scale).collect(),
+        motion_field,
+        known_segments: known_segments(header, references, blocks),
+    }
+}
+
 impl Current {
+    /// Makes the whole frame from two references.
+    fn interpolate(&mut self) {
+        let context = frame_context(
+            &self.sequence,
+            &self.header,
+            (&self.references, &self.motion_field, &self.cdfs),
+            &self.decoded.blocks,
+        );
+        let size = &self.header.size;
+        Tile::new(&context, &mut self.decoded, 0..size.rows, 0..size.columns, &[])
+            .interpolate_frame();
+    }
+
+    /// Copies the reference if it is only updated, and nothing is new.
+    fn copy_unchanged(&mut self) {
+        let update = self.header.inter.as_ref().and_then(|inter| inter.update);
+        let Some(update) = update.filter(|update| update.is_empty) else { return };
+        let reference = &self.references[update.reference].frame;
+        self.decoded.planes.clone_from(&reference.picture.planes);
+        let motion =
+            SavedVectors { references: [update.reference as i8; 2], vectors: Default::default() };
+        let size = &self.header.size;
+        self.decoded.motion.fill(0..size.rows / 2, 0..size.columns / 2, motion);
+    }
+
     fn decode_tiles(&mut self, mut r: BitReader) -> Result<()> {
         let tiles = &self.header.tiles;
         let (mut first, mut last) = (0, tiles.count() - 1);
@@ -321,10 +397,20 @@ impl Current {
         if first != self.next_tile || last < first || last >= tiles.count() {
             return Err(DecodeError::Invalid("tiles are out of order"));
         }
+        // Tiles can be without any changes in frames that are updates of a reference.
+        let is_update = self.header.inter.as_ref().is_some_and(|inter| inter.update.is_some());
+        let has_changes: Vec<bool> = match is_update && tiles.count() > 1 {
+            true => (first..=last).map(|_| r.flag()).collect::<Result<_>>()?,
+            false => vec![true; last + 1 - first],
+        };
         r.align();
         let mut data = r.remaining_bytes();
-        let context =
-            FrameContext { sequence: &self.sequence, header: &self.header, cdfs: &self.cdfs };
+        let context = frame_context(
+            &self.sequence,
+            &self.header,
+            (&self.references, &self.motion_field, &self.cdfs),
+            &self.decoded.blocks,
+        );
         for number in first..=last {
             let mut size = data.len();
             if number < last {
@@ -342,7 +428,8 @@ impl Current {
             let (row, column) = (number / tiles.columns(), number % tiles.columns());
             let rows = tiles.row_starts[row]..tiles.row_starts[row + 1];
             let columns = tiles.column_starts[column]..tiles.column_starts[column + 1];
-            let end = Tile::new(&context, &mut self.decoded, rows, columns, tile).decode()?;
+            let end = Tile::new(&context, &mut self.decoded, rows, columns, tile)
+                .decode(has_changes[number - first])?;
             let is_kept = match tiles.kept {
                 Some(kept) => number == kept,
                 None => number < 8,
@@ -357,6 +444,10 @@ impl Current {
 
     /// Runs the filters and puts together what later frames need.
     fn finish(mut self) -> StoredFrame {
+        if self.header.inter.as_ref().is_some_and(InterHeader::is_interpolated) {
+            self.interpolate();
+        }
+        self.copy_unchanged();
         let header = &self.header;
         filter_frame(&self.sequence, header, &mut self.decoded);
         let mut cdfs = self.cdfs;
@@ -374,19 +465,14 @@ impl Current {
         let references = inter.map(|inter: &InterHeader| &inter.references[..]).unwrap_or(&[]);
         let quantization = &header.quantization;
         // Blocks without a segment of their own are in the same one as before.
-        let origin = inter.and_then(|inter| self.references.get(inter.origins.segments?));
-        let origin = origin.map(|slot| &slot.frame.segments);
-        let blocks = &self.decoded.blocks;
-        let segments = match origin {
-            Some(known) if header.segmentation.keeps_map() && known.is_like(blocks) => {
-                known.clone()
-            }
-            _ => blocks.map(|block| block.segment),
+        let known = known_segments(header, &self.references, &self.decoded.blocks);
+        let segments = match known.filter(|_| header.segmentation.keeps_map()) {
+            Some(known) => known.clone(),
+            None => self.decoded.blocks.map(|block| block.segment),
         };
         StoredFrame {
             picture: Arc::new(picture),
             kind: header.kind,
-            order: header.order,
             long_term_id: header.long_term_id,
             is_shown: header.is_shown_now || header.is_shown_later,
             base_index: quantization.base_index,

@@ -102,6 +102,12 @@ impl Tile<'_> {
         self.read_offset_choices(block);
     }
 
+    /// Like `read_filter_choices`, for blocks that are just copies of a reference.
+    pub(super) fn read_copy_choices(&mut self, block: &Block) {
+        self.read_guided_choice(block);
+        self.read_offset_choices(block);
+    }
+
     fn read_guided_choice(&mut self, block: &Block) {
         let Some(guided) = self.header.filters.guided.filter(|guided| guided.has_choice) else {
             return;

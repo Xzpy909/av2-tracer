@@ -39,6 +39,7 @@ pub(super) fn filter(context: &Context, luma: &Grid<u16>, planes: &mut [Grid<u16
                 for x in region.x.clone().step_by(4) {
                     if !choices[(y >> unit_log2, x >> unit_log2)]
                         || context.is_lossless(plane, y / 4, x / 4)
+                        || !context.decoded.is_active(context.header, (y / 4, x / 4))
                     {
                         continue;
                     }
