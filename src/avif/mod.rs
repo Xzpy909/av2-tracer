@@ -1,4 +1,4 @@
-//! Decodes AVIF images: files that hold pictures compressed with AV2.
+//! Decodes and encodes AVIF images: files that hold pictures compressed with AV2.
 //!
 //! ```
 //! use av2_tracer::avif::{self, Pixels};
@@ -13,17 +13,20 @@
 //! # Ok::<(), av2_tracer::DecodeError>(())
 //! ```
 //!
-//! [`Animation`] decodes animated images.
+//! [`Animation`] decodes animated images, and [`encode`] makes files.
 //!
-//! **This is experimental.** The AVIF specification does not say yet how to store AV2. The files that
-//! can be decoded are those of libavif, whose support for AV2 is experimental too. If the specification
-//! chooses something else, this will change.
+//! **This is experimental.** The AVIF specification does not say yet how to store AV2. The files are
+//! like those of libavif, whose support for AV2 is experimental too. If the specification chooses
+//! something else, this will change, and other programs may not open the files from now.
 
 mod animation;
 mod av2;
 mod boxes;
 mod color;
+mod encode;
+mod from_rgb;
 mod raster;
+mod write;
 
 use crate::decoder::{read_info as read_stream_info, Decoder};
 use crate::error::{DecodeError, Result};
@@ -35,7 +38,9 @@ use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
 use color::Alpha;
 use raster::{Raster, Sample};
 
+pub use crate::encode::{ImageFormat, ImageProgress};
 pub use animation::{Animation, AnimationFrame, Frames};
+pub use encode::{encode, encode_with_progress, EncodeOptions};
 
 /// Settings for [`decode_with`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,18 +84,20 @@ pub enum Upsampling {
 pub enum Pixels {
     /// For images with 8 bits per sample.
     U8(Vec<u8>),
-    /// For images with 10 bits per sample. The largest value is 1023.
+    /// For images with 10 bits per sample. The largest value is 1023. To encode them, there can be
+    /// up to 16 bits, and the largest value is `(1 << bit_depth) - 1`.
     U16(Vec<u16>),
 }
 
-/// A decoded image.
+/// An image that was decoded, or one to encode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
     /// The width in pixels.
     pub width: u32,
     /// The height in pixels.
     pub height: u32,
-    /// 3 for red, green and blue, or 4 if there is transparency (alpha) too.
+    /// 3 for red, green and blue, or 4 if there is transparency (alpha) too. To encode an image, it
+    /// can also be 1 for gray, or 2 for gray and alpha.
     pub channels: u32,
     /// The number of bits per sample.
     pub bit_depth: u32,
@@ -103,6 +110,23 @@ pub struct Image {
     pub color: ColorInfo,
     /// The ICC color profile. If there is one, use it instead of `color`.
     pub icc_profile: Option<Vec<u8>>,
+}
+
+impl Image {
+    /// An image to encode, with 8 bits per sample and the usual colors of screens (sRGB). `samples`
+    /// has the channels of each pixel, row by row and without gaps.
+    pub fn srgb(width: u32, height: u32, channels: u32, samples: Vec<u8>) -> Self {
+        Image {
+            width,
+            height,
+            channels,
+            bit_depth: 8,
+            pixels: Pixels::U8(samples),
+            premultiplied_alpha: false,
+            color: ColorInfo::SRGB,
+            icc_profile: None,
+        }
+    }
 }
 
 /// What a file says about its image. This is known without decoding it.

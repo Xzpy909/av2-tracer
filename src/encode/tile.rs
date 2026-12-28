@@ -1,6 +1,8 @@
 //! Decides how to encode the blocks of a tile.
 
+use super::headers::SUPERBLOCK;
 use super::plan::{Modes, Plan};
+use super::progress::ImageProgress;
 use super::transform::{shrink, transform, transform_lossless, Buffers, MAX_AREA};
 use crate::block::{Mode, Partition, TxSize, TxType};
 use crate::grid::Grid;
@@ -34,6 +36,7 @@ pub(super) struct Planner<'a> {
     /// The steps between coefficients in each plane, for coefficients of the size that
     /// `transform` gives them.
     steps: [f32; 3],
+    progress: &'a ImageProgress,
     pub plan: Plan,
     whole: Box<[f32; 64 * 64]>,
     differences: Box<[f32; MAX_AREA]>,
@@ -42,10 +45,11 @@ pub(super) struct Planner<'a> {
 }
 
 impl<'a> Planner<'a> {
-    pub fn new(source: &'a [Grid<u16>], steps: [f32; 3]) -> Self {
+    pub fn new(source: &'a [Grid<u16>], steps: [f32; 3], progress: &'a ImageProgress) -> Self {
         Planner {
             source,
             steps,
+            progress,
             plan: Plan::default(),
             whole: Box::new([0.0; 64 * 64]),
             differences: Box::new([0.0; MAX_AREA]),
@@ -86,6 +90,9 @@ impl Coder for Planner<'_> {
     const IS_ENCODER: bool = true;
 
     fn partition(tile: &mut Tile<Self>, part: &Part, tree: Tree) -> Partition {
+        if tree != Tree::Chroma && part.size.width().min(part.size.height()) == SUPERBLOCK {
+            tile.symbols.progress.add_superblock();
+        }
         let shifts = if tree == Tree::Chroma { tile.shifts(1) } else { (0, 0) };
         let (width, height) = (part.size.width() >> shifts.0, part.size.height() >> shifts.1);
         let partition = match width.max(height) > LARGEST_SIDE {

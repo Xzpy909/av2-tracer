@@ -1,9 +1,12 @@
 //! Compares every pixel with the reference software, AVM. These tests need `ffmpeg`, `avmenc` and
-//! `avmdec` in the path: `cargo test --release -- --ignored`.
+//! `avmdec` in the path: `cargo test --release -- --ignored`. The one for images needs `avifdec` from
+//! a libavif that is built with AVM.
 
 use crate::encoder::{cut, encode, ivf, noise, FORMATS as ENCODER_FORMATS};
+use crate::image_encoder;
 use crate::videos::{decode, raw_samples, video};
-use av2_tracer::Frame;
+use av2_tracer::avif::{self, EncodeOptions, Image, Options, Pixels, Upsampling};
+use av2_tracer::{ChromaLayout, Frame};
 use std::process::Command;
 
 fn run(program: &str, arguments: &[&str]) {
@@ -208,4 +211,74 @@ fn encoder_with_tiles() {
     for (name, width, height) in [("intra.ivf", 4097, 70), ("filters-10-bits.ivf", 4096, 2310)] {
         compare_encoder(name, &cut(&decode(video(name)).unwrap()[0], width, height), &[120]);
     }
+}
+
+/// Encodes an image, and makes sure that libavif opens the file and gets the same pixels as our own
+/// decoder. The colors can be rounded in another way.
+fn compare_image(name: &str, image: &Image, options: &EncodeOptions) {
+    let path = format!("{}/{name}.avif", env!("CARGO_TARGET_TMPDIR"));
+    let file = avif::encode(image, options).unwrap();
+    std::fs::write(&path, &file).unwrap();
+    let (picture, raw) = (format!("{path}.png"), format!("{path}.raw"));
+    run("avifdec", &["--upsampling", "nearest", "--depth", "16", &path, &picture]);
+    let output = ["-pix_fmt", "rgba64le", "-f", "rawvideo", raw.as_str()];
+    let input = ["-nostdin", "-v", "error", "-y", "-i", picture.as_str()];
+    run("ffmpeg", &[&input[..], &output].concat());
+
+    let mut settings = Options::default();
+    settings.upsampling = Upsampling::Nearest;
+    let decoded = avif::decode_with(&file, &settings).unwrap();
+    let samples: Vec<u16> = match decoded.pixels {
+        Pixels::U8(samples) => samples.into_iter().map(u16::from).collect(),
+        Pixels::U16(samples) => samples,
+    };
+    let max = f32::from((1u16 << decoded.bit_depth) - 1);
+    let raw = std::fs::read(raw).unwrap();
+    let expected: Vec<f32> = raw
+        .chunks_exact(2)
+        .map(|bytes| f32::from(u16::from_le_bytes([bytes[0], bytes[1]])) * max / 65535.0)
+        .collect();
+    let channels = decoded.channels as usize;
+    assert_eq!(samples.len() / channels, expected.len() / 4, "{name}");
+    let tolerance = if options.lossless { 0.01 } else { 1.01 };
+    for (i, (pixel, expected)) in
+        samples.chunks_exact(channels).zip(expected.chunks_exact(4)).enumerate()
+    {
+        let is_close = |(&a, b): (&u16, &f32)| (f32::from(a) - b).abs() <= tolerance;
+        assert!(
+            pixel.iter().zip(expected).all(is_close),
+            "{name}: pixel {i} is {pixel:?} instead of {expected:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs libavif with AVM"]
+fn encoded_images() {
+    use ChromaLayout::*;
+    std::thread::scope(|scope| {
+        for channels in 1..=4 {
+            scope.spawn(move || {
+                for (width, height) in [(1, 1), (7, 50), (96, 65), (130, 110)] {
+                    let layouts = [None, Some(Yuv420), Some(Yuv422), Some(Yuv444)];
+                    for (i, layout) in layouts.into_iter().enumerate() {
+                        for bit_depth in [8, 10] {
+                            let mut options = EncodeOptions::default();
+                            options.quality = 60;
+                            (options.layout, options.bit_depth) = (layout, Some(bit_depth));
+                            let name = format!("{width}x{height}-{channels}-{i}-{bit_depth}");
+                            let image = image_encoder::picture(width, height, channels);
+                            compare_image(&format!("image-{name}"), &image, &options);
+                            let image = image_encoder::noise(width, height, channels, 8);
+                            compare_image(&format!("noise-{name}"), &image, &options);
+                            if layout.is_none() {
+                                options.lossless = true;
+                                compare_image(&format!("lossless-{name}"), &image, &options);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
 }

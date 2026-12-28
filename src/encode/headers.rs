@@ -8,6 +8,9 @@ use crate::header::{
     Quantization, SequenceHeader, StreamInfo, TileInfo, TileLimits, TransformTools,
 };
 
+/// The width and height of superblocks.
+pub(super) const SUPERBLOCK: usize = 64;
+
 /// The smallest change of the quantizer index for color that the sequence header can have.
 const BASE_CHANGE_MIN: i32 = -23;
 
@@ -72,7 +75,7 @@ pub(super) fn sequence_header(
             monotonic_output: true,
             ..Default::default()
         },
-        superblock_size: 64,
+        superblock_size: SUPERBLOCK,
         partition: PartitionTools {
             separate_chroma: has_chroma,
             separate_chroma_inter: false,
