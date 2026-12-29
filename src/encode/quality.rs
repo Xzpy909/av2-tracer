@@ -10,8 +10,15 @@ use crate::header::{
 use crate::transform::{all_matrices, matrix_offset, quantizer_step};
 
 /// How much the sum of all squared errors may grow to save one bit. The unit is the square of the
-/// step between the levels of coefficients.
-pub(super) const BIT_PRICE: f32 = 0.085;
+/// step between the levels of coefficients. If a frame is predicted from others, most of its bits
+/// are for what has changed, and people see that.
+pub(super) fn bit_price(has_motion: bool) -> f32 {
+    if has_motion {
+        0.068
+    } else {
+        0.085
+    }
+}
 
 /// By how much a quantizer index has to change to double the squares of the steps.
 const DOUBLE: i32 = 12;
@@ -222,7 +229,7 @@ mod tests {
     use crate::encode::headers::sequence_header;
 
     fn sequence(bit_depth: u8, layout: ChromaLayout) -> SequenceHeader {
-        sequence_header((64, 64), bit_depth, layout, true, &Effort::new(2, Kind::Picture))
+        sequence_header((64, 64), bit_depth, layout, None, &Effort::new(2, Kind::Picture))
     }
 
     #[test]

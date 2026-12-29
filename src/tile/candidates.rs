@@ -134,32 +134,29 @@ impl Derived {
 }
 
 /// The last different values, with the newest one at the end.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Recent<T> {
-    values: Vec<T>,
-}
-
-impl<T> Default for Recent<T> {
-    fn default() -> Self {
-        Recent { values: Vec::new() }
-    }
+    list: [T; 4],
+    count: usize,
 }
 
 impl<T: Copy> Recent<T> {
-    const SIZE: usize = 4;
+    fn values(&self) -> &[T] {
+        &self.list[..self.count]
+    }
 
     /// Moves a value to the end, or adds it if it is not there.
     fn add(&mut self, value: T, is_same: impl Fn(&T) -> bool) {
-        let value = match self.values.iter().position(is_same) {
-            Some(index) => self.values.remove(index),
-            None => {
-                if self.values.len() == Self::SIZE {
-                    self.values.remove(0);
-                }
-                value
+        let (value, first) = match self.values().iter().position(is_same) {
+            Some(index) => (self.list[index], index),
+            None if self.count < self.list.len() => {
+                self.count += 1;
+                (value, self.count - 1)
             }
+            None => (value, 0),
         };
-        self.values.push(value);
+        self.list.copy_within(first + 1..self.count, first);
+        self.list[self.count - 1] = value;
     }
 }
 
@@ -167,7 +164,7 @@ impl<T: Copy> Recent<T> {
 type BankEntry = ([i8; 2], [Vector; 2], i8);
 
 /// The vectors of the last blocks in a row of superblocks, without repetitions.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct VectorBank {
     /// There are separate ones for each of the first references, for two common pairs of them,
     /// and for the rest.
@@ -833,7 +830,7 @@ impl<S: Coder> Search<'_, S> {
     fn use_bank(&mut self, enough: usize) {
         let references = known_references(self.references);
         let bank = &self.tile.vector_bank.vectors[VectorBank::index(references)];
-        for &(known, vectors, weight) in bank.values.iter().rev() {
+        for &(known, vectors, weight) in bank.values().iter().rev() {
             if self.candidates.list.len() >= enough {
                 break;
             }
@@ -892,7 +889,7 @@ impl<S: Coder> Search<'_, S> {
         if self.warps.is_some() {
             let number = self.references[0] as usize;
             let bank = &self.tile.warp_bank.warps[number];
-            for &warp in bank.values.iter().rev() {
+            for &warp in bank.values().iter().rev() {
                 self.add_warp(warp);
             }
             if let Some(inter) = self.inter {
@@ -1124,7 +1121,7 @@ mod tests {
             };
             bank.store(&motion);
         }
-        let vectors = bank.vectors[0].values.iter().map(|known| known.1[0].x);
+        let vectors = bank.vectors[0].values().iter().map(|known| known.1[0].x);
         assert_eq!(vectors.collect::<Vec<_>>(), [3, 1, 4, 5]);
     }
 }

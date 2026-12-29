@@ -1124,6 +1124,8 @@ fn pair_context(inter: &InterHeader, near: &[Near]) -> usize {
             (false, true) => 2 + usize::from(is_future(second) || !second.info.has_motion()),
             (false, false) => 4,
         },
+        [only] if is_single(only) => usize::from(is_future(only)),
+        [_] => 3,
         _ => 1,
     }
 }

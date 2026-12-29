@@ -144,6 +144,11 @@ impl Draft {
         (number, &self.found[number])
     }
 
+    /// How a block can come from other frames.
+    pub fn motion(&self, number: usize) -> Option<MovedBlock> {
+        self.found[number].motion
+    }
+
     /// The place and size of a block with some number.
     pub fn node(&self, number: usize) -> &Node {
         &self.blocks.nodes[number]
@@ -269,7 +274,10 @@ impl Drafter<'_, '_, '_> {
         }
         let best_split = found.costs.iter().copied().fold(TOO_MUCH, f32::min);
         let fits = self.draft.details.fits(number, node);
-        if allowed[Partition::None as usize] && (fits || self.tile.header.screen_content) {
+        let header = self.tile.header;
+        // Copies can have any size, no matter how much detail they have.
+        let can_be_copied = header.screen_content || header.inter.is_some();
+        if allowed[Partition::None as usize] && (fits || can_be_copied) {
             found.partition_bits[0] = bits_of_partition(self.tile, Partition::None);
             self.tile.symbols.start_draft((part.row, part.column), size);
             let is_lossless = self.tile.header.quantization.all_lossless;
@@ -283,6 +291,11 @@ impl Drafter<'_, '_, '_> {
                 (_, true) => self.choose_lossless(number, &mut found),
                 (_, false) => self.estimate_block(number, &mut found),
             };
+            if let Some(motion) = self.tile.symbols.motion.as_ref().filter(|_| cost < TOO_MUCH) {
+                let bits = motion.bits_of_intra(&self.draft.blocks.nodes[number]);
+                found.mode_bits.iter_mut().for_each(|mode_bits| *mode_bits += bits);
+                cost += bits;
+            }
             if self.tile.header.screen_content && is_lossless {
                 self.look_for_repeats(number, &mut found);
             } else if self.tile.header.screen_content {

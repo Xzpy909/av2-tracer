@@ -13,8 +13,8 @@ It is still in development.
 
 - **Videos:** decodes IVF and OBU files with 8 or 10 bits, in all chroma layouts, with all coding tools
   of the specification. Every pixel is the same as with the reference software in 650 test videos. The
-  encoder predicts frames from earlier ones. It does not have all the tools for motion yet, so its
-  videos could still be smaller.
+  encoder predicts frames from both sides. It does not start new scenes with key frames yet, and has
+  no target for the bitrate.
 - **Images:** decodes and encodes AVIF images with transparency, ICC profile, Exif and XMP, also
   without any loss. It decodes animated ones too. This is experimental, because the AVIF specification
   does not say yet how to store AV2.
@@ -61,7 +61,8 @@ threads, and all programs.
 
 **Encoder:** Photos are 11 to 13 % smaller than those from AVM, the reference encoder, with the same
 SSIMULACRA2 score, which measures how different pictures look to people. Screenshots and drawings are
-35 % smaller. Both take 4 to 6 % of its time.
+35 % smaller. Both take 4 to 6 % of its time. Videos are about as large as those from
+[av1-tracer](https://github.com/Xzpy909/av1-tracer) so far.
 [All measurements of the encoder](docs/encoder-benchmarks.md)
 
 ## Development

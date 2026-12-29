@@ -218,7 +218,9 @@ fn encoder_with_motion() {
             scope.spawn(move || {
                 let source = &decode(video(format)).unwrap()[0];
                 for (width, height) in sizes {
-                    let frames = pan(source, 10, width, height);
+                    // Small ones are long enough for several groups of frames.
+                    let count = if width * height < 2000 { 40 } else { 10 };
+                    let frames = pan(source, count, width, height);
                     for quantizer in [1, 40, 95, 122, 190, 255] {
                         let packets = encode_video(&frames, quantizer);
                         compare_packets(&format!("{format}-{quantizer}"), &frames[0], &packets);

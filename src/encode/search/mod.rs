@@ -8,6 +8,7 @@ mod copies;
 mod costs;
 mod directions;
 pub(super) mod draft;
+mod errors;
 pub(super) mod estimate;
 mod inter;
 mod levels;
@@ -15,8 +16,11 @@ mod lossless;
 mod luma;
 mod motion;
 mod motion_costs;
+mod neighbors;
+mod pairs;
 mod palettes;
 mod previews;
+mod ranking;
 mod samples;
 mod secondary;
 mod transforms;
@@ -24,7 +28,7 @@ mod transforms;
 use super::effort::Effort;
 use super::plan::{Modes, Plan, PlanReader};
 use super::progress::ImageProgress;
-use super::quality::{Segments, BIT_PRICE};
+use super::quality::{bit_price, Segments};
 use super::symbol::{bits_of, BitCounter};
 use super::transform::{shrink, Buffers};
 use super::visibility::WEIGHT_SIZE;
@@ -51,6 +55,8 @@ struct PlaneScale {
     inverse_step: f32,
     /// How many bits a squared error of one is worth.
     weight: f32,
+    /// The same for places where errors count as usual, which have a weight of one.
+    usual_weight: f32,
     /// How many bits a squared error of one step is worth.
     step_weight: f32,
     /// What `cost_of_coefficients` needs.
@@ -188,13 +194,16 @@ impl<'a> Search<'a> {
         let weight = Self::average(self.weights, place, size);
         self.segment = segment;
         let steps = self.segments.steps[usize::from(self.segment)];
+        let price = bit_price(self.motion_sources.is_some());
         let root = weight.sqrt();
         for (plane, scale) in self.scales.iter_mut().enumerate() {
             let (step, usual) = (steps[plane], self.segments.usual_steps[plane]);
-            let weight = weight / (BIT_PRICE * usual * usual);
+            let usual_weight = 1.0 / (price * usual * usual);
+            let weight = weight * usual_weight;
             *scale = PlaneScale {
                 inverse_step: 1.0 / step,
                 weight,
+                usual_weight,
                 step_weight: weight * step * step,
                 log_factor: LOG_FACTOR * root / usual,
             };
@@ -384,8 +393,16 @@ fn search_part(tile: &mut Tile<Search>, part: &Part, tree: Tree, slack: f32, lim
     let lowest = costs.iter().copied().fold(TOO_MUCH, f32::min);
     let area = Area::new((part.row, part.column), part.size, tree);
     let mut comparison = Comparison::new(tile, area, limit);
+    // It is hard to tell from the estimates whether a block with motion should be split.
+    let doubt = if tile.header.inter.is_some() { tile.symbols.effort.doubt } else { 0.0 };
+    let highest = (1.0 + doubt) * lowest;
+    let best_split = costs[1..].iter().copied().fold(TOO_MUCH, f32::min);
     for partition in Partition::ALL.into_iter().filter(|&p| allowed[p as usize]) {
-        let rest = slack - (costs[partition as usize] - lowest);
+        let cost = costs[partition as usize];
+        let mut rest = slack - (cost - lowest);
+        if cost < highest && (partition == Partition::None || cost == best_split) {
+            rest = rest.max(0.0);
+        }
         if rest >= 0.0 {
             comparison.start(tile);
             let cost = try_partition(tile, part, tree, partition, rest, comparison.best());
@@ -474,7 +491,10 @@ fn try_block(tile: &mut Tile<Search>, block: &Block, modes: Modes) -> f32 {
     tile.symbols.counter.take();
     tile.decode_block(*block).expect("the modes of the block are possible");
     tile.symbols.check_bits();
-    if modes.skip {
+    let has_motion = tile.symbols.motion_sources.is_some();
+    if let Some(cost) = has_motion.then(|| errors::cost_of_block(tile, block)).flatten() {
+        tile.symbols.error_cost = cost;
+    } else if modes.skip {
         tile.symbols.error_cost += copies::cost_of_block(tile, block);
     }
     tile.symbols.counter.take() + tile.symbols.error_cost

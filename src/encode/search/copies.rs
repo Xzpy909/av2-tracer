@@ -111,8 +111,8 @@ pub fn is_likely_allowed(
     can_copy_from(tile, place, size, offset, is_decoded)
 }
 
-/// How many planes a copy of a block has.
-fn planes_of(block: &Block) -> usize {
+/// How many planes a block has.
+pub fn planes_of(block: &Block) -> usize {
     if block.chroma.is_some() {
         3
     } else {

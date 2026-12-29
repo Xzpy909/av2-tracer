@@ -106,8 +106,9 @@ for packet in encoder.finish()? {
 writer.finish()?;
 ```
 
-`packet.frame` is the frame that a decoder gets from the packet. `encoder.progress()` counts the frames
-that are ready, and `packet.contents` tells how much data each of them needs.
+`packet.frame` is the frame that a decoder gets from the packet. Most packets come some frames later,
+because the encoder works on groups of 16 frames and looks at what follows. `encoder.progress()` counts
+the frames that are ready, and `packet.contents` tells how much data each of them needs.
 
 Players can only start at key frames, which are stored as pictures of their own. They need much more
 data than the frames that are predicted from others, so there is only one every 240 frames.

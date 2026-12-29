@@ -1,5 +1,6 @@
 //! Remembers parts of a tile, so that the encoder can try several ways to encode a block.
 
+use super::candidates::VectorBank;
 use super::{Block, Coder, Decoded, Edge, Tile, Tree};
 use crate::block::{BlockInfo, BlockMotion, BlockSize, ChromaInfo};
 use crate::cdf::Cdfs;
@@ -56,6 +57,8 @@ pub(crate) struct SavedEdges {
     units: [[u128; UNITS]; 3],
     /// The palettes above and on the left.
     palettes: [[[u16; 8]; UNITS]; 2],
+    /// The vectors of the last blocks.
+    vector_bank: VectorBank,
 }
 
 /// Everything about the blocks in an area.
@@ -227,6 +230,9 @@ impl<S: Coder> Tile<'_, S> {
             saved.palettes[0][..above.len()].copy_from_slice(above);
             saved.palettes[1][..left.len()].copy_from_slice(left);
         }
+        if self.sequence.motion.vector_bank && self.header.has_vectors() {
+            saved.vector_bank.clone_from(&self.vector_bank);
+        }
     }
 
     /// Goes back to what `save_edges` has remembered, and forgets the blocks in the area.
@@ -263,6 +269,9 @@ impl<S: Coder> Tile<'_, S> {
         if self.header.has_vectors() {
             // Blocks look for vectors in others that may not be there yet.
             self.output.blocks.fill(area.rows.clone(), area.columns.clone(), BlockInfo::default());
+            if self.sequence.motion.vector_bank {
+                self.vector_bank.clone_from(&saved.vector_bank);
+            }
         }
     }
 

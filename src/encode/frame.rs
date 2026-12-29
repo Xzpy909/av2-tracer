@@ -4,11 +4,12 @@
 use super::copies::Finished;
 use super::effort::Effort;
 use super::filters::FilterSearch;
+use super::importance;
 use super::motion::{guess_motion, Guesses};
 use super::plan::{Plan, Writer};
 use super::progress::ImageProgress;
 use super::pyramid::{Pyramid, Reference};
-use super::quality::{self, choose_index, FrameQuality, Segments, BIT_PRICE};
+use super::quality::{self, bit_price, choose_index, FrameQuality, Segments};
 use super::repeats::Repeats;
 use super::rows::Rows;
 use super::search::{MotionSources, SearchedReference};
@@ -30,9 +31,28 @@ use crate::tile::{keeps_cdfs, start_cdfs, Decoded, FilterChoices, FrameContext, 
 use std::ops::Range;
 use std::sync::Arc;
 
+/// A frame of a video as it was before.
+pub(super) struct Original {
+    pub frame: Frame,
+    /// Its luma samples, prepared for finding motion.
+    pub luma: Pyramid,
+}
+
+impl Original {
+    pub fn new(frame: Frame, threads: Threads) -> Self {
+        let size = FrameSize::whole(frame.width(), frame.height());
+        let source = fill_up(&frame, &size, 1);
+        let sides = (4 * size.columns, 4 * size.rows);
+        let luma = Pyramid::new(&source[0], sides, frame.bit_depth(), threads);
+        Original { frame, luma }
+    }
+}
+
 /// A frame to encode.
 pub(super) struct Task<'a> {
     pub frame: &'a Frame,
+    /// How much errors matter in each part, because of other frames that depend on it.
+    pub importance: Option<&'a Grid<f32>>,
     pub sequence: &'a SequenceHeader,
     /// The place of the frame in the video.
     pub order: i32,
@@ -53,6 +73,8 @@ pub(super) struct Earlier<'a> {
     pub samples: &'a [Option<Arc<Reference>>; 8],
     /// The slots that the new frame goes to, as bits.
     pub refreshes: u32,
+    /// Whether the new frame is shown at once.
+    pub is_shown: bool,
 }
 
 /// A frame that was encoded.
@@ -61,7 +83,7 @@ pub(super) struct Encoded {
     pub payload: Vec<u8>,
     /// What decoders get, and keep for later frames.
     pub stored: StoredFrame,
-    /// The same prepared for finding motion, if the frame is part of a video.
+    /// The same prepared for finding motion, if others can be predicted from the frame.
     pub samples: Option<Reference>,
     /// The usual quantizer in the scale for 8 bits.
     pub quantizer: i32,
@@ -82,7 +104,7 @@ impl Task<'_> {
     pub fn run(&self) -> Result<Encoded, EncodeError> {
         let Task { frame, effort, threads, progress, .. } = *self;
         let size = (frame.width(), frame.height());
-        let source = fill_up(frame, &FrameSize::whole(size.0, size.1));
+        let source = fill_up(frame, &FrameSize::whole(size.0, size.1), 3);
         let bit_depth = self.sequence.info.bit_depth;
         let layout = frame.layout();
         let repeats = self.find_repeats(&source);
@@ -96,10 +118,11 @@ impl Task<'_> {
             sequence.partition.separate_chroma &= layout != ChromaLayout::Yuv444;
         }
         let mut header = match self.earlier {
-            Some(Earlier { slots, refreshes, .. }) => {
-                let order = self.order;
-                headers::inter_frame_header(&sequence, order, size, quantization, slots, refreshes)?
-            }
+            Some(Earlier { slots, refreshes, is_shown, .. }) => FrameHeader {
+                refreshes,
+                is_shown_now: is_shown,
+                ..headers::inter_frame_header(&sequence, self.order, size, quantization, slots)?
+            },
             None => headers::key_frame_header(&sequence, self.order, size, quantization)?,
         };
         if repeats.is_some() {
@@ -155,7 +178,8 @@ impl Task<'_> {
 
         if !header.quantization.all_lossless {
             let usual = quality.segments.usual_steps;
-            let weights = usual.map(|step| 1.0 / (BIT_PRICE * step * step));
+            let price = bit_price(header.inter.is_some());
+            let weights = usual.map(|step| 1.0 / (price * step * step));
             let search = FilterSearch {
                 sequence: &sequence,
                 source: &source,
@@ -179,15 +203,16 @@ impl Task<'_> {
             StoredFrame::new(&sequence, &header, &references, what, (cdfs, &ends), decoded);
         let more_steps = max_index(bit_depth) as i32 - 255;
         let quantizer = header.quantization.base_index as i32 - more_steps;
-        let samples = (!sequence.single_picture).then(|| {
+        let is_reference = !sequence.single_picture && header.refreshes != 0;
+        let samples = is_reference.then(|| {
             let size = (4 * header.size.columns, 4 * header.size.rows);
             Reference::new(&stored.picture.planes[0], size, bit_depth, threads)
         });
         Ok(Encoded { payload, stored, samples, quantizer, sequence })
     }
 
-    /// The references in which blocks are searched: their numbers, their samples, a rough idea of the
-    /// motion, and how many frames they are before this one.
+    /// The references in which blocks are searched: their numbers, their samples, a rough idea of
+    /// the motion, and how many frames they are before this one.
     fn searched_references<'b>(
         &self,
         header: &FrameHeader,
@@ -262,7 +287,20 @@ impl Task<'_> {
             (_, false) => Masking::VIDEO,
         };
         let mut weights = visibility::weights(&source[0], size, bit_depth, masking, threads);
-        let usual = index_of(quantizer, bit_depth);
+        let mut usual = index_of(quantizer, bit_depth);
+        if let Some(importance) = self.importance {
+            // This counts for luma and color, but what the eye sees is different for them.
+            const RATIO: usize = importance::SIZE / WEIGHT_SIZE;
+            let mut importance = importance.clone();
+            usual = choose_index(usual, &mut importance, bit_depth);
+            let columns = importance.stride();
+            let rows = importance.values().len() / columns;
+            let stride = weights.stride();
+            for (i, weight) in weights.values_mut().enumerate() {
+                let (row, column) = (i / stride / RATIO, i % stride / RATIO);
+                *weight *= importance[(row.min(rows - 1), column.min(columns - 1))];
+            }
+        }
         if let Some(repeats) = repeats {
             let step = quality::step_size(usual, 0, bit_depth);
             repeats.raise_weights(&source[0], size, bit_depth, step, &mut weights, threads);
@@ -351,10 +389,10 @@ fn write_tiles(
 
 pub(super) const NO_ERRORS: &str = "the encoder only makes choices that are possible";
 
-/// Copies the samples of a frame. The planes are filled up to whole superblocks with the samples
-/// at the edges.
-fn fill_up(frame: &Frame, size: &FrameSize) -> Vec<Grid<u16>> {
-    let planes = frame.planes().enumerate().map(|(i, plane)| {
+/// Copies the samples of the first planes of a frame. They are filled up to whole superblocks with
+/// the samples at the edges.
+fn fill_up(frame: &Frame, size: &FrameSize, count: usize) -> Vec<Grid<u16>> {
+    let planes = frame.planes().take(count).enumerate().map(|(i, plane)| {
         let (shift_x, shift_y) = if i > 0 { frame.layout().shifts() } else { (0, 0) };
         let height = (4 * size.rows).next_multiple_of(256) >> shift_y;
         let width = (4 * size.columns).next_multiple_of(256) >> shift_x;

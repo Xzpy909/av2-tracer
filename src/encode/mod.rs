@@ -5,7 +5,9 @@ mod copies;
 mod effort;
 mod filters;
 mod frame;
+mod group;
 mod headers;
+mod importance;
 mod logarithm;
 mod motion;
 mod plan;
@@ -21,14 +23,17 @@ mod visibility;
 
 use crate::error::EncodeError;
 use crate::frame::{check_bit_depth, Frame};
+use crate::grid::Grid;
 use crate::header::{ChromaLayout, ColorInfo, SequenceHeader, Slot, Slots, StreamInfo};
 use crate::obu::ObuKind;
 use crate::threads::{default_threads, Threads};
 use bits::write_obu;
 pub(crate) use effort::DEFAULT_SPEED;
 use effort::{Effort, Kind, FASTEST};
-use frame::{Earlier, Encoded, Task};
-use pyramid::Reference;
+use frame::{Earlier, Encoded, Original, Task};
+use group::{next_slot, Step, GROUP_SIZE};
+use importance::Comparison;
+use pyramid::{Pyramid, Reference};
 use std::sync::Arc;
 
 pub use progress::{ImageFormat, ImageProgress, Progress};
@@ -48,8 +53,8 @@ pub struct EncoderSettings {
     /// How fast to encode, from 0 to 9. With 0, files get as small as possible, and each step needs
     /// less time and a bit more data for the same quality. The default is 2.
     pub speed: u8,
-    /// The largest number of frames from one key frame to the next. Players can only start at key
-    /// frames, but they need much more data than others. The default is 240.
+    /// The largest number of frames from one key frame to the next, up to 65536. Players can only
+    /// start at key frames, but they need much more data than others. The default is 240.
     pub key_distance: usize,
     /// Largest number of threads to use, by default one per CPU core. The result does not depend
     /// on it.
@@ -73,11 +78,15 @@ impl EncoderSettings {
     pub const MAX_SPEED: u8 = FASTEST;
 }
 
-/// How much lower the quantizers of key frames are. Many others are predicted from them, so it is
-/// worth it to store them with more detail.
-const KEY_BONUS: i32 = 24;
+/// The largest number of frames from one key frame to the next. More would not fit into the numbers
+/// that frames can have.
+const MAX_KEY_DISTANCE: usize = 1 << 16;
 
-/// A piece of an encoded video, for one frame.
+/// How much higher the quantizer of parts is that no other frames depend on.
+const QUANTIZER_CHANGE: i32 = 4;
+
+/// A piece of an encoded video, for one frame. It can also hold others that come later, because
+/// this one is predicted from them.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Packet {
@@ -86,7 +95,7 @@ pub struct Packet {
     /// The frame that every decoder gets from it, for example to compare it with the original. It
     /// can have more bits per sample, see [`EncoderSettings::bit_depth`].
     pub frame: Frame,
-    /// The frames whose data is in here.
+    /// The frames whose data is in here. There are none if it came before.
     pub contents: Vec<EncodedFrame>,
 }
 
@@ -94,7 +103,8 @@ pub struct Packet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EncodedFrame {
-    /// 0 for key frames, and 1 for those that are predicted from earlier ones.
+    /// 0 for key frames, 1 for the last frame of each group, and higher numbers for the frames
+    /// between them. Those only depend on frames with lower numbers, or on earlier ones.
     pub layer: usize,
     /// The usual quantizer of the frame, from 1 to 255.
     pub quantizer: u8,
@@ -104,8 +114,9 @@ pub struct EncodedFrame {
 
 /// Encodes AV2 video.
 ///
-/// The first frame is a key frame, which is stored as a picture of its own. The others are predicted from
-/// earlier ones, until the next key frame.
+/// The first frame is a key frame, which is stored as a picture of its own. The others are
+/// predicted from those around them, until the next key frame. This needs groups of 16 frames, so
+/// the packets come later than the frames.
 ///
 /// ```
 /// use av2_tracer::{ChromaLayout, ColorInfo, Encoder, EncoderSettings, Frame};
@@ -125,13 +136,44 @@ pub struct Encoder {
     settings: EncoderSettings,
     /// What all frames have in common. This is known from the first one on.
     format: Option<(SequenceHeader, ColorInfo)>,
-    /// The number of frames since the last key frame, including that one.
+    /// The next frames, until there are enough of them for a group.
+    waiting: Vec<Original>,
+    /// The frame before them.
+    last: Option<Original>,
+    /// The number of frames before them since the last key frame, including that one. A key frame
+    /// comes next if there are none.
     count: usize,
     /// The frames that others can be predicted from. Decoders keep the same ones.
     slots: Slots,
-    /// Their samples, prepared for finding motion.
+    /// Their samples, prepared for finding motion, and their levels.
     samples: [Option<Arc<Reference>>; 8],
+    levels: [usize; 8],
     progress: Progress,
+}
+
+/// What a frame is for.
+#[derive(Clone, Copy)]
+struct FrameKind {
+    /// Its number since the last key frame, and its level in the group, which is 0 for key frames.
+    order: i32,
+    level: usize,
+    /// Whether it is shown at once, and whether others can be predicted from it.
+    is_shown: bool,
+    is_reference: bool,
+}
+
+/// The data for a frame that is shown, together with others that have to come before it.
+struct Unit {
+    data: Vec<u8>,
+    contents: Vec<EncodedFrame>,
+}
+
+impl Unit {
+    fn new() -> Self {
+        let mut unit = Unit { data: Vec::new(), contents: Vec::new() };
+        write_obu(ObuKind::TemporalDelimiter, &[], &mut unit.data);
+        unit
+    }
 }
 
 impl Encoder {
@@ -142,9 +184,17 @@ impl Encoder {
         }
         check_speed(settings.speed)?;
         settings.bit_depth.map_or(Ok(()), check_bit_depth)?;
-        let (slots, progress) = (Slots::default(), Progress::default());
-        let samples = Default::default();
-        Ok(Encoder { settings, format: None, count: 0, slots, samples, progress })
+        Ok(Encoder {
+            settings,
+            format: None,
+            waiting: Vec::new(),
+            last: None,
+            count: 0,
+            slots: Slots::default(),
+            samples: Default::default(),
+            levels: [0; 8],
+            progress: Progress::default(),
+        })
     }
 
     /// Counts the frames that are encoded. Another thread can look at it.
@@ -165,76 +215,167 @@ impl Encoder {
         let frame = frame.with_bit_depth(self.settings.bit_depth.unwrap_or(10))?;
         let size = (frame.width(), frame.height());
         let effort = Effort::new(self.settings.speed, Kind::Video);
-        let sequence =
-            headers::sequence_header(size, frame.bit_depth(), frame.layout(), false, &effort);
+        let distance = self.settings.key_distance.clamp(1, MAX_KEY_DISTANCE);
+        let (depth, layout) = (frame.bit_depth(), frame.layout());
+        let sequence = headers::sequence_header(size, depth, layout, Some(distance), &effort);
         let format = (sequence, frame.color());
-        let (sequence, _) = &*self.format.get_or_insert_with(|| format.clone());
-        if (sequence, frame.color()) != (&format.0, format.1) {
+        if *self.format.get_or_insert_with(|| format.clone()) != format {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
+        self.waiting.push(Original::new(frame, Threads::new(self.settings.threads)));
+        self.encode_waiting(false)
+    }
 
-        let is_key = self.count % self.settings.key_distance.max(1) == 0;
-        if is_key {
-            self.count = 0;
+    /// Gives the packets that are left after the last frame. If another one follows, it is a key
+    /// frame.
+    pub fn finish(&mut self) -> Result<Vec<Packet>, EncodeError> {
+        let packets = self.encode_waiting(true)?;
+        self.count = 0;
+        Ok(packets)
+    }
+
+    /// Encodes all groups of frames that are complete. If this is the end, the last one can have
+    /// fewer frames. A key frame is encoded together with the group after it.
+    fn encode_waiting(&mut self, is_end: bool) -> Result<Vec<Packet>, EncodeError> {
+        let distance = self.settings.key_distance.clamp(1, MAX_KEY_DISTANCE);
+        let mut packets = Vec::new();
+        while !self.waiting.is_empty() {
+            let first = usize::from(self.count == 0);
+            let until_key = distance - self.count - first;
+            let length = until_key.min(GROUP_SIZE);
+            // One more tells that the video goes on.
+            let wanted = first + length + usize::from(until_key > length);
+            if self.waiting.len() < wanted && !is_end {
+                break;
+            }
+            let length = length.min(self.waiting.len() - first);
+            let goes_on = until_key > length && self.waiting.len() > first + length;
+            let rest = self.waiting.split_off(first + length);
+            let mut frames = std::mem::replace(&mut self.waiting, rest);
+            if let Some(last) = self.last.take().filter(|_| first == 0) {
+                frames.insert(0, last);
+            }
+            self.encode_group(&frames, goes_on, &mut packets)?;
+            self.count = (self.count + first + length) % distance;
+            self.last = frames.pop();
         }
-        let order = self.count as i32;
-        let refreshes = 1 << next_slot(&self.slots, sequence.fields.references as usize);
-        let earlier = Earlier { slots: &self.slots, samples: &self.samples, refreshes };
+        Ok(packets)
+    }
+
+    /// Encodes a group of frames. The first one is that before the group. If it is a key frame, it
+    /// is encoded too. `goes_on` tells whether another group follows that can use this one.
+    fn encode_group(
+        &mut self,
+        frames: &[Original],
+        goes_on: bool,
+        packets: &mut Vec<Packet>,
+    ) -> Result<(), EncodeError> {
+        let threads = Threads::new(self.settings.threads);
+        let lumas: Vec<&Pyramid> = frames.iter().map(|frame| &frame.luma).collect();
+        let quantizer = i32::from(self.settings.quantizer) + QUANTIZER_CHANGE;
+        let step = quality::step_size(quantizer.min(255) as usize, 0, 8);
+        let importance = Comparison::new(&lumas, step, threads).importance(goes_on);
+        let mut unit = Unit::new();
+        let mut order = self.count as i32 - 1;
+        if self.count == 0 {
+            order = 0;
+            let weights = importance::weights(&importance[0], 0);
+            let kind = FrameKind { order, level: 0, is_shown: true, is_reference: true };
+            let frame = self.encode_frame(&frames[0], &weights, kind, &mut unit)?;
+            let Unit { data, contents } = std::mem::replace(&mut unit, Unit::new());
+            packets.push(Packet { data, frame, contents });
+        }
+        for step in group::steps(frames.len() - 1) {
+            let shown = match step {
+                Step::Encode { index, level, is_shown, is_reference } => {
+                    let weights = importance::weights(&importance[index + 1], level);
+                    let order = order + 1 + index as i32;
+                    let kind = FrameKind { order, level, is_shown, is_reference };
+                    let frame = self.encode_frame(&frames[index + 1], &weights, kind, &mut unit)?;
+                    is_shown.then_some(frame)
+                }
+                Step::Show { index } => {
+                    let order = Some(order + 1 + index as i32);
+                    let is_wanted =
+                        |slot: &Option<Slot>| slot.as_ref().is_some_and(|slot| slot.order == order);
+                    let number = self.slots.slots.iter().position(is_wanted);
+                    let number = number.expect("frames are kept until they are shown");
+                    let slot = self.slots.slots[number].as_ref();
+                    let (sequence, _) = self.format.as_ref().expect("there was a frame");
+                    let existing = headers::write_existing_frame(sequence, number);
+                    write_obu(ObuKind::ExistingFrame, &existing, &mut unit.data);
+                    slot.map(|slot| Frame::shown(&slot.frame.picture, None, 0))
+                }
+            };
+            if let Some(frame) = shown {
+                let Unit { data, contents } = std::mem::replace(&mut unit, Unit::new());
+                packets.push(Packet { data, frame, contents });
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes a frame. `importance` tells how much errors matter in each of its parts.
+    fn encode_frame(
+        &mut self,
+        original: &Original,
+        importance: &Grid<f32>,
+        FrameKind { order, level, is_shown, is_reference }: FrameKind,
+        unit: &mut Unit,
+    ) -> Result<Frame, EncodeError> {
+        let (sequence, _) = self.format.as_ref().expect("there was a frame");
+        let is_key = level == 0;
+        let count = sequence.fields.references as usize;
+        let slot = match is_key {
+            true => 0,
+            false => next_slot(&self.slots, &self.levels, count, order),
+        };
+        let refreshes = u32::from(is_reference) << slot;
+        let earlier = Earlier { slots: &self.slots, samples: &self.samples, refreshes, is_shown };
+        let effort = Effort::new(self.settings.speed, Kind::Video);
+        let frame = &original.frame;
         let Encoded { payload, stored, samples, quantizer, .. } = Task {
-            frame: &frame,
+            frame,
+            importance: Some(importance),
             sequence,
             order,
-            quantizer: Some(
-                i32::from(self.settings.quantizer) - if is_key { KEY_BONUS } else { 0 },
-            ),
+            quantizer: Some(i32::from(self.settings.quantizer) + QUANTIZER_CHANGE),
             earlier: (!is_key).then_some(earlier),
             effort: &effort,
             threads: Threads::new(self.settings.threads),
             progress: &ImageProgress::default(),
         }
         .run()?;
-        let mut data = Vec::new();
-        write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
+        let before = unit.data.len();
         if is_key {
-            write_start(sequence, &frame.color(), &mut data);
+            write_start(sequence, &frame.color(), &mut unit.data);
         }
         let kind = if is_key { ObuKind::ClosedLoopKey } else { ObuKind::TileGroup };
-        write_obu(kind, &payload, &mut data);
-        self.count += 1;
-        self.progress.add_frame();
+        write_obu(kind, &payload, &mut unit.data);
         let quantizer = quantizer.clamp(1, 255) as u8;
-        let layer = usize::from(!is_key);
-        let contents = vec![EncodedFrame { layer, quantizer, size: data.len() }];
+        let size = unit.data.len() - before;
+        unit.contents.push(EncodedFrame { layer: level, quantizer, size });
+        self.progress.add_frame();
+
         let output = Frame::shown(&stored.picture, None, 0);
         if is_key {
             // Decoders forget everything from before. The frame only goes to the first slot.
             self.slots = Slots::default();
             self.samples = Default::default();
         }
-        let slot = Slot {
-            frame: Arc::new(stored),
-            order: Some(order),
-            place: order.into(),
-            is_waiting: false,
-            grain: None,
-        };
-        let number = if is_key { 0 } else { refreshes.trailing_zeros() as usize };
-        self.slots.slots[number] = Some(slot);
-        self.samples[number] = samples.map(Arc::new);
-        Ok(vec![Packet { data, frame: output, contents }])
+        if is_reference {
+            self.slots.slots[slot] = Some(Slot {
+                frame: Arc::new(stored),
+                order: Some(order),
+                place: order.into(),
+                is_waiting: false,
+                grain: None,
+            });
+            self.samples[slot] = samples.map(Arc::new);
+            self.levels[slot] = level;
+        }
+        Ok(output)
     }
-
-    /// Gives the packets that are left after the last frame.
-    pub fn finish(&mut self) -> Result<Vec<Packet>, EncodeError> {
-        Ok(Vec::new())
-    }
-}
-
-/// The slot for the next frame, if there are so many. It takes the place of the oldest one, but key
-/// frames stay.
-fn next_slot(slots: &Slots, count: usize) -> usize {
-    let order = |&slot: &usize| slots.slots[slot].as_ref().map(|slot| slot.order);
-    (1..count).min_by_key(order).unwrap_or(0)
 }
 
 /// Encodes a frame as a single image, like those in AVIF files. The quantizer is for 8 bits per
@@ -263,10 +404,20 @@ fn encode_picture(
     let size = (frame.width(), frame.height());
     let kind = if quantizer.is_none() { Kind::ExactPicture } else { Kind::Picture };
     let effort = Effort::new(speed, kind);
-    let sequence = headers::sequence_header(size, frame.bit_depth(), frame.layout(), true, &effort);
+    let sequence = headers::sequence_header(size, frame.bit_depth(), frame.layout(), None, &effort);
     let (sequence, effort) = (&sequence, &effort);
     let earlier = None;
-    let task = Task { frame, sequence, order: 0, quantizer, earlier, effort, threads, progress };
+    let task = Task {
+        frame,
+        importance: None,
+        sequence,
+        order: 0,
+        quantizer,
+        earlier,
+        effort,
+        threads,
+        progress,
+    };
     let encoded = task.run()?;
     let mut data = Vec::new();
     write_start(&encoded.sequence, &frame.color(), &mut data);
@@ -358,8 +509,8 @@ pub(crate) mod tests {
         Frame::new(width, height, bit_depth, layout, ColorInfo::default(), &planes).unwrap()
     }
 
-    /// Lines of text on areas with plain colors, like on a screen. There are only a few letters. One
-    /// part is noisy.
+    /// Lines of text on areas with plain colors, like on a screen. There are only a few letters.
+    /// One part is noisy.
     fn screen_frame(width: usize, height: usize, bit_depth: u8, layout: ChromaLayout) -> Frame {
         let mut random = Random::new(5);
         let letters: [[bool; 35]; 4] = [(); 4].map(|_| [(); 35].map(|_| random.below(5) < 2));
@@ -423,7 +574,7 @@ pub(crate) mod tests {
         packet
     }
 
-    /// A video of a camera that moves over a picture, with something else that moves in front of it.
+    /// A video of a camera that moves over a picture, with something else moving in front of it.
     fn moving_frames(
         count: usize,
         size: (usize, usize),
@@ -479,8 +630,8 @@ pub(crate) mod tests {
     #[test]
     fn videos() {
         for (layout, bit_depth) in ALL_LAYOUTS.into_iter().zip([10, 10, 8, 8]) {
-            for size in [(1, 1), (8, 40), (70, 9), (130, 100)] {
-                let frames = moving_frames(4, size, bit_depth, layout);
+            for (count, size) in [(7, (1, 1)), (6, (8, 40)), (5, (70, 9)), (4, (130, 100))] {
+                let frames = moving_frames(count, size, bit_depth, layout);
                 for (quantizer, speed) in [(1, 6), (60, 0), (90, 2), (140, 5), (255, 9)] {
                     check_video(
                         &frames,
@@ -496,7 +647,7 @@ pub(crate) mod tests {
     fn motion_is_found() {
         for layout in ALL_LAYOUTS {
             let frames = moving_frames(6, (200, 140), 8, layout);
-            for (quantizer, limit) in [(70, 3), (120, 4)] {
+            for quantizer in [70, 120] {
                 let settings = EncoderSettings { quantizer, speed: 4, ..Default::default() };
                 let packets = check_video(&frames, settings);
                 let errors: Vec<f64> =
@@ -504,7 +655,8 @@ pub(crate) mod tests {
                 let sizes: Vec<usize> = packets.iter().map(|packet| packet.data.len()).collect();
                 let results =
                     format!("{layout:?}, {quantizer}: {sizes:?} bytes, errors {errors:?}");
-                assert!(sizes[1..].iter().all(|size| size * limit < sizes[0]), "{results}");
+                let average = sizes[1..].iter().sum::<usize>() / (sizes.len() - 1);
+                assert!(4 * average < sizes[0], "{results}");
                 assert!(
                     errors[1..].iter().all(|&error| error < 4.0 * errors[0] + 1.0),
                     "{results}"
@@ -519,7 +671,8 @@ pub(crate) mod tests {
         for (key_distance, expected) in [(0, 7), (1, 7), (3, 3), (6, 2), (7, 1), (240, 1)] {
             let settings = EncoderSettings { key_distance, speed: 7, ..Default::default() };
             let packets = check_video(&frames, settings);
-            let is_key = |packet: &Packet| packet.contents[0].layer == 0;
+            let is_key =
+                |packet: &Packet| packet.contents.first().is_some_and(|frame| frame.layer == 0);
             assert_eq!(packets.iter().filter(|packet| is_key(packet)).count(), expected);
             // Decoders can start there.
             for start in (0..packets.len()).filter(|&i| is_key(&packets[i])) {
@@ -529,6 +682,52 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Decoders have to find out the whole order of frames from its lowest bits.
+    #[test]
+    fn long_videos() {
+        let picture = |number: usize| {
+            let samples: Vec<u8> = (0..256).map(|i| (i + 3 * number) as u8).collect();
+            let layout = ChromaLayout::Monochrome;
+            Frame::new(16, 16, 8, layout, ColorInfo::default(), &[&samples]).unwrap()
+        };
+        let frames: Vec<Frame> = (0..300).map(picture).collect();
+        for (length, key_distance) in [(130, 120), (300, 1000), (20, usize::MAX)] {
+            let settings = EncoderSettings { key_distance, speed: 9, ..Default::default() };
+            let packets = check_video(&frames[..length], settings);
+            let count = packets
+                .iter()
+                .flat_map(|packet| &packet.contents)
+                .filter(|frame| frame.layer == 0)
+                .count();
+            assert_eq!(count, length.div_ceil(key_distance));
+        }
+    }
+
+    /// Each frame is in one packet, and the packets of a group have the frames that others need.
+    #[test]
+    fn groups() {
+        let frames = moving_frames(22, (32, 32), 8, ChromaLayout::Yuv420);
+        let mut encoder = Encoder::new(EncoderSettings { speed: 9, ..Default::default() }).unwrap();
+        let mut packets = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            let new = encoder.encode(frame).unwrap();
+            // The first group comes with the key frame, when it is clear that another one follows.
+            assert_eq!(new.len(), if i == 17 { 17 } else { 0 });
+            packets.extend(new);
+        }
+        packets.extend(encoder.finish().unwrap());
+        assert_eq!(packets.len(), frames.len());
+        let layers: Vec<Vec<usize>> = packets
+            .iter()
+            .map(|packet| packet.contents.iter().map(|frame| frame.layer).collect())
+            .collect();
+        assert_eq!(layers[..5], [vec![0], vec![1, 2, 3, 4, 5], vec![], vec![5], vec![]]);
+        assert_eq!(layers[17..], [vec![1, 2, 3], vec![], vec![3], vec![4], vec![]]);
+        // Another video can follow.
+        assert!(encoder.encode(&frames[0]).unwrap().is_empty());
+        assert_eq!(encoder.finish().unwrap()[0].contents[0].layer, 0);
     }
 
     /// The same for a single picture. Without a quantizer, nothing gets lost. Gives the number of
@@ -624,12 +823,13 @@ pub(crate) mod tests {
         let usual = Effort::new(DEFAULT_SPEED, Kind::Video);
         for layout in [ChromaLayout::Yuv420, ChromaLayout::Yuv444] {
             let frame = test_frame(150, 100, 8, layout);
-            let sequence = headers::sequence_header((150, 100), 8, layout, true, &usual);
+            let sequence = headers::sequence_header((150, 100), 8, layout, None, &usual);
             let error_with = |effort: Effort| {
                 let task = Task {
                     frame: &frame,
                     sequence: &sequence,
                     order: 0,
+                    importance: None,
                     quantizer: Some(140),
                     earlier: None,
                     effort: &effort,

@@ -163,6 +163,11 @@ impl<S: Coder> Tile<'_, S> {
         choices.vectors.map(|choice| choice.vectors[0])
     }
 
+    /// The same for a block with two references.
+    pub fn expected_pairs(&self, block: &Block, numbers: [i8; 2]) -> [[Vector; 2]; MAX_CANDIDATES] {
+        self.find_candidates(block, numbers, false).vectors.map(|choice| choice.vectors)
+    }
+
     /// Reads the vector of a copied block, given those that are likely. Encoders know it, and from
     /// which of the others it should start.
     pub fn code_copy_source(

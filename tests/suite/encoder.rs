@@ -27,11 +27,8 @@ fn encoder(quantizer: u8, speed: u8, frame: &Frame) -> Encoder {
 
 /// Encodes the same frame once with each quantizer. Its last digit is also the speed.
 pub fn encode(frame: &Frame, quantizers: &[u8]) -> Vec<Packet> {
-    let encode = |&quantizer: &u8| {
-        let speed = quantizer % 10;
-        encoder(quantizer, speed, frame).encode(frame).unwrap()
-    };
-    quantizers.iter().flat_map(encode).collect()
+    let frame = std::slice::from_ref(frame);
+    quantizers.iter().flat_map(|&quantizer| encode_video(frame, quantizer)).collect()
 }
 
 /// The upper left corner of a frame. If that is too small, its edges are repeated.
@@ -65,10 +62,15 @@ pub fn pan(frame: &Frame, count: usize, width: usize, height: usize) -> Vec<Fram
 
 /// Encodes a video. The last digit of the quantizer is also the speed.
 pub fn encode_video(frames: &[Frame], quantizer: u8) -> Vec<Packet> {
-    let mut encoder = encoder(quantizer, quantizer % 10, &frames[0]);
+    encode_with(&mut encoder(quantizer, quantizer % 10, &frames[0]), frames)
+}
+
+/// Encodes a video and makes sure that there is a packet for each frame.
+fn encode_with(encoder: &mut Encoder, frames: &[Frame]) -> Vec<Packet> {
     let mut packets: Vec<Packet> =
         frames.iter().flat_map(|frame| encoder.encode(frame).unwrap()).collect();
     packets.extend(encoder.finish().unwrap());
+    assert_eq!(packets.len(), frames.len());
     packets
 }
 
@@ -116,21 +118,19 @@ const MOVING: [&str; 5] = [
 fn videos_stay_similar() {
     for name in FORMATS.into_iter().chain(MOVING) {
         let frames = decode(video(name)).unwrap();
+        let frames = &frames[..frames.len().min(5)];
         for (quantizer, limit) in [(1, 0.7), (50, 3.0), (120, 40.0)] {
-            let mut encoder = encoder(quantizer, 2, &frames[0]);
+            let packets = encode_with(&mut encoder(quantizer, 2, &frames[0]), frames);
             let mut decoder = Decoder::new();
-            for frame in frames.iter().take(5) {
-                let packets = encoder.encode(frame).unwrap();
-                assert_eq!(packets.len(), 1);
-                let decoded = decoder.decode(&packets[0].data).unwrap();
+            for (frame, packet) in frames.iter().zip(&packets) {
+                let decoded = decoder.decode(&packet.data).unwrap();
                 assert_eq!(decoded.len(), 1);
-                assert!(raw_samples(&decoded[0]) == raw_samples(&packets[0].frame), "{name}");
+                assert!(raw_samples(&decoded[0]) == raw_samples(&packet.frame), "{name}");
                 assert_eq!(decoded[0].color(), frame.color());
                 let scale = f64::from(1u32 << (frame.bit_depth() - 8)).powi(2);
                 let error = error(frame, &decoded[0]) / scale;
                 assert!(error < limit, "{name} with quantizer {quantizer}: {error}");
             }
-            assert!(encoder.finish().unwrap().is_empty());
         }
     }
 }
@@ -196,7 +196,7 @@ fn bit_depths() {
         settings.bit_depth = setting;
         for frame in [source.clone(), source.with_bit_depth(10).unwrap()] {
             let mut encoder = Encoder::new(settings.clone()).unwrap();
-            let packet = encoder.encode(&frame).unwrap().remove(0);
+            let packet = encode_with(&mut encoder, &[frame]).remove(0);
             assert_eq!(encoder.info().unwrap().bit_depth, bit_depth);
             let decoded = Decoder::new().decode(&packet.data).unwrap().remove(0);
             assert_eq!(decoded.bit_depth(), bit_depth);

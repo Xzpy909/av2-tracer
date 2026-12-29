@@ -248,6 +248,10 @@ fn secondary_side(size: TxSize) -> usize {
     }
 }
 
+/// A type is only tried for blocks with motion if it seems to cost less than so many times as much
+/// as the best one.
+const CLOSE: f32 = 1.15;
+
 /// Finds the best type and levels for a luma transform of the differences in `shrunk`. This looks
 /// closely at up to `count` types.
 #[allow(clippy::too_many_arguments)]
@@ -339,7 +343,12 @@ pub fn choose_type(
     }
     let count = count.min(choice_count);
     choices[..choice_count].sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
-    for choice in &choices[..count] {
+    // For blocks with motion, the estimates are good enough to leave out some types.
+    let highest = match types.by_count {
+        Some(_) => CLOSE * choices[0].estimate,
+        None => super::TOO_MUCH,
+    };
+    for choice in choices[..count].iter().take_while(|choice| choice.estimate <= highest) {
         let task = TypeTask { types, choice, size, contexts, zero_bits, has_states, share };
         if let Some(better) = choose_levels(search, &task, best.all, output.as_deref_mut()) {
             best = better;
@@ -360,8 +369,8 @@ struct TypeTask<'a> {
     share: f32,
 }
 
-/// Finds the best levels for a type of transform, if they cost less than `limit`, and puts them into
-/// the output.
+/// Finds the best levels for a type of transform, if they cost less than `limit`, and puts them
+/// into the output.
 fn choose_levels(
     search: &mut Search,
     task: &TypeTask,

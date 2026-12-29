@@ -51,12 +51,23 @@ supported. AVIF images with AV1 are refused:
 - Videos with 8 or 10 bits, in all chroma layouts
 
 A video starts with a key frame, which is stored as a picture of its own. There is another one after
-240 frames. All others are predicted from up to seven earlier frames:
+240 frames. The others are encoded in groups of 16: first the last frame of a group, then the one in
+the middle, and so on. So most frames are predicted from both sides.
 
-- Exact vectors for blocks from 8x8 to 64x64 samples, which can have places between the samples, with
-  three filters for them
-- What is missing: frames that are predicted from later ones too, blocks that come from two frames at
-  once, and most of the special tools of AV2 for motion. With these, videos will be smaller.
+- Blocks with 8x8 to 64x64 samples come from one place in another frame, or from the average of two.
+  The encoder looks for them in up to six frames, with a precision of a quarter of a sample and three
+  filters for places between the samples.
+- Blocks can take the vectors of others nearby, or say how theirs are different. For two frames, one
+  difference can be enough.
+- The more other frames are predicted from a part of a frame, the more bits it gets.
+
+This is missing in videos so far:
+
+- Most special tools of AV2 for motion, such as warps, masks, optical flow and interpolated frames. In
+  this encoder, those that were tried saved less than 0.2 %.
+- What av1-tracer also has: key frames at the start of new scenes, less noise in frames that others
+  are predicted from, film grain, palettes and copies for videos of screens, a target for the bitrate,
+  and metadata for HDR.
 
 For key frames and pictures, the encoder has most of what AV2 offers:
 

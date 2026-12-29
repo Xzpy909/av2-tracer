@@ -1,44 +1,56 @@
 //! Finds the best way to predict blocks from other frames.
 
-use super::blocks::{Blocks, Node, UNITS};
+use super::blocks::{Blocks, Node};
 use super::comparison::Comparison;
 use super::draft::{adjust, subtract};
+use super::errors::Parts;
 use super::estimate::{cost_of_coefficients, cost_of_visible, energy};
-use super::motion::{Field, Limits, MotionSearch, MotionSources, SearchedReference, SQUARES};
+use super::luma::tx_partitions;
+use super::motion::{Field, Limits, MotionSearch, MotionSources, Target};
 use super::motion_costs::{Kind, MotionCosts};
+use super::neighbors::{Cell, Cells, KnownVectors, Neighbors};
+use super::pairs::PairSearch;
 use super::previews::{Origin, Previews};
 use super::{try_block, Search, TOO_MUCH};
-use crate::block::{reference, BlockSize, InterpolationFilter, MotionMode, TxSize, TxType, Vector};
-use crate::encode::plan::{Modes, Motion};
+use crate::block::{reference, BlockSize, InterpolationFilter, TxSize, TxType, Vector};
+use crate::encode::plan::Modes;
 use crate::encode::transform::transform;
-use crate::motion::scale;
-use crate::tile::{Block, Choice, Part, Tile, Tree};
+use crate::tile::{Block, Part, Tile, Tree};
 
 /// The most ways that are remembered for a block.
 pub const MOST_WAYS: usize = 4;
 
-/// The filters that a block can choose from.
-const FILTERS: [InterpolationFilter; 3] =
-    [InterpolationFilter::Regular, InterpolationFilter::Smooth, InterpolationFilter::Sharp];
-
-/// A way to predict a block from another frame.
-#[derive(Clone, Copy, Debug, Default)]
+/// A way to predict a block from one or two other frames.
+#[derive(Clone, Copy, Debug)]
 pub struct Way {
-    pub reference: i8,
-    pub vector: Vector,
-    /// Whether the vector is not that of a block nearby.
-    is_new: bool,
+    /// The second one is `reference::NONE` if there is only one.
+    pub references: [i8; 2],
+    pub vectors: [Vector; 2],
+    /// Which of the vectors are not those of a block nearby.
+    pub is_new: [bool; 2],
     /// What it takes to say all this, and the estimated cost of the block.
-    bits: f32,
-    cost: f32,
+    pub bits: f32,
+    pub cost: f32,
+}
+
+impl Default for Way {
+    fn default() -> Self {
+        Way {
+            references: [reference::NONE; 2],
+            vectors: [Vector::default(); 2],
+            is_new: [false; 2],
+            bits: 0.0,
+            cost: TOO_MUCH,
+        }
+    }
 }
 
 /// What was found out about the motion of a block.
 #[derive(Clone, Copy, Debug)]
 pub struct MovedBlock {
     /// The best ways first.
-    pub ways: [Way; MOST_WAYS],
-    pub count: usize,
+    ways: [Way; MOST_WAYS],
+    count: usize,
     /// The cost of the block with the first way if it has no coefficients.
     plain: f32,
     /// The cost of luma with coefficients, and of everything else then.
@@ -51,41 +63,39 @@ impl MovedBlock {
     pub fn cost(&self) -> f32 {
         self.plain.min(self.luma + self.rest)
     }
+
+    pub fn ways(&self) -> &[Way] {
+        &self.ways[..self.count]
+    }
 }
 
-/// What is known about 8x8 samples in or around the superblock.
-#[derive(Clone, Copy, Debug)]
-struct Cell {
-    /// Whether they are in the same tile.
-    exists: bool,
-    /// The number of the reference, or a negative number without motion.
-    reference: i8,
-    vector: Vector,
-    is_new: bool,
-    /// Whether the block has no coefficients.
-    is_plain: bool,
+/// Where the samples of a block come from: one place in another frame, or two.
+pub type Origins = (Origin, Option<Origin>);
+
+pub fn origins(references: [i8; 2], vectors: [Vector; 2], filter: InterpolationFilter) -> Origins {
+    let origin = |list: usize| (references[list], vectors[list], filter);
+    (origin(0), reference::is_other(references[1]).then(|| origin(1)))
 }
 
-const OUTSIDE: Cell = Cell {
-    exists: false,
-    reference: reference::NONE,
-    vector: Vector { y: 0, x: 0 },
-    is_new: false,
-    is_plain: false,
-};
+/// What a plane of a block costs with coefficients, and without any.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Estimate {
+    pub coded: f32,
+    pub plain: f32,
+}
 
 /// The estimates for the motion of a superblock, and what they need.
 pub struct MotionDraft {
-    search: MotionSearch,
+    pub(super) search: MotionSearch,
     /// What was found for each of the references.
-    fields: Vec<Field>,
+    pub(super) fields: Vec<Field>,
     previews: Previews,
-    costs: Option<MotionCosts>,
-    /// The best blocks so far, with those above and on the left at index 0.
-    cells: [[Cell; SQUARES + 1]; SQUARES + 1],
+    pub(super) costs: Option<MotionCosts>,
+    cells: Cells,
     ways: Vec<Way>,
-    /// Room for the samples of a color plane.
-    color: Box<[u16; 64 * 64]>,
+    /// Room for the samples of a plane, and of the second prediction for it.
+    mixed: Box<[u16; 64 * 64]>,
+    second: Box<[u16; 64 * 64]>,
 }
 
 impl Default for MotionDraft {
@@ -95,26 +105,10 @@ impl Default for MotionDraft {
             fields: Vec::new(),
             previews: Previews::default(),
             costs: None,
-            cells: [[OUTSIDE; SQUARES + 1]; SQUARES + 1],
+            cells: Cells::default(),
             ways: Vec::new(),
-            color: Box::new([0; 64 * 64]),
-        }
-    }
-}
-
-/// Vectors that a block can take from others nearby.
-struct NearVectors {
-    list: [Vector; 6],
-    count: usize,
-    /// The context for the symbols that say how the vector is given.
-    context: usize,
-}
-
-impl NearVectors {
-    fn add(&mut self, vector: Vector, most: usize) {
-        if self.count < most && !self.list[..self.count].contains(&vector) {
-            self.list[self.count] = vector;
-            self.count += 1;
+            mixed: Box::new([0; 64 * 64]),
+            second: Box::new([0; 64 * 64]),
         }
     }
 }
@@ -122,7 +116,11 @@ impl NearVectors {
 /// How much one absolute difference between samples costs compared to the step between levels.
 const DIFFERENCE_PRICE: f32 = 3.0;
 
-fn sources<'a>(tile: &Tile<Search<'a>>) -> &'a MotionSources<'a> {
+/// The vectors of so many blocks with one reference are tried with the next one, starting with the
+/// largest.
+const LARGE_BLOCKS: usize = 17;
+
+pub fn sources<'a>(tile: &Tile<Search<'a>>) -> &'a MotionSources<'a> {
     tile.symbols.motion_sources.expect("there are references")
 }
 
@@ -134,17 +132,16 @@ impl MotionDraft {
             self.search = MotionSearch::new(blocks);
             self.fields.resize_with(sources.references.len(), Field::default);
         }
-        let costs = self.costs.insert(MotionCosts::new(&tile.cdfs));
+        self.costs = Some(MotionCosts::new(&tile.cdfs));
         self.previews.start();
-        load_cells(&mut self.cells, tile, root);
+        self.cells.load(tile, root);
 
         let place = (4 * (root.row + tile.place.first_row), 4 * root.column);
-        let search = &mut self.search;
-        search.start(sources.current, place);
+        self.search.start(sources.current, place);
         let bit_depth = tile.sequence.info.bit_depth;
         let step = tile.symbols.segments.usual_steps[0] / f32::from(1u16 << (bit_depth - 8));
-        search.prices.clear();
-        search.prices.extend(blocks.nodes.iter().map(|node| {
+        self.search.prices.clear();
+        self.search.prices.extend(blocks.nodes.iter().map(|node| {
             let place = (root.row + node.row, root.column + node.column);
             if !tile.is_visible(&Part::for_draft(place, node.size)) {
                 return 0.0;
@@ -152,132 +149,89 @@ impl MotionDraft {
             let weight = Search::average(tile.symbols.weights, place, node.size);
             DIFFERENCE_PRICE * weight.sqrt() / step
         }));
-
         let effort = &tile.symbols.effort;
         let limits = Limits { whole: effort.vectors, centers: effort.centers };
-        let largest = blocks.nodes.len() - 1;
-        for (i, reference) in sources.references.iter().enumerate() {
-            let mut starts = vec![Vector::default()];
-            let mut add = |vector: Vector| {
-                if !starts.contains(&vector) {
-                    starts.push(vector);
-                }
-            };
-            let cells = &self.cells;
-            let around = || cells[0].iter().chain(cells[1..].iter().map(|row| &row[0]));
-            let is_same = |cell: &&Cell| cell.reference == reference.number;
-            around().filter(is_same).for_each(|cell| add(cell.vector));
-            search.expected.clone_from(&starts);
-            search.expected.truncate(8);
-            let mut add = |vector: Vector| {
-                if !starts.contains(&vector) {
-                    starts.push(vector);
-                }
-            };
-            for cell in around().filter(|cell| cell.reference >= 0 && !is_same(cell)) {
-                let find = |other: &&SearchedReference| other.number == cell.reference;
-                if let Some(other) = sources.references.iter().find(find) {
-                    add(scale(cell.vector, reference.distance, other.distance));
-                }
-            }
-            for (field, other) in self.fields[..i].iter().zip(&sources.references) {
-                for node in largest.saturating_sub(16)..=largest {
-                    if let Some(&vector) = field.vectors.get(usize::from(field.best[node])) {
-                        add(scale(vector, reference.distance, other.distance));
-                    }
-                }
-            }
-            let field = &mut self.fields[i];
-            search.run(reference, &costs.vectors, field, starts.into_iter(), limits);
+        for number in 0..sources.references.len() {
+            self.search_reference(sources, number, limits);
         }
     }
 
-    /// Estimates what a block costs that comes from another frame. Its cost with an intra mode
-    /// does not matter here.
+    /// Finds vectors to one of the references. Those for the ones before it are known.
+    fn search_reference(&mut self, sources: &MotionSources, number: usize, limits: Limits) {
+        let reference = &sources.references[number];
+        let mut starts = vec![Vector::default()];
+        let mut add = |vector: Vector| {
+            if !starts.contains(&vector) {
+                starts.push(vector);
+            }
+        };
+        let outside = || self.cells.motions_outside();
+        outside().filter(|motion| motion.0 == reference.number).for_each(|motion| add(motion.1));
+        self.search.expected.clear();
+        self.search.expected.extend(starts.iter().take(8));
+        // Most things move evenly.
+        let mut add = |vector: Vector| {
+            if !starts.contains(&vector) {
+                starts.push(vector);
+            }
+        };
+        for (other, vector) in outside().filter(|motion| motion.0 != reference.number) {
+            if let Some(other) = sources.find(other) {
+                add(reference.derive(vector, other));
+            }
+        }
+        for (field, other) in self.fields[..number].iter().zip(&sources.references) {
+            for &best in &field.best[field.best.len().saturating_sub(LARGE_BLOCKS)..] {
+                if let Some(&vector) = field.vectors.get(usize::from(best)) {
+                    add(reference.derive(vector, other));
+                }
+            }
+        }
+        let Some(costs) = &self.costs else { return };
+        let field = &mut self.fields[number];
+        self.search.run(reference, &costs.vectors, field, starts.into_iter(), limits);
+    }
+
+    /// Estimates what a block costs that comes from other frames. Its cost with an intra mode does
+    /// not matter here.
     pub fn estimate(
         &mut self,
         tile: &mut Tile<Search>,
         root: (usize, usize),
         (number, node): (usize, &Node),
     ) -> Option<MovedBlock> {
-        let sources = sources(tile);
-        let count = tile.header.inter.as_ref()?.references.len();
-        let last = tile.header.inter.as_ref()?.vector_bits;
+        let near = self.cells.around(node);
         let mut ways = std::mem::take(&mut self.ways);
         ways.clear();
-        let near = self.cells_around(node);
-        let place = ((node.row, node.column), (node.size.rows(), node.size.columns()));
-        for (i, reference) in sources.references.iter().enumerate() {
-            let vectors = self.near_vectors(&near, sources, i, last + 1);
-            let costs = self.costs.as_ref()?;
-            let uses = |number: usize| {
-                near.iter().flatten().take(2).filter(|cell| cell.reference == number as i8).count()
-            };
-            let reference_bits = costs.of_reference(reference.number as usize, count, uses);
-            let known = &vectors.list[..vectors.count];
-            for (index, &vector) in known.iter().enumerate() {
-                let bits = reference_bits + costs.of_kind(vectors.context, Kind::Near(index), last);
-                let nearest = nearest_quarter(vector);
-                let field = &mut self.fields[i];
-                let found = self.search.attempt(reference.samples, &costs.vectors, field, nearest);
-                let Some(found) = found else { continue };
-                let differences = &self.fields[i].differences[found];
-                let cost = bits + self.search.cost_of(differences, number, place.0, place.1);
-                let reference = reference.number;
-                ways.push(Way { reference, vector, is_new: false, bits, cost });
-            }
-            let field = &self.fields[i];
-            let Some(&vector) = field.vectors.get(usize::from(field.best[number])) else {
-                continue;
-            };
-            if known.contains(&vector) {
-                continue;
-            }
-            let bits_from = |(index, &expected): (usize, &Vector)| {
-                costs.vectors.bits(vector + -expected)
-                    + costs.of_kind(vectors.context, Kind::New(index), last)
-            };
-            let bits = known.iter().enumerate().map(bits_from).fold(TOO_MUCH, f32::min);
-            let bits = reference_bits + bits;
-            let differences = &field.differences[usize::from(field.best[number])];
-            let cost = bits + self.search.cost_of(differences, number, place.0, place.1);
-            ways.push(Way { reference: reference.number, vector, is_new: true, bits, cost });
-        }
-
-        let costs = self.costs.as_ref()?;
-        let context = near.iter().flatten().take(2).filter(|cell| cell.is_plain).count();
-        let flags = costs.skip[context];
-        let intra = near.iter().flatten().take(2).filter(|cell| cell.reference < 0).count();
-        let context = match (near.iter().flatten().take(2).count(), intra) {
-            (2, 2) => 3,
-            (1, 1) => 2,
-            _ => intra,
-        };
-        let flag = costs.is_inter[context][1];
+        self.list_ways(tile, Target::new(number, node), &near, &mut ways);
         ways.sort_by(|a, b| a.cost.total_cmp(&b.cost));
         ways.truncate(tile.symbols.effort.motions);
+
+        let costs = self.costs.as_ref()?;
+        let flag = costs.is_inter[near.context_of_inter()][1];
+        let [coded, plain] = costs.skip[near.context_of_skip()];
         let place = (root.0 + node.row, root.1 + node.column);
         let mut best: Option<(f32, Estimate)> = None;
         for way in &mut ways {
-            let origin = (way.reference, way.vector, InterpolationFilter::Regular);
-            let estimate = self.estimate_luma(tile, place, node.size, origin);
-            way.cost = way.bits + (estimate.coded + flags[0]).min(estimate.plain + flags[1]);
+            let origins = origins(way.references, way.vectors, InterpolationFilter::Regular);
+            let estimate = self.estimate_luma(tile, place, node.size, origins);
+            way.cost = way.bits + (estimate.coded + coded).min(estimate.plain + plain);
             if !best.is_some_and(|best| best.0 <= way.cost) {
                 best = Some((way.cost, estimate));
             }
         }
         ways.sort_by(|a, b| a.cost.total_cmp(&b.cost));
         let (_, luma) = best?;
-        let way = ways[0];
-        let origin = (way.reference, way.vector, InterpolationFilter::Regular);
-        let color = self.estimate_color(tile, place, node.size, origin);
+        let way = &ways[0];
+        let origins = origins(way.references, way.vectors, InterpolationFilter::Regular);
+        let color = self.estimate_color(tile, place, node.size, origins);
         let bits = way.bits + flag;
         let mut found = MovedBlock {
             ways: [Way::default(); MOST_WAYS],
             count: ways.len().min(MOST_WAYS),
-            plain: bits + flags[1] + luma.plain + color.plain,
+            plain: bits + plain + luma.plain + color.plain,
             luma: luma.coded,
-            rest: bits + flags[0] + color.coded,
+            rest: bits + coded + color.coded,
         };
         for (output, way) in found.ways.iter_mut().zip(&ways) {
             *output = *way;
@@ -286,95 +240,142 @@ impl MotionDraft {
         Some(found)
     }
 
-    /// Remembers that a block is the best choice for its place so far.
-    pub fn remember(&mut self, node: &Node, found: Option<&MovedBlock>) {
-        let cell = match found {
-            Some(found) => Cell {
-                exists: true,
-                reference: found.ways[0].reference,
-                vector: found.ways[0].vector,
-                is_new: found.ways[0].is_new,
-                is_plain: found.plain < found.luma + found.rest,
-            },
-            None => Cell { exists: true, ..OUTSIDE },
+    /// Lists ways to predict a block of the draft, with costs that come from the differences
+    /// between the samples.
+    fn list_ways(
+        &mut self,
+        tile: &Tile<Search>,
+        block: Target,
+        near: &Neighbors,
+        ways: &mut Vec<Way>,
+    ) {
+        let sources = sources(tile);
+        let (Some(inter), Some(costs)) = (&tile.header.inter, &self.costs) else { return };
+        let (count, last) = (inter.references.len(), inter.vector_bits);
+        let popularity = near.popularity(count);
+        let is_later = |number: usize| inter.references[number].distance < 0;
+        let pair_flags = match inter.pairs {
+            true => costs.is_pair[near.context_of_pair(is_later)],
+            false => [0.0; 2],
         };
-        let columns = node.column / 2 + 1..(node.column + node.size.columns()) / 2 + 1;
-        for row in &mut self.cells[node.row / 2 + 1..(node.row + node.size.rows()) / 2 + 1] {
-            row[columns.clone()].fill(cell);
-        }
-    }
 
-    /// The cells next to a block, in the order in which they matter.
-    fn cells_around(&self, node: &Node) -> [Option<Cell>; 4] {
-        let (row, column) = (node.row / 2, node.column / 2);
-        let (rows, columns) = (node.size.rows() / 2, node.size.columns() / 2);
-        let cells = [
-            self.cells[row + rows][column],
-            self.cells[row][column + columns],
-            self.cells[row + 1][column],
-            self.cells[row][column + 1],
-        ];
-        let mut near = [None; 4];
-        let existing = cells.into_iter().filter(|cell| cell.exists);
-        near.iter_mut().zip(existing).for_each(|(near, cell)| *near = Some(cell));
-        near
-    }
-
-    /// Vectors that a block with some reference will likely be able to take from others.
-    fn near_vectors(
-        &self,
-        near: &[Option<Cell>; 4],
-        sources: &MotionSources,
-        number: usize,
-        most: usize,
-    ) -> NearVectors {
-        let own = &sources.references[number];
-        let mut vectors = NearVectors { list: [Vector::default(); 6], count: 0, context: 0 };
-        let mut has_new = false;
-        let mut same = 0;
-        for cell in near.iter().flatten().filter(|cell| cell.reference == own.number) {
-            vectors.add(cell.vector, most);
-            has_new |= cell.is_new;
-            same += 1;
-        }
-        vectors.context = (same as usize).div_ceil(2) + 2 * usize::from(has_new);
-        for cell in near.iter().flatten() {
-            let is_other = |other: &&SearchedReference| {
-                other.number == cell.reference && other.number != own.number
+        // For each reference, the vectors of other blocks, and the best new one
+        let mut options: Vec<(KnownVectors, Option<Vector>)> = Vec::with_capacity(8);
+        for (i, reference) in sources.references.iter().enumerate() {
+            let known = near.vectors_to(reference, sources, last + 1);
+            let bits =
+                pair_flags[0] + costs.of_reference(&popularity, reference.number as usize, count);
+            let way = |vector: Vector, is_new: bool, bits: f32, cost: f32| Way {
+                references: [reference.number, reference::NONE],
+                vectors: [vector, Vector::default()],
+                is_new: [is_new, false],
+                bits,
+                cost: bits + cost,
             };
-            if let Some(other) = sources.references.iter().find(is_other) {
-                vectors.add(scale(cell.vector, own.distance, other.distance), most);
+            let field = &mut self.fields[i];
+            for (index, &vector) in known.all().iter().enumerate() {
+                let bits = bits + costs.of_kind(known.context, Kind::Near(index), last);
+                let nearest = nearest_quarter(vector);
+                let found = self.search.attempt(reference.samples, &costs.vectors, field, nearest);
+                if let Some(found) = found {
+                    let cost = self.search.cost_of(&field.differences[found], block);
+                    ways.push(way(vector, false, bits, cost));
+                }
+            }
+            let new = field.best_for(block).filter(|(vector, _)| !known.all().contains(vector));
+            if let Some((vector, differences)) = new {
+                let bits_from = |(index, &other): (usize, &Vector)| {
+                    costs.vectors.bits(vector + -other)
+                        + costs.of_kind(known.context, Kind::New(index), last)
+                };
+                let lowest = known.all().iter().enumerate().map(bits_from);
+                let bits = bits + lowest.fold(TOO_MUCH, f32::min);
+                ways.push(way(vector, true, bits, self.search.cost_of(differences, block)));
+            }
+            options.push((known, new.map(|(vector, _)| vector)));
+        }
+        if !inter.pairs {
+            return;
+        }
+        // The first one must be one of the first three in the header.
+        for (i, first) in sources.references.iter().enumerate().take(3) {
+            for (j, second) in sources.references.iter().enumerate().skip(i + 1) {
+                let numbers = [first.number, second.number];
+                let indices = numbers.map(|number| number as usize);
+                let is_across = |number: usize| is_later(number) != is_later(indices[0]);
+                let bits = costs.of_references(&popularity, indices, count, is_across);
+                let search = PairSearch {
+                    search: &self.search,
+                    costs,
+                    block,
+                    references: [first, second],
+                    bits: pair_flags[1] + bits,
+                    known: [options[i].0.all(), options[j].0.all()],
+                    new: [options[i].1, options[j].1],
+                    context: near.context_of_pair_mode(numbers),
+                    last,
+                };
+                if let Some(way) = search.run() {
+                    ways.extend(search.run_joint(&way));
+                    ways.push(way);
+                }
             }
         }
-        vectors.add(Vector::default(), most);
-        vectors
+    }
+
+    /// The bits to say that a block of the draft does not come from other frames.
+    pub fn bits_of_intra(&self, node: &Node) -> f32 {
+        let context = self.cells.around(node).context_of_inter();
+        self.costs.as_ref().map_or(0.0, |costs| costs.is_inter[context][0])
+    }
+
+    /// Remembers that a block is the best choice for its place so far.
+    pub fn remember(&mut self, node: &Node, found: Option<&MovedBlock>) {
+        let cell = found.map_or(Cell::STILL, |found| Cell {
+            references: found.ways[0].references,
+            vectors: found.ways[0].vectors,
+            is_new: found.ways[0].is_new,
+            is_plain: found.plain < found.luma + found.rest,
+        });
+        self.cells.fill(node, cell);
     }
 
     /// Estimates what luma costs for a block with some motion.
-    fn estimate_luma(
+    pub(super) fn estimate_luma(
         &mut self,
         tile: &mut Tile<Search>,
         place: (usize, usize),
         size: BlockSize,
-        origin: Origin,
+        (first, second): Origins,
     ) -> Estimate {
-        let samples = self.previews.get(tile, place, size, origin);
+        let samples = match second {
+            Some(second) => {
+                let sides = (size.width(), size.height());
+                let samples = self.previews.get(tile, place, size, first);
+                copy_rows(&mut self.mixed[..], samples, sides);
+                mix(&mut self.mixed[..], self.previews.get(tile, place, size, second), sides);
+                &self.mixed[..]
+            }
+            None => self.previews.get(tile, place, size, first),
+        };
+        let parts = Parts::new(tile, 0, place, size);
         let size = size.largest_transform();
-        let mut estimate = compare(&mut tile.symbols, 0, (4 * place.1, 4 * place.0), size, samples);
-        estimate.coded = adjust(estimate.coded, size);
-        estimate
+        let place = (4 * place.1, 4 * place.0);
+        let estimate = compare(&mut tile.symbols, 0, (place, parts), size, samples);
+        Estimate { coded: adjust(estimate.coded, size), ..estimate }
     }
 
     /// The same for the color planes.
-    fn estimate_color(
+    pub(super) fn estimate_color(
         &mut self,
         tile: &mut Tile<Search>,
         (row, column): (usize, usize),
         size: BlockSize,
-        origin: Origin,
+        (first, second): Origins,
     ) -> Estimate {
         let mut sum = Estimate::default();
         let (shift_x, shift_y) = tile.layout.shifts();
+        let block_size = size;
         let size = TxSize::new(
             size.largest_transform().width_log2() - shift_x,
             size.largest_transform().height_log2() - shift_y,
@@ -382,182 +383,61 @@ impl MotionDraft {
         let place = ((4 * column) >> shift_x, (4 * row) >> shift_y);
         for plane in 1..tile.layout.planes() {
             let sides = (size.width(), size.height());
-            tile.preview((plane, place), sides, origin, &mut self.color[..]);
-            let estimate = compare(&mut tile.symbols, plane, place, size, &self.color[..]);
+            tile.preview((plane, place), sides, first, &mut self.mixed[..]);
+            if let Some(second) = second {
+                tile.preview((plane, place), sides, second, &mut self.second[..]);
+                mix(&mut self.mixed[..], &self.second[..], sides);
+            }
+            let parts = Parts::new(tile, plane, (row, column), block_size);
+            let samples = &self.mixed[..];
+            let estimate = compare(&mut tile.symbols, plane, (place, parts), size, samples);
             sum.coded += estimate.coded.min(estimate.plain) + 1.0;
             sum.plain += estimate.plain;
         }
         sum
     }
+}
 
-    /// Finds ways to predict a block whose neighbors are known, starting with the best one.
-    fn rank(&mut self, tile: &mut Tile<Search>, block: &Block) -> Vec<(f32, Motion)> {
-        let effort = tile.symbols.effort;
-        let sources = sources(tile);
-        let Some(inter) = &tile.header.inter else { return Vec::new() };
-        let last = inter.vector_bits;
-        let place = (block.row, block.column);
-        let Some(number) = tile.symbols.draft.number(block.row, block.column, block.size) else {
-            return Vec::new();
-        };
-        let found = tile.symbols.draft.find(block.row, block.column, block.size);
-        let Some(found) = found.and_then(|found| found.motion) else { return Vec::new() };
-        let found = &found.ways[..found.count];
-        let mut numbers: Vec<i8> = Vec::with_capacity(4);
-        for way in found {
-            if !numbers.contains(&way.reference) {
-                numbers.push(way.reference);
-            }
-        }
-        for info in tile.neighbors(block) {
-            let number = tile.output.motions[info.motion as usize].references[0];
-            let is_searched = sources.references.iter().any(|other| other.number == number);
-            if is_searched && !numbers.contains(&number) {
-                numbers.push(number);
-            }
-        }
+/// Copies samples from rows of 64 to others.
+fn copy_rows(output: &mut [u16], samples: &[u16], (width, height): (usize, usize)) {
+    for (output, samples) in output.chunks_mut(64).zip(samples.chunks(64)).take(height) {
+        output[..width].copy_from_slice(&samples[..width]);
+    }
+}
 
-        let mut ways: Vec<(f32, f32, Motion)> = Vec::with_capacity(16);
-        let node_place = (block.row % UNITS, block.column % UNITS);
-        let sides = (block.size.rows(), block.size.columns());
-        for reference in numbers {
-            let index = sources.references.iter().position(|other| other.number == reference);
-            let Some(index) = index else { continue };
-            let expected = tile.expected_vectors(block, reference);
-            let expected = &expected[..=last];
-            let mut add = |tile: &mut Tile<Search>, motion: Motion| {
-                let vector = nearest_quarter(motion.vectors[0]);
-                let costs = self.costs.as_ref()?;
-                let field = &mut self.fields[index];
-                let samples = sources.references[index].samples;
-                let found = self.search.attempt(samples, &costs.vectors, field, vector)?;
-                let bits = bits_of_motion(tile, block, motion);
-                let differences = &self.fields[index].differences[found];
-                let cost = bits + self.search.cost_of(differences, number, node_place, sides);
-                ways.push((cost, bits, motion));
-                Some(())
-            };
-            let motion_of = |vector: Vector, mode: MotionMode, index: usize| Motion {
-                references: [reference, reference::NONE],
-                vectors: [vector, Vector::default()],
-                mode,
-                filter: InterpolationFilter::Regular,
-                choice: Choice { indices: [index, 0], ..Choice::default() },
-            };
-            for (i, &vector) in expected.iter().enumerate() {
-                if !expected[..i].contains(&vector) {
-                    add(tile, motion_of(vector, MotionMode::Near, i));
-                }
-            }
-            if expected[0] != Vector::default() {
-                add(tile, motion_of(Vector::default(), MotionMode::Global, 0));
-            }
-            for way in found.iter().filter(|way| way.reference == reference) {
-                if expected.contains(&way.vector) {
-                    continue;
-                }
-                let costs = self.costs.as_ref().expect("the costs are known");
-                let bits = |&index: &usize| {
-                    costs.vectors.bits(way.vector + -expected[index]) + index as f32
-                };
-                let index = (0..expected.len()).min_by(|a, b| bits(a).total_cmp(&bits(b)));
-                let index = index.unwrap_or(0);
-                // Differences have a precision of a quarter of a sample.
-                let difference = way.vector + -expected[index];
-                let vector = expected[index] + difference.map(|value| value / 2 * 2);
-                add(tile, motion_of(vector, MotionMode::New, index));
-            }
+/// Replaces samples in rows of 64 by the average of them and others.
+fn mix(output: &mut [u16], samples: &[u16], (width, height): (usize, usize)) {
+    for (output, samples) in output.chunks_mut(64).zip(samples.chunks(64)).take(height) {
+        for (output, &sample) in output[..width].iter_mut().zip(&samples[..width]) {
+            *output = (*output + sample + 1) >> 1;
         }
-        ways.sort_by(|a, b| a.0.total_cmp(&b.0));
-        ways.truncate(effort.motions);
-        let mut ranking: Vec<(f32, Motion)> = Vec::with_capacity(ways.len() + 2);
-        let mut estimate = |tile: &mut Tile<Search>, bits: f32, motion: Motion| {
-            let origin = (motion.references[0], motion.vectors[0], motion.filter);
-            let luma = self.estimate_luma(tile, place, block.size, origin);
-            let color = match block.chroma {
-                Some(_) => self.estimate_color(tile, place, block.size, origin),
-                None => Estimate::default(),
-            };
-            bits + (luma.coded + color.coded).min(luma.plain + color.plain)
-        };
-        for &(_, bits, motion) in &ways {
-            let cost = estimate(tile, bits, motion);
-            ranking.push((cost, motion));
-        }
-        ranking.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some(&(_, motion)) = ranking.first().filter(|_| effort.motion_filters) {
-            if motion.mode != MotionMode::Global {
-                for filter in FILTERS.into_iter().skip(1) {
-                    let motion = Motion { filter, ..motion };
-                    let bits = bits_of_motion(tile, block, motion);
-                    let cost = estimate(tile, bits, motion);
-                    ranking.push((cost, motion));
-                }
-                ranking.sort_by(|a, b| a.0.total_cmp(&b.0));
-            }
-        }
-        ranking
     }
 }
 
 /// The nearest vector with a precision of a quarter of a sample.
-fn nearest_quarter(vector: Vector) -> Vector {
+pub fn nearest_quarter(vector: Vector) -> Vector {
     vector.map(|value| value / 2 * 2)
 }
 
-/// Loads the blocks above and on the left of a superblock.
-fn load_cells(cells: &mut [[Cell; SQUARES + 1]; SQUARES + 1], tile: &Tile<Search>, root: &Part) {
-    *cells = [[OUTSIDE; SQUARES + 1]; SQUARES + 1];
-    let cell = |row: usize, column: usize| {
-        let info = &tile.output.blocks[(row, column)];
-        let motion = &tile.output.motions[info.motion as usize];
-        Cell {
-            exists: true,
-            reference: if info.has_motion() { motion.references[0] } else { reference::NONE },
-            vector: motion.vectors[0],
-            is_new: motion.mode == MotionMode::New,
-            is_plain: info.skip,
-        }
-    };
-    for i in 0..SQUARES {
-        if root.row > tile.rows.start && root.column + 2 * i < tile.columns.end {
-            cells[0][i + 1] = cell(root.row - 1, root.column + 2 * i);
-        }
-        if root.column > tile.columns.start && root.row + 2 * i < tile.rows.end {
-            cells[i + 1][0] = cell(root.row + 2 * i, root.column - 1);
-        }
-    }
-}
-
-/// The bits that it takes to write the motion of a block.
-fn bits_of_motion(tile: &mut Tile<Search>, block: &Block, motion: Motion) -> f32 {
-    let mut block = *block;
-    Modes { motion: Some(motion), ..Default::default() }.apply(&mut block);
-    tile.symbols.counter.take();
-    tile.read_inter_modes(&mut block);
-    debug_assert_eq!(block.motion.vectors[0], motion.vectors[0]);
-    tile.symbols.counter.take()
-}
-
-/// What a plane of a block costs with coefficients, and without any.
-#[derive(Clone, Copy, Debug, Default)]
-struct Estimate {
-    coded: f32,
-    plain: f32,
-}
-
-/// Compares the prediction of a block with the source. The place is a column and a row.
+/// Compares the prediction of a block with the source. The place is a column and a row, and the parts
+/// are those of the block if it has whole ones.
 fn compare(
     search: &mut Search,
     plane: usize,
-    place: (usize, usize),
+    (place, parts): ((usize, usize), Option<Parts>),
     size: TxSize,
     samples: &[u16],
 ) -> Estimate {
     let is_long = size.width().max(size.height()) > 32;
     let output = if is_long { &mut search.whole[..] } else { &mut search.shrunk[..] };
     subtract(&search.source[plane], place, samples, size, output);
-    let plain = energy(&output[..size.width() * size.height()]) * search.scales[plane].weight;
+    let differences = &output[..size.width() * size.height()];
+    let scale = &search.scales[plane];
+    let average = energy(differences) * scale.weight;
+    let plain = match parts {
+        Some(parts) => parts.energy(search.weights, differences) * scale.usual_weight,
+        None => average,
+    };
     let lost = if is_long { search.shrink(size, plane) } else { 0.0 };
     let area = size.coded().width() * size.coded().height();
     let factor = search.scales[plane].log_factor;
@@ -570,24 +450,61 @@ fn compare(
     transform(size, TxType::DctDct, &search.shrunk[..], &mut output[..], &mut search.buffers);
     let matrix = search.matrix(plane, size, TxType::DctDct);
     let coded = cost_of_visible(&search.coefficients[0][..area], matrix, factor);
-    Estimate { coded: coded.min(direct) + lost, plain }
+    let coded = coded.min(direct) + lost;
+    if average == 0.0 {
+        return Estimate { coded, plain };
+    }
+    // This is for the average weight too. The fewer coefficients there are, the more errors stay
+    // where they are.
+    let share = (1.2 * coded / average).min(1.0);
+    Estimate { coded: coded * (1.0 + share * (plain / average - 1.0)), plain }
 }
+
+/// How much more another way than the best one may seem to cost, as a part of the cost and in bits,
+/// so that it is tried too.
+const CLOSE_SHARE: f32 = 0.01;
+const CLOSE_BITS: f32 = 3.0;
+
+/// A block is also tried without coefficients if this seems to cost less than so many times as much
+/// as with them.
+const DOUBTFUL: f32 = 1.5;
 
 /// Tries to predict a block from other frames. Gives the lowest cost.
 pub fn search_block(tile: &mut Tile<Search>, block: &Block, comparison: &mut Comparison) -> f32 {
     debug_assert_eq!(block.tree, Tree::Shared);
     let Some(mut draft) = tile.symbols.motion.take() else { return TOO_MUCH };
-    let ways = draft.rank(tile, block);
+    let candidates = draft.rank(tile, block);
     tile.symbols.motion = Some(draft);
-    let mut best = TOO_MUCH;
-    for &(_, motion) in ways.iter().take(tile.symbols.effort.tried_motions) {
-        for skip in [false, true] {
-            comparison.start(tile);
-            let modes = Modes { motion: Some(motion), skip, ..Default::default() };
-            let cost = try_block(tile, block, modes);
-            comparison.finish(cost);
-            best = best.min(cost);
+    let mut best = (TOO_MUCH, Modes::default());
+    let mut attempt = |tile: &mut Tile<Search>, modes: Modes, best: &mut (f32, Modes)| {
+        comparison.start(tile);
+        let cost = try_block(tile, block, modes);
+        comparison.finish(cost);
+        if cost < best.0 {
+            *best = (cost, modes);
+        }
+    };
+    let lowest = candidates.first().map_or(0.0, |candidate| candidate.cost());
+    for candidate in candidates.iter().take(tile.symbols.effort.tried_motions) {
+        if candidate.cost() > (1.0 + CLOSE_SHARE) * lowest + CLOSE_BITS {
+            break;
+        }
+        let modes = Modes { motion: Some(candidate.motion), ..Default::default() };
+        // The estimates tell quite well whether it is worth it to have coefficients.
+        if candidate.coded <= candidate.plain {
+            attempt(tile, modes, &mut best);
+        }
+        if candidate.plain < DOUBTFUL * candidate.coded {
+            attempt(tile, Modes { skip: true, ..modes }, &mut best);
         }
     }
-    best
+    let modes = best.1;
+    if best.0 < TOO_MUCH && !modes.skip {
+        let partitions = tx_partitions(block, tile.sequence.transform.reduced_partitions);
+        let count = tile.symbols.effort.motion_transforms;
+        for tx_partition in (1..=count).filter(|&partition| partitions[partition]) {
+            attempt(tile, Modes { tx_partition, ..modes }, &mut best);
+        }
+    }
+    best.0
 }

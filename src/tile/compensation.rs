@@ -1,6 +1,6 @@
 //! Predicts blocks from other frames.
 
-use super::inter::Blend;
+use super::inter::{Blend, InterIntra};
 use super::{Block, Coder, Tile};
 use crate::block::{
     reference, BlockMotion, BlockSize, InterpolationFilter, MotionKind, MotionMode, TxSize, Vector,
@@ -347,10 +347,10 @@ impl<'a, S: Coder> Tile<'a, S> {
         part: Part,
         brightness: &mut Option<i64>,
     ) {
-        let mut intra = [0u16; STRIDE * STRIDE];
-        if block.tools.inter_intra.is_some() {
-            self.predict_intra_part(block, part, &mut intra);
-        }
+        let intra = block.tools.inter_intra.map(|inter_intra| {
+            self.predict_intra_part(block, inter_intra, part);
+            (inter_intra, self.prediction.clone())
+        });
         self.predict_whole(&block.motion, plan, part);
         if let Some(settings) = block.tools.brightness {
             if part.plane == 0 || settings.for_chroma {
@@ -364,8 +364,8 @@ impl<'a, S: Coder> Tile<'a, S> {
                 }
             }
         }
-        if block.tools.inter_intra.is_some() {
-            self.blend_intra(block, part, &intra);
+        if let Some((inter_intra, samples)) = intra {
+            self.blend_intra(block, inter_intra, part, &samples[..]);
         }
     }
 
@@ -486,9 +486,9 @@ impl<'a, S: Coder> Tile<'a, S> {
         self.scales[number].start((part.x, part.y + above), distance)
     }
 
-    /// Predicts a part of a plane from another frame, without a block that has this motion. Encoders
-    /// do this to compare vectors. The place is a column and a row of the plane. The samples are
-    /// written in rows of 64.
+    /// Predicts a part of a plane from another frame, without a block that has this motion.
+    /// Encoders do this to compare vectors. The place is a column and a row of the plane. The
+    /// samples are written in rows of 64.
     pub(crate) fn preview(
         &mut self,
         (plane, (x, y)): (usize, (usize, usize)),
@@ -914,9 +914,8 @@ impl<'a, S: Coder> Tile<'a, S> {
         adapt_brightness(&mut self.output.planes[part.plane], &around, known, bit_depth)
     }
 
-    /// Predicts a part from the samples around it, to blend it later.
-    fn predict_intra_part(&mut self, block: &Block, part: Part, samples: &mut [u16]) {
-        let Some(inter_intra) = block.tools.inter_intra else { return };
+    /// Predicts a part from the samples around it.
+    fn predict_intra_part(&mut self, block: &Block, inter_intra: InterIntra, part: Part) {
         let size = TxSize::new(part.width.ilog2() as usize, part.height.ilog2() as usize);
         let has_edges = match block.chroma {
             Some(chroma) if part.plane > 0 => (chroma.has_above, chroma.has_left),
@@ -935,11 +934,10 @@ impl<'a, S: Coder> Tile<'a, S> {
             &mut self.predictor,
             &mut self.prediction,
         );
-        samples.copy_from_slice(&self.prediction[..]);
     }
 
-    fn blend_intra(&mut self, block: &Block, part: Part, samples: &[u16]) {
-        let Some(inter_intra) = block.tools.inter_intra else { return };
+    /// Mixes a part with samples that were predicted in another way.
+    fn blend_intra(&mut self, block: &Block, inter_intra: InterIntra, part: Part, samples: &[u16]) {
         let shifts = self.shifts(part.plane);
         if let (Some(wedge), 0) = (inter_intra.wedge, part.plane) {
             fill_wedge(&mut self.mask, block.size, wedge.angle, wedge.distance, false);

@@ -42,17 +42,20 @@ fn level_for(width: usize, height: usize) -> u8 {
 }
 
 /// Describes a video or a single picture whose frames have the given size and format, with all
-/// tools that the encoder uses.
+/// tools that the encoder uses. Videos have a largest number of frames from one key frame to the
+/// next.
 pub(super) fn sequence_header(
     (width, height): (usize, usize),
     bit_depth: u8,
     layout: ChromaLayout,
-    single_picture: bool,
+    key_distance: Option<usize>,
     effort: &Effort,
 ) -> SequenceHeader {
     let has_chroma = layout != ChromaLayout::Monochrome;
     let bits = |length: usize| (usize::BITS - (length - 1).leading_zeros()).max(1);
-    let order_hint_bits = if single_picture { 0 } else { 7 };
+    let single_picture = key_distance.is_none();
+    // Decoders need all bits of the numbers if no earlier frame that was shown at once is left.
+    let order_hint_bits = key_distance.map_or(0, |distance| bits(distance).max(7));
     SequenceHeader {
         id: 0,
         info: StreamInfo {
@@ -78,6 +81,7 @@ pub(super) fn sequence_header(
             height_bits: bits(height),
             order_hint_bits,
             references: if single_picture { 2 } else { 8 },
+            short_refresh_flags: !single_picture,
             monotonic_output: true,
             ..Default::default()
         },
@@ -101,8 +105,13 @@ pub(super) fn sequence_header(
             cross_component: effort.chroma_filters,
             bidirectional: true,
         },
-        motion: MotionTools { vector_bits: 1, block_vector_bits: 1, ..Default::default() }
-            .without_vectors(single_picture),
+        motion: MotionTools {
+            vector_bits: 1,
+            block_vector_bits: 1,
+            vector_bank: true,
+            ..Default::default()
+        }
+        .without_vectors(single_picture),
         screen_content: Choice::PerFrame,
         integer_motion: Choice::PerFrame,
         transform: TransformTools {
@@ -420,15 +429,14 @@ fn fewest_tiles(
         .map_err(|_| EncodeError::Unsupported("frames of this size"))
 }
 
-/// Prepares the header of a frame that is predicted from those in the slots, and shown at once.
-/// `refreshes` are the slots that it goes to, as bits.
+/// Prepares the header of a frame that is predicted from those in the slots. It is shown at once,
+/// and does not go to any slot.
 pub(super) fn inter_frame_header(
     sequence: &SequenceHeader,
     order: i32,
     size: (usize, usize),
     quantization: Quantization,
     slots: &Slots,
-    refreshes: u32,
 ) -> Result<FrameHeader, EncodeError> {
     let wrong = |_| EncodeError::Unsupported("frames that are predicted from these ones");
     let limit = MAX_REFERENCES.min(sequence.fields.references as usize);
@@ -436,6 +444,7 @@ pub(super) fn inter_frame_header(
     let mut inter = InterHeader::new(&indices, order, slots).map_err(wrong)?;
     inter.vector_bits = sequence.motion.vector_bits;
     inter.precision = Precision::QUARTER;
+    inter.pairs = inter.references.len() > 1;
     let base_index = quantization.base_index;
     inter.choose_origins(FrameKind::Inter, order, base_index, slots, None).map_err(wrong)?;
     if !sequence.transform.blend_cdfs {
@@ -444,15 +453,15 @@ pub(super) fn inter_frame_header(
     let header = key_frame_header(sequence, order, size, quantization)?;
     Ok(FrameHeader {
         kind: FrameKind::Inter,
-        refreshes,
+        refreshes: 0,
         superblock_size: sequence.superblock_size,
         inter: Some(inter),
         ..header
     })
 }
 
-/// The payload of the only tile group of a frame: its header and all tiles. The references are those
-/// in the header.
+/// The payload of the only tile group of a frame: its header and all tiles. The references are
+/// those in the header.
 pub(super) fn write_frame(
     sequence: &SequenceHeader,
     header: &FrameHeader,
@@ -477,7 +486,7 @@ pub(super) fn write_frame(
         if !header.is_intra() {
             w.flag(false); // A choice of the frame that the probabilities come from
             w.flag(false); // Other probabilities than those of earlier frames
-            w.bits(header.refreshes, fields.references);
+            write_refreshes(w, fields, header.refreshes);
         }
     }
     write_with_blocks(w, sequence, header, references)?;
@@ -494,6 +503,25 @@ pub(super) fn write_frame(
         data.extend_from_slice(tile);
     }
     Ok(data)
+}
+
+/// Writes which slot the frame goes to, if there is one.
+fn write_refreshes(w: &mut BitWriter, fields: &FrameFields, refreshes: u32) {
+    debug_assert!(fields.short_refresh_flags && refreshes.count_ones() <= 1);
+    w.flag(refreshes != 0);
+    if refreshes != 0 {
+        w.bits(refreshes.trailing_zeros(), fields.slot_bits());
+    }
+}
+
+/// The payload of a unit that shows an earlier frame. Its place in the order stays the same.
+pub(super) fn write_existing_frame(sequence: &SequenceHeader, slot: usize) -> Vec<u8> {
+    let w = &mut BitWriter::default();
+    w.variable_length(0); // A header for several frames
+    w.variable_length(sequence.id);
+    w.bits(slot as u32, sequence.fields.slot_bits());
+    w.flag(true); // The order of the frame
+    std::mem::take(w).finish_with_one()
 }
 
 fn write_with_blocks(
@@ -965,9 +993,13 @@ mod tests {
                 .enumerate()
         {
             for layout in [Monochrome, Yuv420, Yuv422, Yuv444] {
-                for (bit_depth, single) in [(8, false), (10, false), (8, true), (10, true)] {
+                for (bit_depth, key_distance) in
+                    [(8, Some(1)), (10, Some(1 << 16)), (8, None), (10, None)]
+                {
                     let effort = Effort::new(DEFAULT_SPEED, Kind::Video);
-                    let mut sequence = sequence_header(size, bit_depth, layout, single, &effort);
+                    let mut sequence =
+                        sequence_header(size, bit_depth, layout, key_distance, &effort);
+                    let single = sequence.single_picture;
                     let parsed = SequenceHeader::parse(&write_sequence(&sequence)).unwrap();
                     assert_eq!(parsed, sequence);
                     if single {
@@ -1157,7 +1189,8 @@ mod tests {
             };
             let size = (16 + random.below(400), 16 + random.below(400));
             let effort = Effort::new(DEFAULT_SPEED, Kind::Video);
-            let mut sequence = sequence_header(size, 10, layout, random.below(2) > 0, &effort);
+            let key_distance = [None, Some(240)][random.below(2)];
+            let mut sequence = sequence_header(size, 10, layout, key_distance, &effort);
             let mut flag = || random.below(3) > 0;
             let has_kinds = [[flag(), flag()], [false, flag()]];
             sequence.filters = FilterTools {
