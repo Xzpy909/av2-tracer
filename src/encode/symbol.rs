@@ -1,6 +1,7 @@
-//! The arithmetic encoder, which writes everything inside tiles.
+//! The arithmetic encoder, which writes everything inside tiles, and a count of the bits that
+//! symbols take.
 
-use crate::symbol::{adapt, part_start, Symbols};
+use crate::symbol::{adapt, part_size, part_start, Symbols};
 
 /// Writes symbols whose probabilities adapt to the values written so far. `SymbolDecoder` reads
 /// them again.
@@ -93,6 +94,96 @@ impl Symbols for SymbolEncoder {
     }
 }
 
+/// Bits are counted in units of this.
+const PARTS: u32 = 1 << 10;
+
+/// The size of a symbol by its probability in units of 1/4096, in units of 1 / `PARTS` bits.
+static SIZES: [u16; 4097] = {
+    let mut sizes = [0; 4097];
+    let mut i = 1;
+    while i < 4097 {
+        sizes[i] = size_of_symbol(i as u32);
+        i += 1;
+    }
+    sizes[0] = sizes[1];
+    sizes
+};
+
+/// The base 2 logarithm of 4096 / `probability`.
+const fn size_of_symbol(probability: u32) -> u16 {
+    let log2 = probability.ilog2();
+    let mut size = (12 - log2) * PARTS;
+    // The rest is a number from 1 to 2. Each time it is squared, its logarithm gets another digit.
+    let mut rest = (probability as u64) << (31 - log2);
+    let mut digit = PARTS / 2;
+    while digit > 0 {
+        rest = (rest * rest) >> 31;
+        if rest >> 32 > 0 {
+            rest >>= 1;
+            size -= digit;
+        }
+        digit /= 2;
+    }
+    size as u16
+}
+
+/// The size of a symbol in units of 1 / `PARTS` bits.
+#[inline(always)]
+fn size_of<const N: usize>(cdf: &[u16; N], symbol: usize) -> u32 {
+    let end = if symbol > 0 { part_size(cdf, symbol - 1) } else { 4096 };
+    let start = if symbol < N - 2 { part_size(cdf, symbol) } else { 0 };
+    u32::from(SIZES[((end - start) & 0xfff) as usize])
+}
+
+/// How many bits a symbol takes.
+#[inline(always)]
+pub(super) fn bits_of<const N: usize>(cdf: &[u16; N], symbol: usize) -> f32 {
+    size_of(cdf, symbol) as f32 * (1.0 / PARTS as f32)
+}
+
+/// Counts how many bits symbols take.
+#[derive(Default)]
+pub(super) struct BitCounter {
+    total: u32,
+    /// Whether the probabilities adapt to the symbols, as if they were written.
+    pub adapts: bool,
+}
+
+impl BitCounter {
+    pub fn peek(&self) -> f32 {
+        self.total as f32 * (1.0 / PARTS as f32)
+    }
+
+    /// Starts again, and gives the number of bits so far.
+    pub fn take(&mut self) -> f32 {
+        std::mem::take(&mut self.total) as f32 * (1.0 / PARTS as f32)
+    }
+}
+
+impl Symbols for BitCounter {
+    #[inline(always)]
+    fn code<const N: usize>(&mut self, cdf: &mut [u16; N], known: usize) -> usize {
+        debug_assert!(known < N - 1, "{known} of {}", N - 1);
+        self.total += size_of(cdf, known);
+        if self.adapts {
+            adapt(cdf, known);
+        }
+        known
+    }
+
+    #[inline(always)]
+    fn code_bit(&mut self, known: bool) -> bool {
+        self.total += PARTS;
+        known
+    }
+
+    #[inline(always)]
+    fn code_bits(&mut self, count: u32, known: u32) -> u32 {
+        self.total += count * PARTS;
+        known & ((1 << count) - 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +217,12 @@ mod tests {
         let mut decoder = SymbolDecoder::new(&bytes, true);
         go_through(steps, row, flags, &mut decoder);
         assert!(!decoder.is_exhausted());
+
+        // The count is about right.
+        let mut counter = BitCounter { adapts: true, ..Default::default() };
+        go_through(steps, row, flags, &mut counter);
+        let (bits, size) = (counter.take(), 8.0 * bytes.len() as f32);
+        assert!((bits - size).abs() < 10.0 + 0.02 * size, "{bits} bits are {size}");
         bytes
     }
 
@@ -173,5 +270,11 @@ mod tests {
                 assert_eq!(used, count);
             }
         }
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!([SIZES[4096], SIZES[2048], SIZES[1024], SIZES[1]], [0, 1024, 2048, 12 * 1024]);
+        assert!((f32::from(SIZES[3000]) / 1024.0 - (4096f32 / 3000.0).log2()).abs() < 0.002);
     }
 }

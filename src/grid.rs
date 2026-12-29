@@ -69,6 +69,35 @@ impl<T: Copy> Grid<T> {
         &mut self.data[index..index + columns.len()]
     }
 
+    /// A copy of some rows.
+    pub fn part(&self, rows: Range<usize>) -> Self {
+        let data = self.data[rows.start * self.stride..rows.end * self.stride].to_vec();
+        Grid { data, stride: self.stride }
+    }
+
+    /// Copies some values from an array with the same number of columns.
+    pub fn copy_part(
+        &mut self,
+        row: usize,
+        other: &Self,
+        rows: Range<usize>,
+        columns: Range<usize>,
+    ) {
+        for (i, other_row) in rows.enumerate() {
+            let values = other.row(other_row, columns.clone());
+            self.row_mut(row + i, columns.clone()).copy_from_slice(values);
+        }
+    }
+
+    /// All values, row after row.
+    pub fn values(&self) -> std::slice::Iter<'_, T> {
+        self.data.iter()
+    }
+
+    pub fn values_mut(&mut self) -> std::slice::IterMut<'_, T> {
+        self.data.iter_mut()
+    }
+
     pub fn fill(&mut self, rows: Range<usize>, columns: Range<usize>, value: T) {
         for row in rows {
             self.row_mut(row, columns.clone()).fill(value);

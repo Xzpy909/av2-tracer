@@ -1,0 +1,141 @@
+//! How much time the encoder takes to make files small.
+
+/// The highest speed. The lowest one is 0.
+pub(super) const FASTEST: u8 = 9;
+
+/// The speed without a choice.
+pub(crate) const DEFAULT_SPEED: u8 = 2;
+
+/// What the search for the best way to encode a frame looks at. The more this is, the smaller the
+/// files are, and the longer it takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Effort {
+    /// Whether luma and color have their own blocks.
+    pub separate_chroma: bool,
+    /// Whether blocks can be split into three parts.
+    pub thirds: bool,
+    /// How many times as long as the short side of a block the other one can be.
+    pub max_ratio: usize,
+    /// The shortest side of luma blocks.
+    pub min_side: usize,
+    /// How well the amount of detail in a block has to fit its size. With 0, all sizes are tried.
+    pub strictness: f32,
+
+    /// How many directions each possible block tries at first, besides those of its parts.
+    pub directions: usize,
+    /// How many modes and types of transforms are looked at to correct these estimates. Without
+    /// any types, they are not corrected.
+    pub draft_modes: usize,
+    pub draft_types: usize,
+    /// How much lower than expected the estimates for blocks are.
+    pub margin: f32,
+
+    /// How much more than the best way a way to split a superblock may seem to cost, so that it is
+    /// tried too.
+    pub slack: f32,
+    /// How many modes of the draft are compared for each block, and how many of them are encoded.
+    pub candidates: usize,
+    pub modes: usize,
+    /// For how many modes other lines are tried.
+    pub lines: usize,
+    /// How many types of transforms each mode tries.
+    pub types: usize,
+    /// The highest number of the ways to split the transform that are tried.
+    pub transforms: usize,
+    /// How many sets of secondary transforms are tried, starting with the most likely one. With 0,
+    /// there are none.
+    pub secondary_sets: usize,
+    /// Whether levels depend on those before them in a way that makes errors smaller.
+    pub trellis: bool,
+
+    /// The same for blocks of the color planes.
+    pub chroma_strictness: f32,
+    pub chroma_slack: f32,
+    pub chroma_modes: usize,
+    /// Whether color can be predicted from luma with a filter.
+    pub chroma_filters: bool,
+
+    /// To choose the strengths of the directional filter, one of so many blocks is filtered.
+    pub cdef_blocks: usize,
+    pub sample_offsets: bool,
+    pub guided: bool,
+    pub restoration: bool,
+}
+
+impl Effort {
+    /// Images without any loss need other tools.
+    pub fn new(speed: u8, is_lossless: bool) -> Self {
+        let speed = usize::from(speed.min(FASTEST));
+        Effort {
+            // Without loss, it helps most of all to predict color from luma. Only blocks that have
+            // both can do this.
+            separate_chroma: !is_lossless,
+            thirds: speed < 2 && !is_lossless,
+            max_ratio: if speed < 5 { 4 } else { 2 },
+            min_side: if speed < 7 { 4 } else { 8 },
+            strictness: [3.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 6.0, 9.0, 9.0][speed],
+
+            directions: match is_lossless {
+                true => [56, 16, 4, 2, 2, 1, 1, 1, 0, 0][speed],
+                false => 4,
+            },
+            draft_modes: if speed < 2 { 2 } else { 1 },
+            draft_types: if speed < 5 { 1 } else { 0 },
+            margin: if speed < 2 { 0.13 } else { 0.09 },
+
+            slack: if speed == 0 { 2.0 } else { 0.0 },
+            candidates: [6, 4, 4, 2, 2, 2, 2, 1, 1, 1][speed],
+            modes: [4, 3, 3, 2, 2, 2, 1, 1, 1, 1][speed],
+            lines: match is_lossless {
+                true => 0,
+                false => [2, 2, 2, 1, 1, 1, 1, 0, 0, 0][speed],
+            },
+            types: [6, 6, 6, 4, 4, 4, 4, 3, 3, 3][speed],
+            transforms: if speed == 0 { 7 } else { 0 },
+            secondary_sets: [7, 7, 7, 3, 2, 2, 1, 1, 1, 0][speed],
+            trellis: speed < 9,
+
+            chroma_strictness: [1.5, 1.5, 1.5, 3.0, 3.0, 3.0, 3.0, 6.0, 6.0, 6.0][speed],
+            chroma_slack: if speed < 5 { 8.0 } else { 4.0 },
+            chroma_modes: [6, 6, 4, 2, 2, 2, 2, 2, 2, 1][speed],
+            chroma_filters: speed < 3,
+
+            cdef_blocks: [1, 2, 2, 4, 4, 8, 8, 8, 8, 8][speed],
+            sample_offsets: speed < 4,
+            guided: speed < 7,
+            restoration: speed < 8,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn higher_speeds_do_less() {
+        for is_lossless in [false, true] {
+            let efforts: Vec<Effort> =
+                (0..=FASTEST).map(|speed| Effort::new(speed, is_lossless)).collect();
+            for pair in efforts.windows(2) {
+                let [slow, fast] = [pair[0], pair[1]].map(|effort| {
+                    [
+                        effort.max_ratio,
+                        effort.directions,
+                        effort.draft_modes,
+                        effort.draft_types,
+                        effort.candidates,
+                        effort.modes,
+                        effort.lines,
+                        effort.types,
+                        effort.transforms,
+                        effort.secondary_sets,
+                        effort.chroma_modes,
+                    ]
+                });
+                assert!(slow.iter().zip(fast).all(|(&slow, fast)| slow >= fast), "{pair:?}");
+                assert_ne!(pair[0], pair[1]);
+            }
+        }
+    }
+}

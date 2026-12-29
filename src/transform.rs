@@ -131,6 +131,8 @@ pub(crate) struct Kernel {
     pub count: usize,
     /// The places of these values, in rows of the width of the transform.
     pub places: [u16; 48],
+    /// A number for each list of factors.
+    pub index: usize,
 }
 
 /// How many coefficients a transform can have at most before a second one.
@@ -216,7 +218,8 @@ impl Secondary {
             }
             *place = ((row << width_log2) + column) as u16;
         }
-        Kernel { factors, length, count: secondary_limit(size, self.kind), places }
+        let index = 3 * kernel + number;
+        Kernel { factors, length, count: secondary_limit(size, self.kind), places, index }
     }
 }
 

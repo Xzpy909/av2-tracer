@@ -107,7 +107,7 @@ impl<S: Coder> Tile<'_, S> {
 
     /// Predicts the samples of a luma transform from those around it. The place is relative to the
     /// start of the block, in units of four samples.
-    pub fn predict_luma(
+    fn predict_luma(
         &mut self,
         block: &Block,
         inner: (usize, usize),

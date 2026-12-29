@@ -18,16 +18,19 @@ pub const FORMATS: [&str; 6] = [
 ];
 
 /// An encoder that keeps the bit depth of its input.
-fn encoder(quantizer: u8, frame: &Frame) -> Encoder {
+fn encoder(quantizer: u8, speed: u8, frame: &Frame) -> Encoder {
     let mut settings = EncoderSettings::default();
-    settings.quantizer = quantizer;
+    (settings.quantizer, settings.speed) = (quantizer, speed);
     settings.bit_depth = Some(frame.bit_depth());
     Encoder::new(settings).unwrap()
 }
 
-/// Encodes the same frame once with each quantizer.
+/// Encodes the same frame once with each quantizer. Its last digit is also the speed.
 pub fn encode(frame: &Frame, quantizers: &[u8]) -> Vec<Packet> {
-    let encode = |&quantizer| encoder(quantizer, frame).encode(frame).unwrap();
+    let encode = |&quantizer: &u8| {
+        let speed = quantizer % 10;
+        encoder(quantizer, speed, frame).encode(frame).unwrap()
+    };
     quantizers.iter().flat_map(encode).collect()
 }
 
@@ -85,7 +88,7 @@ fn videos_stay_similar() {
     for name in FORMATS {
         let frames = decode(video(name)).unwrap();
         for (quantizer, limit) in [(1, 0.7), (50, 3.0), (120, 40.0)] {
-            let mut encoder = encoder(quantizer, &frames[0]);
+            let mut encoder = encoder(quantizer, 2, &frames[0]);
             let mut decoder = Decoder::new();
             for frame in frames.iter().take(2) {
                 let packets = encoder.encode(frame).unwrap();
@@ -109,7 +112,7 @@ fn tiles() {
     let source = &decode(video("intra.ivf")).unwrap()[0];
     for (width, height) in [(4097, 70), (4096, 2310)] {
         let frame = cut(source, width, height);
-        let packets = encode(&frame, &[120]);
+        let packets = encode(&frame, &[124]);
         let decoded = decode(&ivf(&frame, &packets)).unwrap();
         assert!(raw_samples(&decoded[0]) == raw_samples(&packets[0].frame));
     }
@@ -134,7 +137,7 @@ fn wrong_input() {
 
     let rgb = ColorInfo { matrix: 0, ..color };
     let frame = Frame::new(1, 1, 8, yuv, rgb, &[&[0_u8], &[0], &[0]]).unwrap();
-    assert!(self::encoder(100, &frame).encode(&frame).is_err());
+    assert!(self::encoder(100, 2, &frame).encode(&frame).is_err());
 }
 
 /// Without a setting, videos get 10 bits per sample.

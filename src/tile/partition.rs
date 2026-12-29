@@ -29,6 +29,27 @@ pub(crate) struct Parts {
     count: usize,
 }
 
+impl Part {
+    /// A part of a tree for luma alone, or for chroma alone.
+    pub fn for_draft((row, column): (usize, usize), size: BlockSize) -> Self {
+        Part {
+            row,
+            column,
+            size,
+            parent: None,
+            shares_chroma: false,
+            has_chroma: true,
+            chroma: (row, column, size),
+            can_be_intra_region: false,
+        }
+    }
+
+    /// Whether this is not a part of something larger.
+    pub fn is_root(&self) -> bool {
+        self.parent.is_none()
+    }
+}
+
 impl Parts {
     pub fn iter(&self) -> std::slice::Iter<'_, Part> {
         self.list[..self.count].iter()

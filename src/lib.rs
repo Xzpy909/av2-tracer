@@ -54,6 +54,7 @@ mod stream;
 mod stream_decoder;
 mod symbol;
 mod tables;
+mod threads;
 mod tile;
 mod transform;
 mod warp;

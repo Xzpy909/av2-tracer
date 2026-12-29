@@ -4,11 +4,14 @@ use super::av2::IMAGE;
 use super::from_rgb::{alpha_plane, exact_color, is_gray, stored_color, to_planes, PlaneFormat};
 use super::write::{write_file, NewItem, NewProperty};
 use super::{Image, Pixels};
-use crate::encode::{count_superblocks, encode_image, ImageFormat, ImageProgress};
+use crate::encode::{
+    check_speed, count_superblocks, encode_image, ImageFormat, ImageProgress, DEFAULT_SPEED,
+};
 use crate::error::EncodeError;
 use crate::frame::{Frame, Picture};
 use crate::grid::Grid;
 use crate::header::{ChromaLayout, ColorInfo, FrameSize, StreamInfo};
+use crate::threads::{default_threads, Threads};
 
 /// Settings for [`encode`].
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +38,9 @@ pub struct EncodeOptions {
     /// How many bits each sample has in the file: 8 or 10. By default there are as many as the image
     /// has, or 10 if it has more. With 10 instead of 8, less is lost by rounding.
     pub bit_depth: Option<u8>,
+    /// How fast to encode, from 0 to 9. With 0, files get as small as possible, and each step needs
+    /// less time and a bit more data for the same quality. The default is 2.
+    pub speed: u8,
     /// Exif data, such as the settings of the camera. It begins with the letters `II` or `MM`,
     /// like the data from [`read_exif`](super::read_exif).
     ///
@@ -42,6 +48,9 @@ pub struct EncodeOptions {
     pub exif: Option<Vec<u8>>,
     /// XMP data, which is XML text.
     pub xmp: Option<Vec<u8>>,
+    /// Largest number of threads to use, by default one per CPU core. Use 1 if the program already
+    /// encodes several files at once. The result does not depend on it.
+    pub threads: usize,
 }
 
 impl Default for EncodeOptions {
@@ -51,8 +60,10 @@ impl Default for EncodeOptions {
             lossless: false,
             layout: None,
             bit_depth: None,
+            speed: DEFAULT_SPEED,
             exif: None,
             xmp: None,
+            threads: default_threads(),
         }
     }
 }
@@ -123,6 +134,7 @@ fn check(image: &Image, options: &EncodeOptions) -> Result<(), EncodeError> {
     if options.quality > 100 {
         return Err(EncodeError::Invalid("the quality must be from 0 to 100"));
     }
+    check_speed(options.speed)?;
     if options.bit_depth.is_some_and(|bit_depth| ![8, 10].contains(&bit_depth)) {
         return Err(EncodeError::Invalid("a file must have 8 or 10 bits per sample"));
     }
@@ -165,10 +177,11 @@ fn encode_samples<T: Copy + PartialEq + Into<f32>>(
         ChromaLayout::Yuv420 if is_exact => ChromaLayout::Yuv444,
         layout => layout,
     };
+    let threads = Threads::new(options.threads);
     let encode_planes = |planes: Vec<Grid<u16>>, format: &PlaneFormat, quality: u8| {
         // The quality means the same if there are more bits in the file than in the image.
         let quantizer = (!is_exact).then(|| quantizer(quality, own_depth.min(bit_depth)));
-        encode_planes(image, planes, format, quantizer, progress)
+        encode_planes(image, planes, format, quantizer, options.speed, threads, progress)
     };
 
     let color = ColorInfo { full_range: true, ..ColorInfo::default() };
@@ -224,11 +237,13 @@ fn encode_planes(
     planes: Vec<Grid<u16>>,
     &PlaneFormat { layout, bit_depth, color }: &PlaneFormat,
     quantizer: Option<i32>,
+    speed: u8,
+    threads: Threads,
     progress: &ImageProgress,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let size = FrameSize::whole(image.width as usize, image.height as usize);
     let frame = Frame::from_picture(Picture { size, bit_depth, layout, color, planes });
-    encode_image(&frame, quantizer, progress)
+    encode_image(&frame, quantizer, speed, threads, progress)
 }
 
 /// Whether the file will have exactly the same pixels as the image.

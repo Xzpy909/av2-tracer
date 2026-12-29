@@ -9,6 +9,7 @@ mod modes;
 mod palette;
 mod partition;
 mod residual;
+mod saved;
 mod transforms;
 mod vectors;
 
@@ -25,15 +26,18 @@ use crate::motion::{MotionField, SavedMotion, SavedVectors};
 use crate::predict::{Layer, Mask, Prediction, Predictor, Rows, Scale, MASK_STRIDE, MAX_ROWS};
 use crate::symbol::{SymbolDecoder, Symbols};
 use candidates::{VectorBank, WarpBank};
-pub(crate) use coefficients::{diagonal_order, Order};
+pub(crate) use coefficients::{count_class, diagonal_order, Contexts, Order, NEXT_STATE};
 use compensation::{RefinedBlock, RefinedVectors};
-use filters::FilterBank;
-pub(crate) use filters::{count_units, FilterChoices, UnitFilter};
+pub(crate) use filters::{bits_of_coefficient, count_units, FilterBank, FilterChoices, UnitFilter};
 use inter::MotionTools;
-pub(crate) use modes::ChromaFromLuma;
+pub(crate) use modes::{
+    choose_chroma_mode, places_of_joint_modes, split_joint_mode, ChromaFromLuma,
+};
 pub(crate) use partition::Part;
 use partition::PartitionState;
+pub(crate) use saved::{Area, Border, SavedBlocks, SavedEdges};
 use std::ops::Range;
+pub(crate) use transforms::{long_types, TypeChoice};
 
 /// The largest block, in units of four samples.
 const MAX_BLOCK_UNITS: usize = 64;
@@ -104,6 +108,33 @@ impl Decoded {
             filters: FilterChoices::new(sequence, header, references),
             active,
             motion: Grid::new(rows / 2, columns / 2, SavedVectors::default()),
+        }
+    }
+
+    /// Takes over some rows and columns of another frame without references, whose rows start
+    /// somewhere else.
+    pub fn copy_part(
+        &mut self,
+        row: usize,
+        other: &Decoded,
+        rows: Range<usize>,
+        columns: Range<usize>,
+        layout: ChromaLayout,
+    ) {
+        self.blocks.copy_part(row, &other.blocks, rows.clone(), columns.clone());
+        self.chroma.copy_part(row, &other.chroma, rows.clone(), columns.clone());
+        let shift = |range: &Range<usize>, by: usize| range.start >> by..range.end >> by;
+        for (plane, (output, samples)) in self.planes.iter_mut().zip(&other.planes).enumerate() {
+            let (x, y) = if plane > 0 { layout.shifts() } else { (0, 0) };
+            let (row, rows, columns) = (row >> y, shift(&rows, y), shift(&columns, x));
+            let times_four = |range: &Range<usize>| 4 * range.start..4 * range.end;
+            output.copy_part(4 * row, samples, times_four(&rows), times_four(&columns));
+            if let Some(output) = self.transforms.get_mut(plane) {
+                output.copy_part(row, &other.transforms[plane], rows.clone(), columns.clone());
+            }
+            if let Some(output) = self.parts.get_mut(plane).filter(|parts| parts.stride() > 0) {
+                output.copy_part(row, &other.parts[plane], rows, columns);
+            }
         }
     }
 

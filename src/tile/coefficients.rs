@@ -638,6 +638,14 @@ pub(crate) struct Contexts {
     pub dc_sign: usize,
 }
 
+impl Contexts {
+    /// Those of a luma transform for a whole block without anything around it.
+    pub fn for_draft(size: TxSize) -> Self {
+        let size = (size.inner_square() + size.outer_square() + 1) >> 1;
+        Contexts { all_zero: ZeroContext { kind: 0, size, context: 0 }, dc_sign: 0 }
+    }
+}
+
 /// The context for whether a transform has no coefficients.
 pub(crate) struct ZeroContext {
     pub kind: usize,
