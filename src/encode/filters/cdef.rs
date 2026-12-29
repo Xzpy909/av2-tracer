@@ -80,6 +80,7 @@ impl FilterSearch<'_> {
             };
             for x in columns.clone().step_by(8).filter(is_used) {
                 let texture = Texture::new(&planes[0], x, y, depth_shift);
+                let factor = self.effort.cdef_blocks as f32 * self.visibility_at(0, (x, y));
                 for (plane, samples) in planes.iter().enumerate() {
                     if !can_filter(context, plane, (x, y)) {
                         continue;
@@ -103,8 +104,7 @@ impl FilterSearch<'_> {
                         };
                         let output = surroundings.filter(&settings);
                         let error = square_error(&output[..count], &source[..count]);
-                        *cost +=
-                            self.effort.cdef_blocks as f32 * error as f32 * self.weights[plane];
+                        *cost += factor * error as f32 * self.weights[plane];
                     }
                 }
             }

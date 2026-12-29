@@ -6,6 +6,15 @@ pub(super) const FASTEST: u8 = 9;
 /// The speed without a choice.
 pub(crate) const DEFAULT_SPEED: u8 = 2;
 
+/// What frames are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Video,
+    Picture,
+    /// A picture without any loss
+    ExactPicture,
+}
+
 /// What the search for the best way to encode a frame looks at. The more this is, the smaller the
 /// files are, and the longer it takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,9 +72,9 @@ pub(super) struct Effort {
 }
 
 impl Effort {
-    /// Images without any loss need other tools.
-    pub fn new(speed: u8, is_lossless: bool) -> Self {
+    pub fn new(speed: u8, kind: Kind) -> Self {
         let speed = usize::from(speed.min(FASTEST));
+        let is_lossless = kind == Kind::ExactPicture;
         Effort {
             // Without loss, it helps most of all to predict color from luma. Only blocks that have
             // both can do this.
@@ -101,8 +110,10 @@ impl Effort {
             chroma_filters: speed < 3,
 
             cdef_blocks: [1, 2, 2, 4, 4, 8, 8, 8, 8, 8][speed],
-            sample_offsets: speed < 4,
-            guided: speed < 7,
+            // These make squared errors smaller, which helps frames that are predicted from this
+            // one. But they do not make a picture look better for its size.
+            sample_offsets: speed < 4 && kind == Kind::Video,
+            guided: speed < 7 && kind == Kind::Video,
             restoration: speed < 8,
         }
     }
@@ -114,9 +125,9 @@ mod tests {
 
     #[test]
     fn higher_speeds_do_less() {
-        for is_lossless in [false, true] {
+        for kind in [Kind::Video, Kind::Picture, Kind::ExactPicture] {
             let efforts: Vec<Effort> =
-                (0..=FASTEST).map(|speed| Effort::new(speed, is_lossless)).collect();
+                (0..=FASTEST).map(|speed| Effort::new(speed, kind)).collect();
             for pair in efforts.windows(2) {
                 let [slow, fast] = [pair[0], pair[1]].map(|effort| {
                     [

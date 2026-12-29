@@ -6,6 +6,7 @@ mod offsets;
 mod restoration;
 
 use super::effort::Effort;
+use super::visibility::WEIGHT_SIZE;
 use crate::filter::restoration::stripes;
 use crate::filter::{deblocking, Area, Context};
 use crate::grid::Grid;
@@ -19,8 +20,10 @@ pub(super) struct FilterSearch<'a> {
     pub sequence: &'a SequenceHeader,
     /// The samples to encode, by plane.
     pub source: &'a [Grid<u16>],
-    /// How many bits a squared error is worth in each plane.
+    /// How many bits a squared error is worth in each plane, where the visibility is 1.
     pub weights: [f32; 3],
+    /// How much errors count in each square of 8x8 luma samples.
+    pub visibility: &'a Grid<f32>,
     pub effort: &'a Effort,
     pub threads: Threads,
 }
@@ -32,8 +35,8 @@ impl FilterSearch<'_> {
         // The usual strength comes from the quantizer. Others help so little that the filters after
         // this one make up for it.
         let has_chroma = planes.len() > 1;
-        header.filters.deblocking =
-            [Some(0), Some(0), has_chroma.then_some(0), has_chroma.then_some(0)];
+        let usual = has_chroma.then_some(0);
+        header.filters.deblocking = [Some(0), Some(0), usual, usual];
         deblocking::filter(&Context::new(self.sequence, header, decoded), &mut planes);
 
         let deblocked = planes.clone();
@@ -54,6 +57,14 @@ impl FilterSearch<'_> {
             self.add_corrections(&mut planes[0], corrections);
         }
         decoded.planes = planes;
+    }
+
+    /// How much errors count at a place in a plane.
+    #[inline]
+    fn visibility_at(&self, plane: usize, (x, y): (usize, usize)) -> f32 {
+        let (shift_x, shift_y) =
+            if plane > 0 { self.sequence.info.layout.shifts() } else { (0, 0) };
+        self.visibility[((y << shift_y) / WEIGHT_SIZE, (x << shift_x) / WEIGHT_SIZE)]
     }
 
     /// Calls a function for all stripes that restoration and the guided detail filter work on, with

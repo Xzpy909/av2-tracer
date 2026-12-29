@@ -38,11 +38,13 @@ struct Samples<const N: usize> {
     changes: [[i16; BATCH]; N],
     errors: [i16; BATCH],
     count: usize,
+    /// The sum of the weights of groups of four samples.
+    weight: f32,
 }
 
 impl<const N: usize> Default for Samples<N> {
     fn default() -> Self {
-        Samples { changes: [[0; BATCH]; N], errors: [0; BATCH], count: 0 }
+        Samples { changes: [[0; BATCH]; N], errors: [0; BATCH], count: 0, weight: 0.0 }
     }
 }
 
@@ -67,7 +69,8 @@ impl<const N: usize> Default for Sums<N> {
 impl<const N: usize> Sums<N> {
     /// Takes four samples of a row, and counts them as soon as there are enough others.
     #[inline(always)]
-    fn add_later(&mut self, row: &Samples<N>, start: usize, waiting: &mut Samples<N>) {
+    fn add_later(&mut self, row: &Samples<N>, start: usize, weight: f32, waiting: &mut Samples<N>) {
+        waiting.weight += weight;
         let count = waiting.count;
         let copy = |from: &[i16; BATCH], to: &mut [i16; BATCH]| {
             to[count..count + 4].copy_from_slice(&from[start..start + 4]);
@@ -82,17 +85,19 @@ impl<const N: usize> Sums<N> {
 
     /// Counts the samples that wait for it.
     fn add_all(&mut self, waiting: &mut Samples<N>) {
-        let Samples { changes, errors, count } = waiting;
+        let Samples { changes, errors, count, weight } = waiting;
         changes.iter_mut().for_each(|changes| changes[*count..].fill(0));
         errors[*count..].fill(0);
-        *count = 0;
+        // Samples next to each other have similar weights.
+        let factor = f64::from(*weight) / (*count / 4).max(1) as f64;
+        (*count, *weight) = (0, 0.0);
         for i in 0..N {
             for j in i..N {
-                self.products[i][j] += f64::from(dot(&changes[i], &changes[j]));
+                self.products[i][j] += factor * f64::from(dot(&changes[i], &changes[j]));
             }
-            self.targets[i] += f64::from(dot(&changes[i], errors));
+            self.targets[i] += factor * f64::from(dot(&changes[i], errors));
         }
-        self.error += f64::from(dot(errors, errors));
+        self.error += factor * f64::from(dot(errors, errors));
     }
 
     fn add(&mut self, other: &Self) {
@@ -356,7 +361,8 @@ impl FilterSearch<'_> {
                     for (j, &class) in numbers[i / 4][..width / 4].iter().enumerate() {
                         let class = usize::from(map[usize::from(class)]);
                         let (sums, waiting) = &mut classes[class];
-                        sums.add_later(&row, 4 * j, waiting);
+                        let weight = self.visibility_at(0, (area.x.start + 4 * j, y));
+                        sums.add_later(&row, 4 * j, weight, waiting);
                     }
                 }
                 let mut sums = [Sums::default(), Sums::default()];
@@ -399,7 +405,8 @@ impl FilterSearch<'_> {
             changes_from_luma(luma, place, width, others);
             self.find_errors(plane, samples, y, &area.x, None, &mut row.errors);
             for start in (0..width).step_by(4) {
-                sums.add_later(&row, start, &mut waiting);
+                let weight = self.visibility_at(plane, (area.x.start + start, y));
+                sums.add_later(&row, start, weight, &mut waiting);
             }
         }
         sums.add_all(&mut waiting);
@@ -479,7 +486,14 @@ impl FilterSearch<'_> {
                     let mut errors = [0; BATCH];
                     let error = |y| {
                         self.find_errors(0, samples, y, &part.area.x, None, &mut errors);
-                        f64::from(dot(&errors, &errors))
+                        let squares = errors[..part.area.x.len()].chunks(8).enumerate();
+                        let squares = squares.map(|(i, errors)| {
+                            let sum: i32 =
+                                errors.iter().map(|&e| i32::from(e) * i32::from(e)).sum();
+                            let weight = self.visibility_at(0, (part.area.x.start + 8 * i, y));
+                            f64::from(weight * sum as f32)
+                        });
+                        squares.sum::<f64>()
                     };
                     part.area.y.clone().map(error).sum::<f64>() * weight
                 })

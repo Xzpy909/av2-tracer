@@ -31,7 +31,7 @@ use compensation::{RefinedBlock, RefinedVectors};
 pub(crate) use filters::{bits_of_coefficient, count_units, FilterBank, FilterChoices, UnitFilter};
 use inter::MotionTools;
 pub(crate) use modes::{
-    choose_chroma_mode, places_of_joint_modes, split_joint_mode, ChromaFromLuma,
+    choose_chroma_mode, places_of_joint_modes, segment_difference, split_joint_mode, ChromaFromLuma,
 };
 pub(crate) use partition::Part;
 use partition::PartitionState;

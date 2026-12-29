@@ -1,6 +1,6 @@
 //! Chooses how the differences between a block and its prediction are transformed.
 
-use super::estimate::{cost_of_coefficients, energy, LOG_FACTOR};
+use super::estimate::{cost_of_coefficients, cost_of_visible, energy, visible_energy};
 use super::levels::Task;
 use super::lossless::undo_sums;
 use super::{secondary, Search};
@@ -125,54 +125,77 @@ pub fn choose_luma(tile: &mut Tile<Search>, block: &Block, place: (usize, usize)
     let types = Types::new(tile, block, size);
     let has_states = tile.header.quantization.trellis;
     let search = &mut tile.symbols;
-    search.shrink(size, 0);
+    let lost = search.shrink(size, 0);
     let count = search.effort.types;
     let output = Some(&mut tile.coefficients[0]);
-    let cost = choose_type(search, &types, size, &contexts, zero_bits, has_states, count, output);
+    let costs = choose_type(search, &types, size, &contexts, zero_bits, has_states, count, output);
+    search.error_cost += lost + costs.errors;
     if cfg!(debug_assertions) {
-        let errors = error_of_levels(tile, block, size);
-        tile.symbols.expect_bits(cost, errors);
+        search.expect_bits(costs);
     }
 }
 
-/// Computes what the errors of the coefficients that were chosen for luma are worth, to check the
-/// search.
-fn error_of_levels(tile: &mut Tile<Search>, block: &Block, size: TxSize) -> f32 {
-    let coded = size.coded();
-    let area = coded.width() * coded.height();
-    let mode = tile.mode_for_transforms(block, size);
-    let search = &mut tile.symbols;
-    let scale = search.scales[0];
-    let output = &tile.coefficients[0];
-    let energy = energy(&search.shrunk[..area]);
-    if output.count == 0 {
-        return energy * scale.weight;
+/// What the best levels of a transform cost.
+#[derive(Clone, Copy)]
+pub struct Costs {
+    /// The sum of the bits and of what the errors are worth.
+    pub all: f32,
+    /// Only what the errors are worth.
+    pub errors: f32,
+}
+
+/// How much people see of the sum of the squares of some coefficients.
+fn visible_share(coefficients: &[f32], matrix: Option<&[f32]>) -> f32 {
+    let energy = energy(coefficients);
+    match matrix {
+        Some(_) if energy > 0.0 => visible_energy(coefficients, matrix) / energy,
+        _ => 1.0,
     }
-    let coefficients = &mut search.coefficients[0];
-    transform(size, output.kind, &search.shrunk[..], &mut coefficients[..], &mut search.buffers);
-    let has_states = tile.header.quantization.trellis && output.kind.class() == TxClass::TwoD;
-    let unit = if has_states { 0.5 } else { 1.0 } / scale.inverse_step;
-    let mut lost = 0.0;
-    let mut exact = [0.0; 1024];
-    exact[..area].copy_from_slice(&coefficients[..area]);
-    if let Some((set, number)) = output.secondary {
-        let kernel = Secondary { mode, set, number, kind: output.kind }.kernel(size);
-        let mut values = [0.0; secondary::MAX_COUNT];
-        lost = (energy - secondary::apply(&kernel, &exact, &mut values)).max(0.0);
-        secondary::apply_exactly(&kernel, &exact[..area], &mut values);
-        exact.fill(0.0);
-        let order = Order::new(coded, TxClass::TwoD);
-        for (i, &value) in values[..kernel.count].iter().enumerate() {
-            exact[order.position(i)] = value;
+}
+
+/// What gets lost if the first coefficients of a transform go through a secondary one.
+struct Loss {
+    /// The sum of the squares of the first coefficients.
+    inside: f32,
+    /// What people see of this sum, and of that for all other coefficients. These are always lost.
+    visible_inside: f32,
+    visible_outside: f32,
+}
+
+impl Loss {
+    fn new(coefficients: &[f32], matrix: Option<&[f32]>, size: TxSize) -> Self {
+        let width = size.coded().width();
+        let side = secondary_side(size);
+        let (mut inside, mut visible_inside) = (0.0, 0.0);
+        for (i, row) in coefficients.chunks_exact(width).take(side).enumerate() {
+            inside += energy(&row[..side]);
+            let matrix = matrix.map(|matrix| &matrix[i * width..][..side]);
+            visible_inside += visible_energy(&row[..side], matrix);
+        }
+        let visible_outside = (visible_energy(coefficients, matrix) - visible_inside).max(0.0);
+        Loss { inside, visible_inside, visible_outside }
+    }
+
+    /// What people see of what is lost of the first coefficients, if `kept` is the sum of the
+    /// squares after the secondary transform.
+    fn visible(&self, kept: f32) -> f32 {
+        match self.inside > 0.0 {
+            true => (1.0 - kept / self.inside).clamp(0.0, 1.0) * self.visible_inside,
+            false => 0.0,
         }
     }
-    let errors = exact[..area].iter().zip(&output.values);
-    let errors = errors.map(|(&exact, &value)| (exact - value as f32 * unit).powi(2));
-    (lost + errors.sum::<f32>()) * scale.weight
+}
+
+/// Secondary transforms are for so many coefficients on each side.
+fn secondary_side(size: TxSize) -> usize {
+    match size.width().min(size.height()) >= 8 {
+        true => 8,
+        false => 4,
+    }
 }
 
 /// Finds the best type and levels for a luma transform of the differences in `shrunk`. This looks
-/// closely at up to `count` types. Gives the cost.
+/// closely at up to `count` types.
 #[allow(clippy::too_many_arguments)]
 pub fn choose_type(
     search: &mut Search,
@@ -183,7 +206,7 @@ pub fn choose_type(
     has_states: bool,
     count: usize,
     mut output: Option<&mut Coefficients>,
-) -> f32 {
+) -> Costs {
     let coded = size.coded();
     let area = coded.width() * coded.height();
     let scale = search.scales[0];
@@ -193,34 +216,50 @@ pub fn choose_type(
         output.kind = TxType::DctDct;
         output.secondary = None;
     }
-    let mut best = energy * scale.weight + zero_bits[0];
+    let mut best = Costs { all: super::TOO_MUCH, errors: 0.0 };
+    let mut share = 1.0;
 
     // Ranks the types first.
     const NO_CHOICE: Choice = Choice { number: 0, secondary: None, bits: 0.0, estimate: 0.0 };
     let mut choices = [NO_CHOICE; 8 + 2 * 21];
     let mut choice_count = 0;
     let is_large = size.width().min(size.height()) >= 8;
-    let factor = LOG_FACTOR * scale.inverse_step;
+    let factor = scale.log_factor;
     for (number, &(kind, bits)) in types.list[..types.count].iter().enumerate() {
         let coefficients = &mut search.coefficients[number];
         transform(size, kind, &search.shrunk[..], &mut coefficients[..], &mut search.buffers);
-        let estimate = cost_of_coefficients(&coefficients[..area], factor);
+        let matrix = search.matrix(0, size, kind);
+        let coefficients = &search.coefficients[number];
+        if number == 0 {
+            // This one is a cosine transform, which knows best what people see.
+            share = visible_share(&coefficients[..area], matrix);
+            best.errors = share * energy * scale.weight;
+            best.all = best.errors + zero_bits[0];
+        }
+        let own_factor = if matrix.is_none() { factor * share.sqrt() } else { factor };
+        let estimate = cost_of_visible(&coefficients[..area], matrix, own_factor);
         choices[choice_count] = Choice { number, secondary: None, bits, estimate: estimate + bits };
         choice_count += 1;
         let Some(secondary) = &types.secondary else { continue };
         if !matches!(kind, TxType::DctDct | TxType::AdstAdst) {
             continue;
         }
-        // What is outside the first coefficients is always lost.
-        let side = if is_large { 8 } else { 4 };
-        let mut inside = 0.0;
-        let mut inside_estimate = 0.0;
-        for row in coefficients.chunks_exact(coded.width()).take(side) {
-            inside += row[..side].iter().map(|value| value * value).sum::<f32>();
-            inside_estimate += cost_of_coefficients(&row[..side], factor);
+        let loss = Loss::new(&coefficients[..area], matrix, size);
+        let (side, width) = (secondary_side(size), coded.width());
+        let rows = coefficients.chunks_exact(width).take(side).enumerate();
+        let inside = rows.map(|(i, row)| {
+            let matrix = matrix.map(|matrix| &matrix[i * width..][..side]);
+            cost_of_visible(&row[..side], matrix, factor)
+        });
+        let outside = (loss.visible_outside * scale.weight).max(estimate - inside.sum::<f32>());
+        // How the matrix scales the coefficients of the secondary transform
+        let mut factors = [1.0; secondary::MAX_COUNT];
+        if let Some(matrix) = matrix {
+            let order = Order::new(coded, TxClass::TwoD);
+            for (i, factor) in factors.iter_mut().enumerate().take(area) {
+                *factor = matrix[order.position(i)];
+            }
         }
-        let outside = (energy - inside).max(0.0) * scale.weight;
-        let outside = outside.max(estimate - inside_estimate);
         let sets = if is_large && kind == TxType::AdstAdst {
             &secondary.sine_sets[..]
         } else {
@@ -233,9 +272,10 @@ pub fn choose_type(
                 let kernel = Secondary { mode, set, number: number_of_kernel, kind }.kernel(size);
                 let mut output = [0.0; secondary::MAX_COUNT];
                 let kept = secondary::apply(&kernel, &coefficients[..], &mut output);
-                let lost = (inside - kept).max(0.0) * scale.weight;
+                let lost = loss.visible(kept) * scale.weight;
+                let factors = matrix.map(|_| &factors[..kernel.count]);
                 let estimate =
-                    cost_of_coefficients(&output[..kernel.count], factor) + lost + outside;
+                    cost_of_visible(&output[..kernel.count], factors, factor) + lost + outside;
                 let secondary = Some((set, number_of_kernel));
                 choices[choice_count] =
                     Choice { number, secondary, bits, estimate: estimate + bits };
@@ -246,8 +286,10 @@ pub fn choose_type(
     let count = count.min(choice_count);
     choices[..choice_count].sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
     for choice in &choices[..count] {
-        let task = TypeTask { types, choice, size, contexts, zero_bits, has_states, energy };
-        best = best.min(choose_levels(search, &task, best, output.as_deref_mut()));
+        let task = TypeTask { types, choice, size, contexts, zero_bits, has_states, share };
+        if let Some(better) = choose_levels(search, &task, best.all, output.as_deref_mut()) {
+            best = better;
+        }
     }
     best
 }
@@ -260,19 +302,19 @@ struct TypeTask<'a> {
     contexts: &'a Contexts,
     zero_bits: [f32; 2],
     has_states: bool,
-    /// The sum of the squares of all differences.
-    energy: f32,
+    /// How much of the squared differences people see.
+    share: f32,
 }
 
-/// Finds the best levels for a type of transform. Gives the cost, and puts the levels into the
-/// output if it is lower than `limit`.
+/// Finds the best levels for a type of transform, if they cost less than `limit`, and puts them into
+/// the output.
 fn choose_levels(
     search: &mut Search,
     task: &TypeTask,
     limit: f32,
     output: Option<&mut Coefficients>,
-) -> f32 {
-    let &TypeTask { types, choice, size, contexts, zero_bits, has_states, energy } = task;
+) -> Option<Costs> {
+    let &TypeTask { types, choice, size, contexts, zero_bits, has_states, share } = task;
     let coded = size.coded();
     let area = coded.width() * coded.height();
     let scale = search.scales[0];
@@ -280,22 +322,37 @@ fn choose_levels(
     let mut extra = [super::TOO_MUCH, choice.bits, choice.bits];
     let mut count_limit = 0;
     let mut lost = 0.0;
+    let matrix = search.matrix(0, size, kind);
+    let share = if matrix.is_some() { 1.0 } else { share };
     let scaled = &mut search.scaled[..area];
     let coefficients = &search.coefficients[choice.number][..area];
     if let Some((set, number)) = choice.secondary {
         let mode = types.secondary.as_ref().map_or(Mode::Dc, |secondary| secondary.mode);
         let kernel = Secondary { mode, set, number, kind }.kernel(size);
         let mut output = [0.0; secondary::MAX_COUNT];
-        lost = (energy - secondary::apply(&kernel, coefficients, &mut output)).max(0.0);
+        let loss = Loss::new(coefficients, matrix, size);
+        let kept = secondary::apply(&kernel, coefficients, &mut output);
+        lost = (loss.visible_outside + loss.visible(kept)) * scale.weight;
         secondary::apply_exactly(&kernel, coefficients, &mut output);
         let order = Order::new(coded, TxClass::TwoD);
         scaled.fill(0.0);
         for (i, &value) in output[..kernel.count].iter().enumerate() {
-            scaled[order.position(i)] = value * scale.inverse_step;
+            let position = order.position(i);
+            let factor = matrix.map_or(1.0, |matrix| matrix[position]);
+            scaled[position] = value * factor * scale.inverse_step;
         }
     } else {
-        for (scaled, &value) in scaled.iter_mut().zip(coefficients) {
-            *scaled = value * scale.inverse_step;
+        match matrix {
+            Some(matrix) => {
+                for ((scaled, &value), factor) in scaled.iter_mut().zip(coefficients).zip(matrix) {
+                    *scaled = value * factor * scale.inverse_step;
+                }
+            }
+            None => {
+                for (scaled, &value) in scaled.iter_mut().zip(coefficients) {
+                    *scaled = value * scale.inverse_step;
+                }
+            }
         }
         if kind == TxType::DctDct {
             extra[0] = 0.0;
@@ -313,22 +370,40 @@ fn choose_levels(
         class: kind.class(),
         plane: 0,
         has_states: has_states && kind.class() == TxClass::TwoD,
-        weight: scale.step_weight,
+        weight: scale.step_weight * share,
         size_context: contexts.all_zero.size,
         sign_context: contexts.dc_sign,
         extra,
         limit: count_limit,
     };
     let costs = search.costs.as_ref().expect("the costs are known");
-    let Some(levels) = search.chooser.choose(&task, &costs.0) else { return super::TOO_MUCH };
-    let cost = levels.cost + zero_bits[1] + lost * scale.weight;
-    if let Some(output) = output.filter(|_| cost < limit) {
+    let levels = search.chooser.choose(&task, &costs.0)?;
+    let all = levels.cost + zero_bits[1] + lost;
+    if all >= limit {
+        return None;
+    }
+    let mut errors = 0.0;
+    if let Some(output) = output {
         output.count = levels.count;
         output.kind = kind;
         output.secondary = choice.secondary;
         search.chooser.read(&task, &levels, &mut output.values);
+        errors = lost + cost_of_errors(&task, &output.values);
     }
-    cost
+    Some(Costs { all, errors })
+}
+
+/// What the errors of levels are worth.
+fn cost_of_errors(task: &Task, levels: &[i32]) -> f32 {
+    let unit = if task.has_states { 0.5 } else { 1.0 };
+    let mut sums = [0.0f32; 4];
+    for (values, levels) in task.coefficients.chunks_exact(4).zip(levels.chunks_exact(4)) {
+        for i in 0..4 {
+            let error = values[i] - levels[i] as f32 * unit;
+            sums[i] += error * error;
+        }
+    }
+    sums.iter().sum::<f32>() * task.weight
 }
 
 /// The number of ways to mix the color planes, with none.
@@ -376,8 +451,7 @@ fn choose_plane(
     let area = coded.width() * coded.height();
     let weight = search.scales[plane].step_weight;
     let coefficients = &search.coefficients[list][..area];
-    let energy = energy(coefficients);
-    let nothing = energy * weight + zero_bits[0];
+    let nothing = energy(coefficients) * weight;
     let task = Task {
         coefficients,
         coded,
@@ -392,17 +466,21 @@ fn choose_plane(
     };
     let costs = search.costs.as_ref().expect("the costs are known");
     let choice = search.chooser.choose(&task, &costs.0);
-    let choice = choice.filter(|choice| choice.cost + zero_bits[1] < nothing);
+    let choice = choice.filter(|choice| choice.cost + zero_bits[1] < nothing + zero_bits[0]);
     let count = choice.map_or(0, |choice| choice.count);
     if let Some(output) = output {
         output.count = count;
         output.kind = facts.kind;
         output.secondary = None;
-        if let Some(choice) = &choice {
-            search.chooser.read(&task, choice, &mut output.values);
-        }
+        search.error_cost += match &choice {
+            Some(choice) => {
+                search.chooser.read(&task, choice, &mut output.values);
+                cost_of_errors(&task, &output.values)
+            }
+            None => nothing,
+        };
     }
-    (count, choice.map_or(nothing, |choice| choice.cost + zero_bits[1]))
+    (count, choice.map_or(nothing + zero_bits[0], |choice| choice.cost + zero_bits[1]))
 }
 
 /// Chooses how to mix both color planes, and their levels. Their coefficients are in the first two
@@ -417,13 +495,15 @@ fn choose_planes(
     let mut rotation = 0;
     if let Some(bits) = &facts.rotations {
         let mut lowest = super::TOO_MUCH;
+        let scale = search.scales[1];
+        let factor = scale.log_factor / scale.inverse_step;
         for (i, bits) in bits.iter().enumerate() {
             let first = if i > 0 { 2 } else { 0 };
             if i > 0 {
                 rotate(search, area, i);
             }
             let lists = search.coefficients[first..first + 2].iter();
-            let costs = lists.map(|values| cost_of_coefficients(&values[..area], LOG_FACTOR));
+            let costs = lists.map(|values| cost_of_coefficients(&values[..area], factor));
             let estimate = costs.sum::<f32>() + bits;
             if estimate < lowest {
                 (rotation, lowest) = (i, estimate);
@@ -438,6 +518,7 @@ fn choose_planes(
         let bits = facts.rotations.map_or(0.0, |bits| bits[rotation]);
         let extra = [super::TOO_MUCH, bits, bits];
         let output = output_u.as_deref_mut();
+        let error_cost = search.error_cost;
         let (count, cost_u) =
             choose_plane(search, facts, (1, 2), facts.zero_bits[0], extra, output);
         if count > 0 {
@@ -445,6 +526,7 @@ fn choose_planes(
             let (_, cost_v) = choose_plane(search, facts, (2, 3), zero_bits, [0.0; 3], output_v);
             return (rotation, cost_u + cost_v);
         }
+        search.error_cost = error_cost;
     }
     let bits = facts.rotations.map_or(0.0, |bits| bits[0]);
     let extra = [0.0, bits, bits];
@@ -478,17 +560,23 @@ fn transform_chroma(
 ) {
     subtract(tile, plane, place, size);
     let search = &mut tile.symbols;
-    search.shrink(size, plane);
+    let lost = search.shrink(size, plane);
+    search.error_cost += lost;
     let output = &mut search.coefficients[list][..];
     transform(size, kind, &search.shrunk[..], output, &mut search.buffers);
-    scale_chroma(search, plane, size, list);
+    scale_chroma(search, plane, size, kind, list);
 }
 
 /// Changes the unit of coefficients to the step.
-fn scale_chroma(search: &mut Search, plane: usize, size: TxSize, list: usize) {
+fn scale_chroma(search: &mut Search, plane: usize, size: TxSize, kind: TxType, list: usize) {
     let area = size.coded().width() * size.coded().height();
     let factor = search.scales[plane].inverse_step;
-    search.coefficients[list][..area].iter_mut().for_each(|value| *value *= factor);
+    let matrix = search.matrix(plane, size, kind);
+    let values = search.coefficients[list][..area].iter_mut();
+    match matrix {
+        Some(matrix) => values.zip(matrix).for_each(|(value, own)| *value *= own * factor),
+        None => values.for_each(|value| *value *= factor),
+    }
 }
 
 /// The bits for each way to mix the color planes.
@@ -512,7 +600,7 @@ pub fn cost_of_chroma(tile: &mut Tile<Search>, size: TxSize) -> f32 {
         rotations: None,
     };
     for plane in 1..3 {
-        scale_chroma(&mut tile.symbols, plane, size, plane - 1);
+        scale_chroma(&mut tile.symbols, plane, size, TxType::DctDct, plane - 1);
     }
     choose_planes(&mut tile.symbols, &facts, [None, None]).1
 }

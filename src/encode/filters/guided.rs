@@ -14,7 +14,7 @@ const STRENGTHS: usize = 4;
 const SCALES: usize = 4;
 
 /// How many samples get each correction before it is scaled, and the sum of their errors.
-type Sums = [(i32, i32); 256];
+type Sums = [(f32, f32); 256];
 
 /// The sums for all strengths.
 type AllSums = [Sums; STRENGTHS];
@@ -41,7 +41,7 @@ impl FilterSearch<'_> {
 
         let filters: [Guided; STRENGTHS] = std::array::from_fn(|strength| guided(strength, 1).1);
         let mut sums: Grid<AllSums> =
-            Grid::new(unit_rows, unit_columns, [[(0, 0); 256]; STRENGTHS]);
+            Grid::new(unit_rows, unit_columns, [[(0.0, 0.0); 256]; STRENGTHS]);
         let context = Context::new(self.sequence, header, decoded);
         let measure = |source: &Stripe, unit, part: &Area| {
             // Half of the parts are enough to choose.
@@ -132,14 +132,15 @@ impl FilterSearch<'_> {
 
     /// Adds up the errors in a part of the frame.
     fn count_corrections(&self, luma: &Grid<u16>, part: &Area, corrections: &Corrections) -> Sums {
-        let mut sums = [(0, 0); 256];
+        let mut sums = [(0.0, 0.0); 256];
         for (y, corrections) in part.y.clone().zip(corrections) {
             let source = self.source[0].row(y, part.x.clone());
             let samples = source.iter().zip(luma.row(y, part.x.clone()));
-            for ((&source, &sample), &correction) in samples.zip(corrections) {
-                let sum: &mut (i32, i32) = &mut sums[usize::from(correction as u8)];
-                sum.0 += 1;
-                sum.1 += i32::from(source as i16 - sample as i16);
+            for (i, ((&source, &sample), &correction)) in samples.zip(corrections).enumerate() {
+                let weight = self.visibility_at(0, (part.x.start + i, y));
+                let sum: &mut (f32, f32) = &mut sums[usize::from(correction as u8)];
+                sum.0 += weight;
+                sum.1 += weight * f32::from(source as i16 - sample as i16);
             }
         }
         sums
@@ -148,9 +149,9 @@ impl FilterSearch<'_> {
 
 /// How much the squared error changes with a scale of the corrections.
 fn change_of_error(filter: &Guided, scale: i16, sums: &Sums) -> f32 {
-    let change = |(i, &(count, errors)): (usize, &(i32, i32))| {
+    let change = |(i, &(count, errors)): (usize, &(f32, f32))| {
         let correction = f32::from(filter.scaled(i as u8 as i8, scale));
-        correction * (correction * count as f32 - 2.0 * errors as f32)
+        correction * (correction * count - 2.0 * errors)
     };
     sums.iter().enumerate().map(change).sum()
 }

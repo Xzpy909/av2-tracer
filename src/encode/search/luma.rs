@@ -3,7 +3,7 @@
 use super::comparison::Comparison;
 use super::costs::LUMA_MODES;
 use super::directions::FIRST_DIRECTION;
-use super::estimate::{cost_of_coefficients, LOG_FACTOR};
+use super::estimate::cost_of_visible;
 use super::{lossless, try_block, Search, TOO_MUCH};
 use crate::block::{BlockInfo, TxSize, TxType};
 use crate::encode::plan::Modes;
@@ -174,6 +174,7 @@ fn estimate_luma(tile: &mut Tile<Search>, block: &Block, size: TxSize) -> f32 {
     let output = &mut search.coefficients[0];
     transform(size, TxType::DctDct, &search.shrunk[..], &mut output[..], &mut search.buffers);
     let area = size.coded().width() * size.coded().height();
-    let factor = LOG_FACTOR * search.scales[0].inverse_step;
-    lost + cost_of_coefficients(&search.coefficients[0][..area], factor)
+    let factor = search.scales[0].log_factor;
+    let matrix = search.matrix(0, size, TxType::DctDct);
+    lost + cost_of_visible(&search.coefficients[0][..area], matrix, factor)
 }

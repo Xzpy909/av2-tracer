@@ -55,7 +55,7 @@ pub(crate) fn round_shift_even(value: i32, shift: u32) -> i32 {
 }
 
 /// Where the matrix for a transform of up to 32x32 samples starts.
-fn matrix_offset(size: TxSize) -> usize {
+pub(crate) fn matrix_offset(size: TxSize) -> usize {
     match (size.width(), size.height()) {
         (4, 4) => 0,
         (8, 8) => 16,
@@ -74,6 +74,11 @@ fn matrix_offset(size: TxSize) -> usize {
         (4, _) => 3344,
         _ => 3472,
     }
+}
+
+/// The matrices of the specification for a level, for transforms of all sizes.
+pub(crate) fn all_matrices(level: u8, is_chroma: bool) -> &'static [u8] {
+    &MATRICES[usize::from(level)][usize::from(is_chroma)]
 }
 
 /// The matrix of the specification for a level.

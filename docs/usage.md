@@ -66,7 +66,9 @@ let file = avif::encode(&image, &options)?;
 ```
 
 For other colors and for more than 8 bits, fill in the fields of `Image` yourself. The options also
-have XMP, the size of the color planes, and the number of bits to store.
+have XMP, the size of the color planes, and the number of bits to store. With 10 bits, most photos are
+5 to 10 % smaller at the same quality, even if the image has only 8. This needs a decoder that does not
+round the samples down before it turns them into RGB. This library and libavif do it right.
 
 With a quality of 100, decoders get exactly the same pixels, and the same transparency. The file has
 planes for green, blue and red then. If the image has more than 10 bits, or if the options ask for

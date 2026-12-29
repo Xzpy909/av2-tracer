@@ -6,7 +6,7 @@
 use super::blocks::{Blocks, DetailCheck};
 use super::comparison::Comparison;
 use super::costs::TOO_MUCH;
-use super::estimate::{cost_of_coefficients, LOG_FACTOR};
+use super::estimate::cost_of_visible;
 use super::transforms::cost_of_chroma;
 use super::{try_block, Search};
 use crate::block::{BlockSize, Mode, Partition, TxSize, TxType};
@@ -153,8 +153,9 @@ impl Estimator {
             rest += search.shrink(size, plane);
             let output = &mut search.coefficients[plane - 1][..];
             transform(size, TxType::DctDct, &search.shrunk[..], output, &mut search.buffers);
-            let factor = LOG_FACTOR * search.scales[plane].inverse_step;
-            estimate += cost_of_coefficients(&output[..area], factor);
+            let factor = search.scales[plane].log_factor;
+            let matrix = search.segments.matrix(search.segment, plane, size);
+            estimate += cost_of_visible(&output[..area], matrix, factor);
         }
         (estimate, rest)
     }
@@ -318,6 +319,8 @@ fn ends_early(tile: &Tile<Search>, part: &Part) -> bool {
 fn estimate_block(tile: &mut Tile<Search>, part: &Part, corners: Around) -> [f32; 2] {
     let mut block = tile.new_block(part, Tree::Chroma);
     block.lossless = tile.header.quantization.all_lossless;
+    let segment = tile.output.blocks[(part.row, part.column)].segment;
+    tile.symbols.start_block((part.row, part.column), part.size, segment);
     let Some(chroma) = block.chroma else { return [0.0; 2] };
     let (shift_x, shift_y) = tile.layout.shifts();
     let frame = &tile.header.size;

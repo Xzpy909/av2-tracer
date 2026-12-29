@@ -23,7 +23,7 @@ pub(crate) use inter::InterHeader;
 pub(crate) use multi::MultiFrameHeader;
 pub(crate) use quant::{max_index, Quantization, MATRIX_NONE};
 pub(crate) use references::{can_scale, distance, Order, Slot, Slots, StoredFrame, MAX_REFERENCES};
-pub(crate) use segmentation::{Segment, Segmentation};
+pub(crate) use segmentation::{Segment, SegmentFeatures, Segmentation};
 pub(crate) use sequence::{
     CandidateOrder, Choice, Cropping, FilterTools, FrameFields, IntraTools, Layers, MotionTools,
     OpticalFlow, PartitionTools, SequenceHeader, TransformTools,

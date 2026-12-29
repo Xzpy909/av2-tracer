@@ -58,13 +58,15 @@ offers:
 - All directions and smooth modes, farther lines, and color that is predicted from luma
 - All kinds of transforms with up to 64x64 samples, secondary transforms, and levels that depend on
   those before them
-- All filters: deblocking, CDEF, CCSO, the guided detail filter, and loop restoration with Wiener
-  filters
+- More bits for smooth and dark areas, where people see errors best, and fewer for texture. The same
+  goes for coarse structures and fine details, which have different steps between their levels
+  (quantizer matrices, only for pictures)
+- Deblocking, CDEF, and loop restoration with Wiener filters. Videos also have CCSO and the guided
+  detail filter, which improve the PSNR, but do not make pictures look better.
 - [Speed levels](encoder-benchmarks.md) and threads
 
 It does not have palettes and intra block copy, which would make screenshots and drawings a lot
-smaller. All parts of a picture have the same quantizer, although people see errors in smooth areas
-better than in texture.
+smaller.
 
 The reference decoder gets exactly the frames that the encoder expects from its videos, in all layouts,
 with all speeds and many sizes, and libavif reads its images with everything in them.

@@ -58,8 +58,8 @@ threads, and all programs.
 
 ## Speed and size
 
-**Encoder:** Photos with the same PSNR are 3 to 10 % smaller than those from AVM, the reference encoder,
-and take 1 to 4 % of its time. With the same SSIMULACRA2 score, they have about the same size.
+**Encoder:** Photos are 11 to 13 % smaller than those from AVM, the reference encoder, with the same
+SSIMULACRA2 score, which measures how different pictures look to people. They take 4 to 5 % of its time.
 [All measurements of the encoder](docs/encoder-benchmarks.md)
 
 ## Development
