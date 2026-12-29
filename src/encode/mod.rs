@@ -1,6 +1,7 @@
 //! Encodes frames: takes them one after the other, and gives packets.
 
 mod bits;
+mod copies;
 mod effort;
 mod filters;
 mod headers;
@@ -8,6 +9,7 @@ mod logarithm;
 mod plan;
 mod progress;
 mod quality;
+mod repeats;
 mod rows;
 mod search;
 mod symbol;
@@ -19,20 +21,22 @@ use crate::error::EncodeError;
 use crate::frame::{check_bit_depth, Frame, Picture};
 use crate::grid::Grid;
 use crate::header::{
-    max_index, ChromaLayout, ColorInfo, FrameHeader, FrameSize, Quantization, SequenceHeader,
-    StreamInfo,
+    max_index, BlockCopy, ChromaLayout, ColorInfo, FrameHeader, FrameSize, Quantization,
+    SequenceHeader, StreamInfo,
 };
 use crate::matrices::OwnMatrices;
 use crate::motion::MotionField;
 use crate::obu::ObuKind;
 use crate::threads::{default_threads, Threads};
-use crate::tile::{Decoded, FilterChoices, FrameContext, Tile};
+use crate::tile::{Decoded, FilterChoices, FrameContext, Place, Tile};
 use bits::write_obu;
+use copies::Finished;
 pub(crate) use effort::DEFAULT_SPEED;
 use effort::{Effort, Kind, FASTEST};
 use filters::FilterSearch;
 use plan::{Plan, Writer};
 use quality::{choose_index, FrameQuality, Segments, BIT_PRICE};
+use repeats::Repeats;
 use rows::Rows;
 use std::ops::Range;
 use visibility::{fine_texture, Masking, WEIGHT_SIZE};
@@ -264,15 +268,22 @@ struct KeyFrame {
     sequence: SequenceHeader,
 }
 
+/// The quantizer index for a quantizer in the scale for 8 bits. With more bits, samples are larger,
+/// and so are the steps for the same quantizer.
+fn index_of(quantizer: i32, bit_depth: u8) -> usize {
+    let max = max_index(bit_depth) as i32;
+    (quantizer + max - 255).clamp(1, max) as usize
+}
+
 /// Chooses how much errors count in each part of a frame, and the usual steps between the levels of
-/// coefficients. The quantizer is in the scale for 8 bits. With more bits, samples are larger, and so
-/// are the steps for the same quantizer.
+/// coefficients. The quantizer is in the scale for 8 bits.
 fn choose_quality(
     source: &[Grid<u16>],
     size: (usize, usize),
     sequence: &SequenceHeader,
     is_rgb: bool,
     quantizer: Option<i32>,
+    repeats: Option<&Repeats>,
     threads: Threads,
 ) -> (Grid<f32>, Quantization) {
     let Some(quantizer) = quantizer else {
@@ -281,11 +292,19 @@ fn choose_quality(
         return (weights, Quantization::default());
     };
     let (is_picture, bit_depth) = (sequence.single_picture, sequence.info.bit_depth);
-    let masking = if is_picture { Masking::PHOTO } else { Masking::VIDEO };
+    let masking = match (repeats, is_picture) {
+        (Some(_), _) => Masking::TEXT,
+        (_, true) => Masking::PHOTO,
+        (_, false) => Masking::VIDEO,
+    };
     let mut weights = visibility::weights(&source[0], size, bit_depth, masking, threads);
-    let texture = is_picture.then(|| fine_texture(&source[0], &weights, size, bit_depth));
-    let max = max_index(bit_depth) as i32;
-    let usual = (quantizer + max - 255).clamp(1, max) as usize;
+    let usual = index_of(quantizer, bit_depth);
+    if let Some(repeats) = repeats {
+        let step = quality::step_size(usual, 0, bit_depth);
+        repeats.raise_weights(&source[0], size, bit_depth, step, &mut weights, threads);
+    }
+    let texture = (is_picture && repeats.is_none())
+        .then(|| fine_texture(&source[0], &weights, size, bit_depth));
     let index = choose_index(usual, &mut weights, bit_depth);
     (weights, quality::quantization(sequence, is_rgb, index, usual, texture))
 }
@@ -331,16 +350,47 @@ fn encode_key_frame(
     let size = (frame.width(), frame.height());
     let source = fill_up(frame, &FrameSize::whole(size.0, size.1));
     let is_rgb = frame.color().matrix == 0;
+    let bit_depth = sequence.info.bit_depth;
+    let step = match quantizer {
+        Some(quantizer) => quality::step_size(index_of(quantizer, bit_depth), 0, bit_depth),
+        None => 1.0,
+    };
+    let luma_bits = match frame.color().matrix {
+        // Only the other planes need more bits.
+        ColorInfo::EXACT_DIFFERENCES => bit_depth - 2,
+        _ => bit_depth,
+    };
+    // Small color planes do not have copies, so they need blocks of their own.
+    let layout = frame.layout();
+    let can_have_copies =
+        sequence.partition.separate_chroma || layout.planes() == 1 || layout.shifts() == (0, 0);
+    let repeats = (sequence.single_picture && can_have_copies)
+        .then(|| Repeats::find(&source[0], size, luma_bits, step, threads))
+        .flatten();
     let (weights, quantization) =
-        choose_quality(&source, size, sequence, is_rgb, quantizer, threads);
-    let mut header = headers::key_frame_header(sequence, order, size, quantization)?;
+        choose_quality(&source, size, sequence, is_rgb, quantizer, repeats.as_ref(), threads);
+    let mut sequence = sequence.clone();
+    if repeats.is_some() {
+        sequence.transform.skip_coding = true;
+        sequence.transform.intra_identity = true;
+        // Copies take all planes if these are divided into the same blocks. Palettes and other sharp
+        // shapes also have the same borders in all of them.
+        sequence.partition.separate_chroma &= layout != ChromaLayout::Yuv444;
+    }
+    let mut header = headers::key_frame_header(&sequence, order, size, quantization)?;
+    if repeats.is_some() {
+        header.screen_content = true;
+        header.whole_vectors = true;
+        let choice_bits = sequence.motion.block_vector_bits;
+        header.block_copy = Some(BlockCopy { choice_bits, whole_samples: true });
+    }
     let segments = Segments::new(&header.quantization, &weights, sequence.info.bit_depth);
     header.segmentation = segments.header();
     let quality = FrameQuality { weights, segments };
-    let mut decoded = Decoded::new(sequence, &header, &[]);
-    let (rough, details) = roughen(&source, sequence, &header, &quality, threads);
+    let mut decoded = Decoded::new(&sequence, &header, &[]);
+    let (rough, details) = roughen(&source, &sequence, &header, &quality, threads);
     let rows = Rows {
-        sequence,
+        sequence: &sequence,
         header: &header,
         source: &source,
         rough: &rough,
@@ -348,10 +398,14 @@ fn encode_key_frame(
         quality: &quality,
         effort,
         progress,
+        copies: repeats.as_ref().map(|repeats| {
+            let units = header.superblock_size / 4;
+            let (rows, columns) = (header.size.rows, header.size.columns);
+            (repeats, Finished::new(rows.div_ceil(units), columns.div_ceil(units)))
+        }),
     };
     let plans = rows.plan(&mut decoded, threads);
 
-    let mut sequence = sequence.clone();
     if !header.quantization.all_lossless {
         let usual = quality.segments.usual_steps;
         let weights = usual.map(|step| 1.0 / (BIT_PRICE * step * step));
@@ -400,6 +454,7 @@ fn frame_context<'a>(
     cdfs: &'a Cdfs,
     own_matrices: &'a OwnMatrices,
     motion_field: &'a MotionField,
+    place: Place,
 ) -> FrameContext<'a> {
     FrameContext {
         sequence,
@@ -410,6 +465,7 @@ fn frame_context<'a>(
         scales: Vec::new(),
         motion_field,
         known_segments: None,
+        place,
     }
 }
 
@@ -422,7 +478,12 @@ fn write_tiles(
 ) -> Vec<Vec<u8>> {
     let cdfs = Cdfs::new(header.quantization.base_index, sequence.transform.reduced_partitions);
     let (own_matrices, motion_field) = (OwnMatrices::default(), MotionField::default());
-    let context = frame_context(sequence, header, &cdfs, &own_matrices, &motion_field);
+    let place = Place { first_row: 0, rows: header.size.rows };
+    let context = frame_context(sequence, header, &cdfs, &own_matrices, &motion_field, place);
+    if header.block_copy.is_some() {
+        // Blocks look for vectors in others that may not be there yet.
+        decoded.forget_blocks();
+    }
     let choices = FilterChoices::new(sequence, header, &[]);
     let choices = std::mem::replace(&mut decoded.filters, choices);
     let write = |((rows, columns), plan)| {
@@ -509,6 +570,38 @@ pub(crate) mod tests {
         Frame::new(width, height, bit_depth, layout, ColorInfo::default(), &planes).unwrap()
     }
 
+    /// Lines of text on areas with plain colors, like on a screen. There are only a few letters. One
+    /// part is noisy.
+    fn screen_frame(width: usize, height: usize, bit_depth: u8, layout: ChromaLayout) -> Frame {
+        let mut random = Random::new(5);
+        let letters: [[bool; 35]; 4] = [(); 4].map(|_| [(); 35].map(|_| random.below(5) < 2));
+        let words: Vec<usize> = (0..64).map(|_| random.below(5)).collect();
+        let max = (1 << bit_depth) - 1;
+        let planes: Vec<Vec<u16>> = (0..layout.planes())
+            .map(|plane| {
+                let (shift_x, shift_y) = if plane > 0 { layout.shifts() } else { (0, 0) };
+                let (width, height) = ((width + shift_x) >> shift_x, (height + shift_y) >> shift_y);
+                let mut sample = |i: usize| {
+                    let (x, y) = ((i % width) << shift_x, (i / width) << shift_y);
+                    let (line, column) = (y / 9, x / 6);
+                    let letter = letters.get(words[(line * 11 + column) % words.len()]);
+                    let is_dark =
+                        |letter: &[bool; 35]| x % 6 < 5 && y % 9 < 7 && letter[y % 9 * 5 + x % 6];
+                    let value = match (letter.is_some_and(is_dark), line / 5 % 2) {
+                        _ if x / 40 == 3 && y / 40 == 1 => max / 2 + random.below(max / 8),
+                        (true, _) => max / 10,
+                        (false, 0) => max * (9 - plane) / 10,
+                        (false, _) => max * (4 + 2 * plane) / 10,
+                    };
+                    value as u16
+                };
+                (0..width * height).map(&mut sample).collect()
+            })
+            .collect();
+        let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
+        Frame::new(width, height, bit_depth, layout, ColorInfo::default(), &planes).unwrap()
+    }
+
     fn assert_same(a: &Frame, b: &Frame, name: &str) {
         assert_eq!((a.width(), a.height()), (b.width(), b.height()), "{name}");
         assert_eq!((a.bit_depth(), a.layout()), (b.bit_depth(), b.layout()), "{name}");
@@ -542,8 +635,9 @@ pub(crate) mod tests {
         packet
     }
 
-    /// The same for a single picture. Without a quantizer, nothing gets lost.
-    fn check_picture(frame: &Frame, quantizer: Option<i32>, speed: u8) {
+    /// The same for a single picture. Without a quantizer, nothing gets lost. Gives the number of
+    /// bytes.
+    fn check_picture(frame: &Frame, quantizer: Option<i32>, speed: u8) -> usize {
         let (progress, threads) = (ImageProgress::default(), Threads::new(2));
         let (picture, data) = encode_picture(frame, quantizer, speed, threads, &progress).unwrap();
         let mut decoder = Decoder::new();
@@ -554,6 +648,25 @@ pub(crate) mod tests {
         assert_same(&picture.output, &decoded[0], &name);
         if quantizer.is_none() {
             assert_same(frame, &decoded[0], &name);
+        }
+        data.len()
+    }
+
+    /// Text with palettes and copies
+    #[test]
+    fn screens() {
+        for (layout, bit_depth) in ALL_LAYOUTS.into_iter().zip([10, 8, 10, 8]) {
+            let frame = screen_frame(190, 130, bit_depth, layout);
+            for (quantizer, speed) in
+                [(None, 0), (None, 2), (None, 9), (Some(60), 1), (Some(160), 6)]
+            {
+                let size = check_picture(&frame, quantizer, speed);
+                // Small color planes do not have copies.
+                if matches!(layout, ChromaLayout::Monochrome | ChromaLayout::Yuv444) {
+                    let limit = 190 * 130 * layout.planes() / 6;
+                    assert!(size < limit, "{size} bytes, {layout:?}, {quantizer:?}, {speed}");
+                }
+            }
         }
     }
 

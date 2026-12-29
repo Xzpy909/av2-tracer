@@ -109,7 +109,7 @@ impl BlockSize {
     pub const B4X32: Self = BlockSize(25);
 
     /// Finds the size with these base two logarithms of the width and height, if it exists.
-    fn from_log2(width: usize, height: usize) -> Option<Self> {
+    pub fn from_log2(width: usize, height: usize) -> Option<Self> {
         let size = (width as u8, height as u8);
         BLOCK_SIZES.iter().position(|&known| known == size).map(|i| BlockSize(i as u8))
     }

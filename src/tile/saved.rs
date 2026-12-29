@@ -1,7 +1,7 @@
 //! Remembers parts of a tile, so that the encoder can try several ways to encode a block.
 
 use super::{Block, Coder, Decoded, Edge, Tile, Tree};
-use crate::block::{BlockInfo, BlockSize, ChromaInfo};
+use crate::block::{BlockInfo, BlockMotion, BlockSize, ChromaInfo};
 use crate::cdf::Cdfs;
 use crate::grid::Grid;
 use std::ops::Range;
@@ -54,6 +54,8 @@ pub(crate) struct SavedEdges {
     above: SavedEdge,
     left: SavedEdge,
     units: [[u128; UNITS]; 3],
+    /// The palettes above and on the left.
+    palettes: [[[u16; 8]; UNITS]; 2],
 }
 
 /// Everything about the blocks in an area.
@@ -76,6 +78,8 @@ pub(crate) struct Border {
     /// The last lines of samples in each plane.
     samples: Vec<Grid<u16>>,
     blocks: Vec<BlockInfo>,
+    /// The motion of these blocks. This is empty if none can have it.
+    motions: Vec<BlockMotion>,
     chroma: Vec<ChromaInfo>,
 }
 
@@ -84,7 +88,7 @@ const BORDER_LINES: usize = 8;
 
 impl Border {
     /// The border of a frame like this.
-    pub fn new(frame: &Decoded) -> Self {
+    pub fn new(frame: &Decoded, has_motion: bool) -> Self {
         let columns = frame.blocks.stride();
         let samples = frame.planes.iter().map(|plane| Grid::new(BORDER_LINES, plane.stride(), 0));
         Border {
@@ -94,6 +98,7 @@ impl Border {
             palettes: vec![[0; 8]; columns],
             samples: samples.collect(),
             blocks: vec![BlockInfo::default(); columns],
+            motions: vec![BlockMotion::default(); if has_motion { columns } else { 0 }],
             chroma: vec![ChromaInfo::default(); columns],
         }
     }
@@ -114,6 +119,9 @@ impl<S: Coder> Tile<'_, S> {
         border.palettes[range.clone()].copy_from_slice(&self.palettes_above[range.clone()]);
         let blocks = self.output.blocks.row(row - 1, range.clone());
         border.blocks[range.clone()].copy_from_slice(blocks);
+        for (info, motion) in blocks.iter().zip(border.motions.iter_mut().skip(range.start)) {
+            *motion = self.output.motions[info.motion as usize];
+        }
         let chroma = self.output.chroma.row(row - 1, range.clone());
         border.chroma[range].copy_from_slice(chroma);
         for (plane, samples) in border.samples.iter_mut().enumerate() {
@@ -136,6 +144,12 @@ impl<S: Coder> Tile<'_, S> {
         self.palettes_above[range.clone()].copy_from_slice(&border.palettes[range.clone()]);
         let blocks = self.output.blocks.row_mut(row - 1, range.clone());
         blocks.copy_from_slice(&border.blocks[range.clone()]);
+        for (info, motion) in blocks.iter_mut().zip(border.motions.iter().skip(range.start)) {
+            if info.has_motion() {
+                info.motion = self.output.motions.len() as u32;
+                self.output.motions.push(*motion);
+            }
+        }
         let chroma = self.output.chroma.row_mut(row - 1, range.clone());
         chroma.copy_from_slice(&border.chroma[range]);
         for (plane, samples) in border.samples.iter().enumerate() {
@@ -205,9 +219,17 @@ impl<S: Coder> Tile<'_, S> {
             saved.units[plane][..rows.len()]
                 .copy_from_slice(&self.decoded_units[plane].rows[y + 1..][..rows.len()]);
         }
+        if self.header.screen_content && area.tree != Tree::Chroma {
+            let (above, left) = (
+                &self.palettes_above[area.columns.clone()],
+                &self.palettes_left[area.rows.clone()],
+            );
+            saved.palettes[0][..above.len()].copy_from_slice(above);
+            saved.palettes[1][..left.len()].copy_from_slice(left);
+        }
     }
 
-    /// Goes back to what `save_edges` has remembered.
+    /// Goes back to what `save_edges` has remembered, and forgets the blocks in the area.
     pub fn restore_edges(&mut self, area: &Area, saved: &SavedEdges) {
         let restore = |edge: &mut Edge, saved: &SavedEdge, range: &Range<usize>| {
             for (sizes, saved) in edge.sizes.iter_mut().zip(&saved.sizes) {
@@ -228,6 +250,19 @@ impl<S: Coder> Tile<'_, S> {
             let (_, y) = self.place_in_superblock(plane, (columns.start, rows.start));
             self.decoded_units[plane].rows[y + 1..][..rows.len()]
                 .copy_from_slice(&saved.units[plane][..rows.len()]);
+        }
+        if area.tree == Tree::Chroma {
+            return;
+        }
+        if self.header.screen_content {
+            let (rows, columns) = (area.rows.clone(), area.columns.clone());
+            self.palettes_above[columns.clone()]
+                .copy_from_slice(&saved.palettes[0][..columns.len()]);
+            self.palettes_left[rows.clone()].copy_from_slice(&saved.palettes[1][..rows.len()]);
+        }
+        if self.header.block_copy.is_some() {
+            // Blocks look for vectors in others that may not be there yet.
+            self.output.blocks.fill(area.rows.clone(), area.columns.clone(), BlockInfo::default());
         }
     }
 

@@ -12,5 +12,7 @@
 - Photos from the encoder need about a third less data than at first, with the same quality
 - The encoder spends more bits where people see errors best, such as smooth areas, and fewer on texture.
   Photos that look the same are smaller now.
+- Screenshots and drawings need about a third of the data, because the encoder has palettes and copies
+  letters and other shapes that repeat. Without loss, they are less than half as large.
 - Faster decoding of videos with the guided detail filter, and a bit faster of all others
 - All programs have `--version`

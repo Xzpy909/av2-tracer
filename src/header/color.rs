@@ -54,6 +54,10 @@ impl ColorInfo {
 
     /// Usual colors for HDR images: BT.2020 with PQ, and the full range of values.
     pub const HDR: ColorInfo = ColorInfo { primaries: 9, transfer: 16, matrix: 9, ..Self::SRGB };
+
+    /// The matrix coefficients for luma and differences that lose nothing (YCgCo-Re). All samples
+    /// have two bits more than red, green and blue.
+    pub(crate) const EXACT_DIFFERENCES: u8 = 16;
 }
 
 impl Default for ColorInfo {

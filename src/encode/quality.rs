@@ -18,7 +18,7 @@ const DOUBLE: i32 = 12;
 
 /// The step between the levels of coefficients in the scale of samples, for a quantizer index and a
 /// change that some planes have.
-fn step_size(index: usize, change: i32, bit_depth: u8) -> f32 {
+pub(super) fn step_size(index: usize, change: i32, bit_depth: u8) -> f32 {
     quantizer_step(index, change, max_index(bit_depth)) as f32 / 64.0
 }
 

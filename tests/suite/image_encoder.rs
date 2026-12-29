@@ -33,6 +33,32 @@ pub fn noise(width: u32, height: u32, channels: u32, bit_depth: u32) -> Image {
     Image { bit_depth, pixels, ..Image::srgb(width, height, channels, Vec::new()) }
 }
 
+/// Lines of text in several colors on two plain ones, like in a screenshot. There are only a few
+/// letters.
+pub fn text(width: u32, height: u32, channels: u32) -> Image {
+    const LETTERS: [u32; 5] = [0x3a31_8fe1, 0x1e8c_7a2f, 0x7c21_0843, 0x46a5_294a, 0];
+    let pixel = |i: u32| {
+        let (x, y) = (i % width, i / width);
+        let (line, column) = (y / 9, x / 6);
+        let letter = LETTERS[((line * line + 3 * column + column / 7) % 5) as usize];
+        let is_text = y % 9 < 6 && x % 6 < 5 && letter >> (y % 9 * 5 + x % 6) & 1 == 1;
+        let [red, green, blue] = match (is_text, line / 4 % 2) {
+            (false, 0) => [250, 250, 245],
+            (false, _) => [40, 44, 52],
+            (true, 0) => [[20, 20, 20], [200, 30, 40], [30, 60, 200]][(column / 9 % 3) as usize],
+            (true, _) => [[220, 220, 210], [230, 190, 60]][(column / 11 % 2) as usize],
+        };
+        let alpha = if x < width / 4 { 0 } else { 255 };
+        match channels {
+            1 => vec![green],
+            2 => vec![green, alpha],
+            3 => vec![red, green, blue],
+            _ => vec![red, green, blue, alpha],
+        }
+    };
+    Image::srgb(width, height, channels, (0..width * height).flat_map(pixel).collect())
+}
+
 fn options(quality: u8) -> EncodeOptions {
     let mut options = EncodeOptions::default();
     options.quality = quality;
@@ -163,6 +189,26 @@ fn lossless_in_all_formats() {
                 check_lossless(&image, &lossless(), &format!("{name}, {bit_depth} bits"));
             }
         }
+    }
+}
+
+/// Text needs less than a bit for each pixel. Without any loss, 10 bits make the files smaller.
+#[test]
+fn screenshots() {
+    for channels in 1..=4 {
+        let image = text(300, 200, channels);
+        let file = avif::encode(&image, &options(80)).unwrap();
+        let errors = errors(&file, &image);
+        let squares: u32 = errors.iter().map(|&error| u32::from(error).pow(2)).sum();
+        assert!(squares < 2 * errors.len() as u32, "{squares}, {channels} channels");
+        let sizes = [None, Some(10)].map(|bit_depth| {
+            let mut options = lossless();
+            options.bit_depth = bit_depth;
+            check_lossless(&image, &options, &format!("{channels} channels")).len()
+        });
+        let is_small = file.len().max(sizes[0]) < 300 * 200 / 8;
+        let is_better = channels < 3 || sizes[1] < sizes[0] * 9 / 10;
+        assert!(is_small && is_better, "{} and {sizes:?}, {channels} channels", file.len());
     }
 }
 

@@ -4,11 +4,13 @@
 //! with a row while another one is still busy with the row before. Each row is a small frame of its
 //! own, and the lower end of the row above is copied into it.
 
+use super::copies::Finished;
 use super::effort::Effort;
 use super::plan::Plan;
 use super::progress::ImageProgress;
 use super::quality::FrameQuality;
-use super::search::Search;
+use super::repeats::Repeats;
+use super::search::{Search, Sources};
 use super::{frame_context, tile_areas, NO_ERRORS};
 use crate::cdf::Cdfs;
 use crate::grid::Grid;
@@ -16,7 +18,7 @@ use crate::header::{FrameHeader, FrameSize, SequenceHeader};
 use crate::matrices::OwnMatrices;
 use crate::motion::MotionField;
 use crate::threads::{lock, Shared, Threads};
-use crate::tile::{Border, Decoded, Tile};
+use crate::tile::{Border, Decoded, Place, Tile};
 use std::ops::Range;
 use std::sync::Mutex;
 
@@ -35,10 +37,14 @@ pub(super) struct Rows<'a> {
     pub quality: &'a FrameQuality,
     pub effort: &'a Effort,
     pub progress: &'a ImageProgress,
+    /// If blocks can be copied from others.
+    pub copies: Option<(&'a Repeats, Finished)>,
 }
 
 /// A row of superblocks in a tile.
 struct Row<'a> {
+    /// The first row of the tile, in units of four luma samples.
+    tile_start: usize,
     /// The rows from here to the end of the tile, in units of four luma samples.
     rows: Range<usize>,
     columns: Range<usize>,
@@ -65,16 +71,23 @@ impl Rows<'_> {
         let units = self.header.superblock_size / 4;
         let areas: Vec<(Range<usize>, Range<usize>)> = tile_areas(self.header).collect();
         let count = |rows: &Range<usize>| rows.len().div_ceil(units);
-        let new_borders =
-            |rows| (0..count(rows)).map(|_| Shared::new(Border::new(decoded))).collect();
+        let has_motion = self.copies.is_some();
+        let new_borders = |rows| {
+            (0..count(rows)).map(|_| Shared::new(Border::new(decoded, has_motion))).collect()
+        };
         let borders: Vec<Vec<Shared<Border>>> =
             areas.iter().map(|(rows, _)| new_borders(rows)).collect();
         let mut rows = Vec::new();
         for ((area, columns), borders) in areas.iter().zip(&borders) {
             for (i, border) in borders.iter().enumerate() {
                 let above = i.checked_sub(1).map(|above| &borders[above]);
-                let rows_left = area.start + i * units..area.end;
-                rows.push(Row { rows: rows_left, columns: columns.clone(), above, border });
+                rows.push(Row {
+                    tile_start: area.start,
+                    rows: area.start + i * units..area.end,
+                    columns: columns.clone(),
+                    above,
+                    border,
+                });
             }
         }
         let decoded = Mutex::new(decoded);
@@ -106,7 +119,9 @@ impl Rows<'_> {
             }
         };
         let (own_matrices, motion_field) = (OwnMatrices::default(), MotionField::default());
-        let context = frame_context(self.sequence, &header, &cdfs, &own_matrices, &motion_field);
+        let place = Place { first_row: first, rows: self.header.size.rows };
+        let context =
+            frame_context(self.sequence, &header, &cdfs, &own_matrices, &motion_field, place);
         let layout = self.sequence.info.layout;
         let part_of_plane = |(i, plane): (usize, &Grid<u16>)| {
             let shift = if i > 0 { layout.shifts().1 } else { 0 };
@@ -122,8 +137,13 @@ impl Rows<'_> {
         let weights = self.quality.weights.part(frame.start / 2..frame.end / 2);
         let [source, rough] = &parts;
         let segments = &self.quality.segments;
-        let search =
+        let mut search =
             Search::new(source, rough, &details, &weights, segments, self.effort, self.progress);
+        search.sources = self.copies.as_ref().map(|(repeats, finished)| Sources {
+            finished,
+            repeats,
+            rows: row.tile_start..row.rows.end,
+        });
         let mut output = Decoded::new(self.sequence, &header, &[]);
         let rows = 0..row.rows.end.min(frame.end) - first;
         let mut tile = Tile::new(&context, &mut output, rows, row.columns.clone(), search);
@@ -144,6 +164,17 @@ impl Rows<'_> {
                 });
             }
             tile.decode_superblock(top, superblock(number).start, true).expect(NO_ERRORS);
+            if let Some((_, finished)) = &self.copies {
+                let start = superblock(number).start;
+                let columns = 4 * start..4 * (start + units);
+                let has_color =
+                    !self.sequence.partition.separate_chroma && layout.shifts() == (0, 0);
+                let planes = &tile.output.planes[..if has_color { layout.planes() } else { 1 }];
+                let lines = planes.iter().flat_map(|plane| {
+                    (4 * top..4 * (top + units)).flat_map(|y| plane.row(y, columns.clone()))
+                });
+                finished.add((row.rows.start / units, start / units), lines.copied().collect());
+            }
             row.border.change(|border| {
                 tile.save_border(top + units, superblock(number), border);
                 border.finished = number + 1;

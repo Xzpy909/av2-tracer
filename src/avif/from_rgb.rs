@@ -31,11 +31,17 @@ pub(super) fn stored_color(color: &ColorInfo) -> ColorInfo {
     ColorInfo { primaries: color.primaries, transfer: color.transfer, matrix, ..ColorInfo::SRGB }
 }
 
-/// The colors to store an image with if nothing may get lost. Then the planes are green, blue and
-/// red, unless there is only gray, which is the same as luma.
-pub(super) fn exact_color(color: &ColorInfo, is_gray: bool) -> ColorInfo {
-    let matrix = if is_gray { ColorInfo::SRGB.matrix } else { 0 };
-    ColorInfo { matrix, ..stored_color(color) }
+/// The colors to store an image with if nothing may get lost.
+pub(super) fn exact_color(image: &Image, bit_depth: u8, is_gray: bool) -> ColorInfo {
+    let matrix = match is_gray {
+        // Gray is the same as luma.
+        true => ColorInfo::SRGB.matrix,
+        // Differences between the colors need two more bits than the colors.
+        false if image.bit_depth + 2 == bit_depth.into() => ColorInfo::EXACT_DIFFERENCES,
+        // The planes are green, blue and red.
+        false => 0,
+    };
+    ColorInfo { matrix, ..stored_color(&image.color) }
 }
 
 /// Whether all pixels are gray.
@@ -51,8 +57,10 @@ pub(super) fn to_planes<T: Copy + Into<f32>>(
     image: &Image,
     format: &PlaneFormat,
 ) -> Vec<Grid<u16>> {
-    if format.color.matrix == 0 {
-        return copy_planes(samples, image, format);
+    match format.color.matrix {
+        0 => return copy_planes(samples, image, format),
+        ColorInfo::EXACT_DIFFERENCES => return split_exactly(samples, image),
+        _ => {}
     }
     let (width, height) = (image.width as usize, image.height as usize);
     let channels = image.channels as usize;
@@ -116,6 +124,26 @@ fn copy_planes<T: Copy + Into<f32>>(
         Grid::from_data(width, plane.collect())
     };
     [1, 2, 0].map(plane).into()
+}
+
+/// Splits red, green and blue with 8 bits into luma and differences to green and to orange. They can
+/// be put together again without any loss. Differences need one bit more than the colors, and the file
+/// has 10 bits for all planes.
+fn split_exactly<T: Copy + Into<f32>>(samples: &[T], image: &Image) -> Vec<Grid<u16>> {
+    const MIDDLE: i32 = 1 << 9;
+    let (width, channels) = (image.width as usize, image.channels as usize);
+    let mut planes = [(); 3].map(|_| Vec::with_capacity(samples.len() / channels));
+    for pixel in samples.chunks_exact(channels) {
+        let [red, green, blue] = [0, 1, 2].map(|channel| pixel[channel].into() as i32);
+        let to_orange = red - blue;
+        let average = blue + (to_orange >> 1);
+        let to_green = green - average;
+        let luma = average + (to_green >> 1);
+        for (plane, value) in planes.iter_mut().zip([luma, to_green + MIDDLE, to_orange + MIDDLE]) {
+            plane.push(value as u16);
+        }
+    }
+    planes.into_iter().map(|plane| Grid::from_data(width, plane)).collect()
 }
 
 /// How to turn pixels into samples.
@@ -281,6 +309,45 @@ mod tests {
             let raster: Raster<u8> = to_rgb(&frame, None, &color, &output).unwrap();
             assert!(raster.samples == samples, "matrix {matrix}");
         }
+    }
+
+    /// Differences between the colors are only stored if there is room for them.
+    #[test]
+    fn exact_colors() {
+        let matrix = |bits_of_image: u32, bits_of_file: u8, is_gray: bool| {
+            let color = ColorInfo { transfer: 16, ..ColorInfo::SRGB };
+            let image = Image { bit_depth: bits_of_image, color, ..image(0, 0, 3, &[]) };
+            let color = exact_color(&image, bits_of_file, is_gray);
+            assert_eq!(color.transfer, 16);
+            color.matrix
+        };
+        let depths = [(8, 8), (8, 10), (9, 10), (10, 10)];
+        assert_eq!(depths.map(|(image, file)| matrix(image, file, false)), [0, 16, 0, 0]);
+        assert_eq!(depths.map(|(image, file)| matrix(image, file, true)), [6; 4]);
+    }
+
+    #[test]
+    fn exact_differences() {
+        let mut random = Random::new(2);
+        let mut samples: Vec<u8> = (0..3 * 5000).map(|_| random.below(256) as u8).collect();
+        // The corners of the cube
+        for (i, pixel) in samples.chunks_exact_mut(3).enumerate().take(8) {
+            pixel.copy_from_slice(&[i & 1, i >> 1 & 1, i >> 2].map(|bit| 255 * bit as u8));
+        }
+        let image = image(5000, 1, 3, &samples);
+        let (layout, bit_depth) = (ChromaLayout::Yuv444, 10);
+        let color = exact_color(&image, bit_depth, false);
+        let planes = planes(&image, &PlaneFormat { layout, bit_depth, color });
+        // Luma still fits into 8 bits, and the differences into 9.
+        assert!(planes[0].values().all(|&luma| luma < 256));
+        assert!(planes[1..]
+            .iter()
+            .all(|plane| plane.values().all(|value| (257..=767).contains(value))));
+        let size = FrameSize::whole(5000, 1);
+        let frame = Frame::from_picture(Picture { size, bit_depth, layout, color, planes });
+        let output = Format { bit_depth: 8, upsampling: Upsampling::Nearest };
+        let raster: Raster<u8> = to_rgb(&frame, None, &color, &output).unwrap();
+        assert!(raster.samples == samples);
     }
 
     #[test]

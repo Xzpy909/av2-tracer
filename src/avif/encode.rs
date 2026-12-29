@@ -37,6 +37,9 @@ pub struct EncodeOptions {
     pub layout: Option<ChromaLayout>,
     /// How many bits each sample has in the file: 8 or 10. By default there are as many as the image
     /// has, or 10 if it has more. With 10 instead of 8, less is lost by rounding.
+    ///
+    /// This also makes files without any loss smaller, because there is room for the differences
+    /// between the colors (YCgCo-Re). But not all programs can read such files.
     pub bit_depth: Option<u8>,
     /// How fast to encode, from 0 to 9. With 0, files get as small as possible, and each step needs
     /// less time and a bit more data for the same quality. The default is 2.
@@ -193,7 +196,7 @@ fn encode_samples<T: Copy + PartialEq + Into<f32>>(
     progress.start(format, superblocks * (1 + usize::from(has_alpha)));
 
     let color = match is_exact {
-        true => exact_color(&image.color, is_gray),
+        true => exact_color(image, bit_depth, is_gray),
         false => stored_color(&image.color),
     };
     let format = PlaneFormat { layout, bit_depth, color };

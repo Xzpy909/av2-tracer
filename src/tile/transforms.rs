@@ -109,6 +109,19 @@ pub(crate) fn long_types(has_long_dct: bool, is_wide: bool) -> [TxType; 4] {
     }
 }
 
+/// The context for the type of a transform with some coefficients in a copied block.
+pub(crate) fn copy_type_context(size: TxSize, count: usize) -> usize {
+    // The diagonal of the last coefficient, if they were in rows.
+    let coded = size.coded();
+    let last = count - 1;
+    let diagonal = (last >> coded.width_log2()) + (last & (coded.width() - 1));
+    match diagonal {
+        0..=1 => 1,
+        _ if diagonal > coded.width() + coded.height() - 4 => 2,
+        _ => 0,
+    }
+}
+
 /// Copied blocks always use the first secondary transform. For the mode they have, that is this
 /// number in the list of the most probable ones.
 const COPY_SECONDARY_SET: usize = 2;
@@ -208,7 +221,7 @@ impl<S: Coder> Tile<'_, S> {
         let count = coefficients.count;
         let known = coefficients.secondary.take();
         if block.info.has_motion() {
-            coefficients.kind = self.read_copy_type(block, size, count);
+            coefficients.kind = self.read_copy_type(block, size, count, coefficients.kind);
             let is_large = size.width().min(size.height()) >= 16;
             if coefficients.kind == TxType::DctDct
                 && is_large
@@ -316,7 +329,13 @@ impl<S: Coder> Tile<'_, S> {
     }
 
     /// Reads the type of a transform in a copied block.
-    fn read_copy_type(&mut self, block: &Block, size: TxSize, count: usize) -> TxType {
+    pub fn read_copy_type(
+        &mut self,
+        block: &Block,
+        size: TxSize,
+        count: usize,
+        known: TxType,
+    ) -> TxType {
         use TxType::*;
         const ALL: [TxType; 16] = [
             Identity,
@@ -351,53 +370,57 @@ impl<S: Coder> Tile<'_, S> {
             AdstFlip,
             FlipAdst,
         ];
+        const MIXED: [TxType; 4] = [DctDct, DctIdentity, IdentityDct, Identity];
         let cdfs = &mut self.cdfs.modes;
         let symbols = &mut self.symbols;
         if block.lossless {
-            let is_identity =
-                size != TxSize::T4X4 || symbols.flag(&mut cdfs.lossless_inter_tx_type);
+            let is_identity = size != TxSize::T4X4
+                || symbols.code_flag(&mut cdfs.lossless_inter_tx_type, known == Identity);
             return if is_identity { Identity } else { DctDct };
         }
-        // The diagonal of the last coefficient, if they were in rows.
-        let coded = size.coded();
-        let last = count - 1;
-        let diagonal = (last >> coded.width_log2()) + (last & (coded.width() - 1));
-        let context = match diagonal {
-            0..=1 => 1,
-            _ if diagonal > coded.width() + coded.height() - 4 => 2,
-            _ => 0,
-        };
+        let context = copy_type_context(size, count);
+        let place = |kinds: &[TxType]| S::index_of(kinds.len(), |number| kinds[number] == known);
         let square = size.inner_square();
         let set = TxSet::for_copy(size, self.header.reduced_transforms);
         let (is_wide, has_long_dct) = match set {
             TxSet::OnlyDct => return DctDct,
             TxSet::DctIdentity => {
-                let is_dct = symbols.flag(&mut cdfs.inter_tx_type_set3[context][square]);
+                let cdf = &mut cdfs.inter_tx_type_set3[context][square];
+                let is_dct = symbols.code_flag(cdf, known == DctDct);
                 return if is_dct { DctDct } else { Identity };
             }
             TxSet::DctIdentityMixed => {
-                let number = symbols.symbol(&mut cdfs.inter_tx_type_set4[context][square]);
-                return [DctDct, DctIdentity, IdentityDct, Identity][number];
+                let cdf = &mut cdfs.inter_tx_type_set4[context][square];
+                return MIXED[symbols.code(cdf, place(&MIXED))];
             }
             TxSet::Full | TxSet::Reduced if square < 2 => {
-                return if symbols.flag(&mut cdfs.inter_tx_type_set1[context][square]) {
-                    ALL[8 + symbols.symbol(&mut cdfs.inter_tx_type_offset_set1[context])]
+                let known = place(&ALL);
+                let cdf = &mut cdfs.inter_tx_type_set1[context][square];
+                return ALL[if symbols.code_flag(cdf, known >= 8) {
+                    let cdf = &mut cdfs.inter_tx_type_offset_set1[context];
+                    8 + symbols.code(cdf, known.saturating_sub(8))
                 } else {
-                    ALL[symbols.symbol(&mut cdfs.inter_tx_type_index_set1[context])]
-                };
+                    symbols.code(&mut cdfs.inter_tx_type_index_set1[context], known)
+                }];
             }
             TxSet::Full | TxSet::Reduced => {
-                return if symbols.flag(&mut cdfs.inter_tx_type_set2[context]) {
-                    MANY[8 + symbols.symbol(&mut cdfs.inter_tx_type_offset_set2[context])]
+                let known = place(&MANY);
+                let cdf = &mut cdfs.inter_tx_type_set2[context];
+                return MANY[if symbols.code_flag(cdf, known >= 8) {
+                    let cdf = &mut cdfs.inter_tx_type_offset_set2[context];
+                    8 + symbols.code(cdf, known.saturating_sub(8))
                 } else {
-                    MANY[symbols.symbol(&mut cdfs.inter_tx_type_index_set2[context])]
-                };
+                    symbols.code(&mut cdfs.inter_tx_type_index_set2[context], known)
+                }];
             }
             TxSet::Long64 { is_wide } => (is_wide, true),
-            TxSet::Long32 { is_wide } => (is_wide, symbols.flag(&mut cdfs.is_long_side_dct[1])),
+            TxSet::Long32 { is_wide } => {
+                let has_dct = long_types(true, is_wide).contains(&known);
+                (is_wide, symbols.code_flag(&mut cdfs.is_long_side_dct[1], has_dct))
+            }
         };
-        let number = symbols.symbol(&mut cdfs.inter_tx_type_long[context][square]);
-        long_types(has_long_dct, is_wide)[number]
+        let kinds = long_types(has_long_dct, is_wide);
+        kinds[symbols.code(&mut cdfs.inter_tx_type_long[context][square], place(&kinds))]
     }
 
     /// The type of the transforms in color planes, which is not in the stream.

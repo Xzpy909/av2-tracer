@@ -2,14 +2,18 @@
 
 mod blocks;
 mod chroma;
+mod colors;
 mod comparison;
+mod copies;
 mod costs;
 mod directions;
 pub(super) mod draft;
-mod estimate;
+pub(super) mod estimate;
 mod levels;
 mod lossless;
 mod luma;
+mod palettes;
+mod samples;
 mod secondary;
 mod transforms;
 
@@ -25,9 +29,12 @@ use crate::grid::Grid;
 use crate::symbol::Symbols;
 use crate::tile::{segment_difference, Area, Block, Coder, Part, SavedEdges, Tile, Tree};
 use comparison::{Comparison, Slot};
+pub(super) use copies::Sources;
 use costs::{CoefficientCosts, ModeCosts, TOO_MUCH};
 use estimate::{energy, LOG_FACTOR};
 use levels::{LevelChooser, MAX_COUNT};
+use palettes::PaletteCosts;
+use samples::SampleChooser;
 use transforms::Costs;
 
 /// How errors of a block count in a plane.
@@ -81,6 +88,8 @@ pub(super) struct Search<'a> {
     scales: [PlaneScale; 3],
     /// What the errors of the current block are worth so far, in bits.
     error_cost: f32,
+    /// If blocks can be copied from others.
+    pub sources: Option<Sources<'a>>,
     progress: &'a ImageProgress,
     counter: BitCounter,
     stage: Stage,
@@ -89,8 +98,9 @@ pub(super) struct Search<'a> {
     /// How to predict the next block.
     modes: Modes,
     effort: Effort,
-    costs: Option<Box<(CoefficientCosts, ModeCosts)>>,
+    costs: Option<Box<(CoefficientCosts, ModeCosts, PaletteCosts)>>,
     chooser: LevelChooser,
+    samples: SampleChooser,
     /// What finished comparisons leave behind, so that new ones do not have to allocate memory.
     slots: Vec<Slot>,
     /// The differences between the source and the prediction.
@@ -126,6 +136,7 @@ impl<'a> Search<'a> {
             expected: None,
             scales: Default::default(),
             error_cost: 0.0,
+            sources: None,
             progress,
             counter: BitCounter::default(),
             stage: Stage::Following,
@@ -135,6 +146,7 @@ impl<'a> Search<'a> {
             effort: *effort,
             costs: None,
             chooser: LevelChooser::default(),
+            samples: SampleChooser::default(),
             slots: Vec::new(),
             whole: Box::new([0.0; 64 * 64]),
             shrunk: Box::new([0.0; MAX_COUNT]),
@@ -218,7 +230,7 @@ impl<'a> Search<'a> {
         }
     }
 
-    fn costs(&self) -> &(CoefficientCosts, ModeCosts) {
+    fn costs(&self) -> &(CoefficientCosts, ModeCosts, PaletteCosts) {
         self.costs.as_ref().expect("the costs are known since the first superblock")
     }
 }
@@ -244,6 +256,11 @@ impl Symbols for Search<'_> {
 impl Coder for Search<'_> {
     const IS_ENCODER: bool = true;
 
+    fn predict_copy(tile: &mut Tile<Self>, block: &Block) -> bool {
+        copies::predict(tile, block);
+        true
+    }
+
     fn partition(tile: &mut Tile<Self>, part: &Part, tree: Tree) -> Partition {
         if part.is_root() {
             search_tree(tile, part, tree);
@@ -255,10 +272,21 @@ impl Coder for Search<'_> {
     fn set_modes(tile: &mut Tile<Self>, block: &mut Block) {
         let search = &mut tile.symbols;
         match search.stage {
-            Stage::Following => search.reader.modes(&search.plan).apply(block),
+            Stage::Following => {
+                let modes = search.reader.modes(&search.plan);
+                modes.apply(block);
+                if modes.palette_size > 0 {
+                    let map = &mut tile.color_map[..];
+                    tile.palette = search.reader.palette(&search.plan, block.size, map);
+                }
+            }
             Stage::Trying => {
                 search.modes.apply(block);
                 search.plan.modes.push(search.modes);
+                if search.modes.palette_size > 0 {
+                    // The palette was chosen just before.
+                    search.plan.add_palette(tile.palette, &tile.color_map[..], block.size);
+                }
             }
         }
     }
@@ -291,7 +319,10 @@ impl Coder for Search<'_> {
 
 /// Decides about all blocks of a superblock, for luma, chroma or both.
 fn search_tree(tile: &mut Tile<Search>, root: &Part, tree: Tree) {
-    let costs = (CoefficientCosts::new(&tile.cdfs.coeffs), ModeCosts::new(&tile.cdfs.modes));
+    let modes = &tile.cdfs.modes;
+    let costs =
+        (CoefficientCosts::new(&tile.cdfs.coeffs), ModeCosts::new(modes), PaletteCosts::new(modes));
+    let motion_count = tile.output.motions.len();
     let search = &mut tile.symbols;
     if tree != Tree::Chroma {
         search.progress.add_superblock();
@@ -311,6 +342,7 @@ fn search_tree(tile: &mut Tile<Search>, root: &Part, tree: Tree) {
     let cost = search_part(tile, root, tree, slack, TOO_MUCH);
     debug_assert!(cost < TOO_MUCH);
     tile.restore_edges(&area, &before);
+    tile.output.motions.truncate(motion_count);
     let search = &mut tile.symbols;
     search.stage = Stage::Following;
     search.counter.adapts = true;
@@ -375,12 +407,11 @@ fn try_partition(
             _ => choose_segment(tile, &block),
         };
         tile.symbols.start_block(place, part.size, segment);
-        let result = cost
+        return cost
             + match tree {
                 Tree::Chroma => chroma::search_block(tile, &block, limit - cost),
                 _ => luma::search_block(tile, &block, limit - cost),
             };
-        return result;
     }
     let Ok(parts) = tile.split_part(part, partition) else { return TOO_MUCH };
     for part in parts.iter() {
@@ -429,5 +460,8 @@ fn try_block(tile: &mut Tile<Search>, block: &Block, modes: Modes) -> f32 {
     tile.symbols.counter.take();
     tile.decode_block(*block).expect("the modes of the block are possible");
     tile.symbols.check_bits();
+    if modes.skip {
+        tile.symbols.error_cost += copies::cost_of_block(tile, block);
+    }
     tile.symbols.counter.take() + tile.symbols.error_cost
 }

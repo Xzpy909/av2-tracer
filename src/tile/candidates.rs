@@ -1,7 +1,7 @@
 //! Finds vectors and warps that a block could have. They come from the blocks around it, from
 //! earlier frames, and from what was used last.
 
-use super::{Block, Coder, Tile};
+use super::{Block, Coder, Place, Tile};
 use crate::block::{
     reference, BlockInfo, BlockMotion, BlockSize, MotionMode, Vector, EQUAL_WEIGHT,
 };
@@ -10,7 +10,7 @@ use crate::motion::{scale, ReferencePair};
 use crate::warp::{self, Movement, Warp};
 
 /// The most candidates for a vector.
-pub(super) const MAX_CANDIDATES: usize = 6;
+pub(crate) const MAX_CANDIDATES: usize = 6;
 
 /// The most candidates for a warp.
 pub(super) const MAX_WARPS: usize = 4;
@@ -462,8 +462,9 @@ impl<S: Coder> Tile<'_, S> {
             let highest = steps(end) - steps(start) + MARGIN;
             value.clamp(-steps(start + length) - MARGIN, highest)
         };
+        let Place { first_row, rows } = self.place;
         Vector {
-            y: limit(vector.y, y / 4, block_size.rows(), size.rows),
+            y: limit(vector.y, y / 4 + first_row, block_size.rows(), rows),
             x: limit(vector.x, x / 4, block_size.columns(), size.columns),
         }
     }
@@ -855,7 +856,8 @@ impl<S: Coder> Search<'_, S> {
             start > -(length as i32) && start < 4 * end as i32
         };
         let (block, size, frame) = (self.block, self.block.size, &self.tile.header.size);
-        is_inside(block.row, vector.y, size.height(), frame.rows)
+        let Place { first_row, rows } = self.tile.place;
+        is_inside(block.row + first_row, vector.y, size.height(), rows)
             && is_inside(block.column, vector.x, size.width(), frame.columns)
     }
 

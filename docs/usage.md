@@ -75,6 +75,11 @@ planes for green, blue and red then. If the image has more than 10 bits, or if t
 smaller color planes or fewer bits, something still gets lost. `options.lossless` gives an error
 instead.
 
+If an image has 8 bits and the options ask for 10, the planes hold brightness and differences between
+the colors instead (YCgCo-Re), and still nothing gets lost. This makes screenshots about 15 % smaller,
+but not photos. Some programs cannot open such files, for example if they always ask libavif for 16
+bits.
+
 How AVIF files store AV2 is not final, see [What works](status.md#decoding-images).
 
 ### Encoding videos

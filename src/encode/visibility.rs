@@ -25,6 +25,8 @@ pub(super) struct Masking {
 
 impl Masking {
     pub const PHOTO: Masking = Masking { texture: 0.35, surroundings: 0.2, light: 0.265 };
+    /// Texture hides less in letters and symbols.
+    pub const TEXT: Masking = Masking { texture: 0.3, surroundings: 0.0, light: 0.0 };
     pub const VIDEO: Masking = Masking { texture: 0.33, surroundings: 0.0, light: 0.3 };
 
     /// The base 2 logarithm of how well errors are seen in texture with a certain variance.
