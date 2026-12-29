@@ -6,7 +6,7 @@ use super::Search;
 use crate::block::{BlockSize, Vector};
 use crate::encode::copies::{end_of_known, Finished, Offset};
 use crate::encode::headers::SUPERBLOCK;
-use crate::encode::plan::{CopySource, Modes};
+use crate::encode::plan::{Modes, Motion};
 use crate::encode::repeats::Repeats;
 use crate::tile::{Block, Tile};
 use std::ops::Range;
@@ -181,12 +181,12 @@ pub struct Way {
     pub cost: f32,
     /// What the errors alone are worth.
     pub errors: f32,
-    pub source: CopySource,
+    pub motion: Motion,
 }
 
 impl Way {
     pub fn modes(&self, skip: bool) -> Modes {
-        Modes { copy: Some(self.source), skip, ..Default::default() }
+        Modes { motion: Some(self.motion), skip, ..Default::default() }
     }
 }
 
@@ -219,7 +219,7 @@ pub fn find(
         tile.code_copy_source(&expected, settings, (vector, choice));
         let bits = tile.symbols.counter.take();
         let errors = cost_of_errors(tile, block, offset);
-        ways.push(Way { cost: bits + errors, errors, source: CopySource { vector, choice } });
+        ways.push(Way { cost: bits + errors, errors, motion: Motion::copy(vector, choice) });
     }
     ways.sort_by(|a, b| a.cost.total_cmp(&b.cost));
     ways
@@ -253,19 +253,21 @@ fn cost_of_errors(tile: &Tile<Search>, block: &Block, offset: Offset) -> f32 {
     cost
 }
 
-/// What the errors are worth of what is in the planes for a copied block.
+/// What the errors are worth of what is in the planes for a block without coefficients.
 pub fn cost_of_block(tile: &Tile<Search>, block: &Block) -> f32 {
-    let (y, x) = (4 * block.row, 4 * block.column);
-    let columns = x..x + block.size.width();
-    let cost = |plane: usize| {
+    let mut cost = 0.0;
+    for plane in 0..planes_of(block) {
+        let (shift_x, shift_y) = tile.shifts(plane);
+        let (y, x) = ((4 * block.row) >> shift_y, (4 * block.column) >> shift_x);
+        let columns = x..x + (block.size.width() >> shift_x);
         let line = |i: usize| {
             let source = tile.symbols.source[plane].row(y + i, columns.clone());
             squared_error(source, tile.output.planes[plane].row(y + i, columns.clone()))
         };
-        let sum: u32 = (0..block.size.height()).map(line).sum();
-        sum as f32 * tile.symbols.scales[plane].weight
-    };
-    (0..planes_of(block)).map(cost).sum()
+        let sum: u32 = (0..block.size.height() >> shift_y).map(line).sum();
+        cost += sum as f32 * tile.symbols.scales[plane].weight;
+    }
+    cost
 }
 
 /// About how many bits it takes to write an offset that is not that of a block nearby.

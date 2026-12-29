@@ -50,9 +50,15 @@ supported. AVIF images with AV1 are refused:
   also without any loss
 - Videos with 8 or 10 bits, in all chroma layouts
 
-So far, all frames are key frames. A video is much larger than one from other encoders, because each
-frame is stored as if it was a picture of its own. For pictures, the encoder has most of what AV2
-offers:
+A video starts with a key frame, which is stored as a picture of its own. There is another one after
+240 frames. All others are predicted from up to seven earlier frames:
+
+- Exact vectors for blocks from 8x8 to 64x64 samples, which can have places between the samples, with
+  three filters for them
+- What is missing: frames that are predicted from later ones too, blocks that come from two frames at
+  once, and most of the special tools of AV2 for motion. With these, videos will be smaller.
+
+For key frames and pictures, the encoder has most of what AV2 offers:
 
 - Blocks from 4x4 to 64x64 samples in all shapes, where the color planes have blocks of their own
 - All directions and smooth modes, farther lines, and color that is predicted from luma

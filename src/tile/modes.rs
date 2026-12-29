@@ -109,7 +109,7 @@ impl Block {
             matrix_mode: 0,
             matrix_transposed: false,
             colors_by_columns: false,
-            copy_choice: 0,
+            choice: Default::default(),
             tx_partition: 0,
         }
     }

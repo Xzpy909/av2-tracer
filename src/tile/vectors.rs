@@ -12,7 +12,8 @@ use crate::symbol::Symbols;
 const MAX_DISTANCE: i32 = 1 << 16;
 
 /// Which of the candidates for vectors and warps a block uses.
-pub(super) struct Choice {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Choice {
     pub indices: [usize; 2],
     pub warp_index: usize,
     /// Whether the vector of an expected warp is changed.
@@ -55,7 +56,7 @@ impl Vector {
 }
 
 /// Reads the size of a difference between two vectors, without the signs. Encoders know it.
-fn code_difference(
+pub(crate) fn code_difference(
     symbols: &mut impl Symbols,
     cdfs: &mut VectorCdfs,
     precision: Precision,
@@ -131,7 +132,7 @@ fn code_difference(
 impl<S: Coder> Tile<'_, S> {
     /// Reads from where a block is copied.
     pub(super) fn read_block_copy(&mut self, block: &mut Block, settings: BlockCopy) {
-        let (known, known_choice) = (block.motion.vectors[0], block.copy_choice);
+        let (known, known_choice) = (block.motion.vectors[0], block.choice.indices[0]);
         block.motion.references = [reference::SAME_FRAME, reference::NONE];
         block.motion.filter = InterpolationFilter::Bilinear;
         if let Some(inter) = &self.header.inter {
@@ -153,8 +154,13 @@ impl<S: Coder> Tile<'_, S> {
 
     /// The vectors that are likely for a copied block, starting with the best one.
     pub fn expected_copies(&self, block: &Block) -> [Vector; MAX_CANDIDATES] {
-        let references = [reference::SAME_FRAME, reference::NONE];
-        self.find_candidates(block, references, false).vectors.map(|choice| choice.vectors[0])
+        self.expected_vectors(block, reference::SAME_FRAME)
+    }
+
+    /// The vectors that are likely for a block with one reference, starting with the best one.
+    pub fn expected_vectors(&self, block: &Block, number: i8) -> [Vector; MAX_CANDIDATES] {
+        let choices = self.find_candidates(block, [number, reference::NONE], false);
+        choices.vectors.map(|choice| choice.vectors[0])
     }
 
     /// Reads the vector of a copied block, given those that are likely. Encoders know it, and from
@@ -193,20 +199,23 @@ impl<S: Coder> Tile<'_, S> {
     }
 
     /// Reads the size of the difference of a vector to the expected one.
-    pub(super) fn read_difference(&mut self, precision: Precision) -> Vector {
-        let known = Vector::default();
+    pub(super) fn read_difference(&mut self, precision: Precision, known: Vector) -> Vector {
         code_difference(&mut self.symbols, &mut self.cdfs.vectors, precision, known)
     }
 
     /// Like `read_difference`, but there are only a few choices for each part.
-    pub(super) fn read_adaptive_difference(&mut self) -> Vector {
+    pub(super) fn read_adaptive_difference(&mut self, known: Vector) -> Vector {
         const SIZES: [i32; 8] = [2, 4, 6, 8, 16, 32, 64, 128];
         let cdfs = &mut self.cdfs.modes;
-        let parts = self.symbols.symbol(&mut cdfs.mv_joint_adaptive);
+        let known = [known.y, known.x].map(i32::abs);
+        let known_parts = 2 * usize::from(known[0] != 0) + usize::from(known[1] != 0);
+        let parts = self.symbols.code(&mut cdfs.mv_joint_adaptive, known_parts);
         let mut read = |part: usize| {
-            let is_there = parts >> (1 - part) & 1 == 1;
-            let index = is_there.then(|| self.symbols.symbol(&mut cdfs.amvd_indices[part]));
-            index.map_or(0, |index| SIZES[index])
+            if parts >> (1 - part) & 1 == 0 {
+                return 0;
+            }
+            let index = S::index_of(SIZES.len(), |index| SIZES[index] == known[part]);
+            SIZES[self.symbols.code(&mut cdfs.amvd_indices[part], index)]
         };
         let y = read(0);
         Vector { y, x: read(1) }

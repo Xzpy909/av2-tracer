@@ -2,11 +2,11 @@
 //! `avmdec` in the path: `cargo test --release -- --ignored`. The one for images needs `avifdec` from
 //! a libavif that is built with AVM.
 
-use crate::encoder::{cut, encode, ivf, noise, FORMATS as ENCODER_FORMATS};
+use crate::encoder::{cut, encode, encode_video, ivf, noise, pan, FORMATS as ENCODER_FORMATS};
 use crate::image_encoder;
 use crate::videos::{decode, raw_samples, video};
 use av2_tracer::avif::{self, EncodeOptions, Image, Options, Pixels, Upsampling};
-use av2_tracer::{ChromaLayout, Frame};
+use av2_tracer::{ChromaLayout, Frame, Packet};
 use std::process::Command;
 
 fn run(program: &str, arguments: &[&str]) {
@@ -164,11 +164,15 @@ fn film_grain() {
 /// Encodes a frame once with each quantizer, and makes sure that the reference decoder gets the
 /// same as our own encoder.
 fn compare_encoder(name: &str, frame: &Frame, quantizers: &[u8]) {
-    let packets = encode(frame, quantizers);
+    compare_packets(name, frame, &encode(frame, quantizers));
+}
+
+/// Makes sure that the reference decoder gets the same frames from an encoded video.
+fn compare_packets(name: &str, frame: &Frame, packets: &[Packet]) {
     let expected: Vec<u8> = packets.iter().flat_map(|p| raw_samples(&p.frame)).collect();
     let name = format!("encoder-{}x{}-{name}", frame.width(), frame.height());
     let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
-    std::fs::write(&path, ivf(frame, &packets)).unwrap();
+    std::fs::write(&path, ivf(frame, packets)).unwrap();
     let raw = format!("{path}.yuv");
     run("avmdec", &["--rawvideo", "-o", &raw, &path]);
     assert!(std::fs::read(raw).unwrap() == expected, "{name}: avmdec gives something else");
@@ -207,9 +211,32 @@ fn encoder_with_many_sizes() {
 
 #[test]
 #[ignore = "needs the reference software"]
+fn encoder_with_motion() {
+    let sizes = [(1, 1), (3, 130), (17, 9), (64, 64), (65, 63), (150, 100), (127, 129)];
+    std::thread::scope(|scope| {
+        for format in ENCODER_FORMATS {
+            scope.spawn(move || {
+                let source = &decode(video(format)).unwrap()[0];
+                for (width, height) in sizes {
+                    let frames = pan(source, 10, width, height);
+                    for quantizer in [1, 40, 95, 122, 190, 255] {
+                        let packets = encode_video(&frames, quantizer);
+                        compare_packets(&format!("{format}-{quantizer}"), &frames[0], &packets);
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs the reference software"]
 fn encoder_with_tiles() {
     for (name, width, height) in [("intra.ivf", 4097, 70), ("filters-10-bits.ivf", 4096, 2310)] {
-        compare_encoder(name, &cut(&decode(video(name)).unwrap()[0], width, height), &[124]);
+        let source = &decode(video(name)).unwrap()[0];
+        compare_encoder(name, &cut(source, width, height), &[124]);
+        let packets = encode_video(&pan(source, 3, width, height), 129);
+        compare_packets(&format!("moving-{name}"), &cut(source, width, height), &packets);
     }
 }
 

@@ -1,10 +1,12 @@
 //! What the encoder has decided about a tile, and how that is written.
 
 use super::symbol::SymbolEncoder;
-use crate::block::{reference, BlockSize, Mode, Partition, TxSize, TxType, Vector};
+use crate::block::{
+    reference, BlockSize, InterpolationFilter, Mode, MotionMode, Partition, TxSize, TxType, Vector,
+};
 use crate::symbol::Symbols;
 use crate::tile::{
-    Accumulate, Block, ChromaFromLuma, Coder, Coefficients, FilterChoices, Part, Tile, Tree,
+    Accumulate, Block, Choice, ChromaFromLuma, Coder, Coefficients, FilterChoices, Part, Tile, Tree,
 };
 
 /// The choices for a tile, in the order of the stream.
@@ -21,13 +23,28 @@ pub(super) struct Plan {
     pub color_maps: Vec<u8>,
 }
 
-/// Where a block is copied from.
+/// What a block is copied from: other frames, or another place in the same one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CopySource {
-    /// The way to it.
-    pub vector: Vector,
+pub(super) struct Motion {
+    pub references: [i8; 2],
+    pub vectors: [Vector; 2],
+    pub mode: MotionMode,
+    pub filter: InterpolationFilter,
     /// Which of the expected vectors this starts from.
-    pub choice: usize,
+    pub choice: Choice,
+}
+
+impl Motion {
+    /// A copy from the same frame. `choice` is the number of an expected vector.
+    pub fn copy(vector: Vector, choice: usize) -> Self {
+        Motion {
+            references: [reference::SAME_FRAME, reference::NONE],
+            vectors: [vector, Vector::default()],
+            mode: MotionMode::New,
+            filter: InterpolationFilter::Bilinear,
+            choice: Choice { indices: [choice, 0], ..Choice::default() },
+        }
+    }
 }
 
 /// How a block is predicted, and how it is split into transforms.
@@ -50,8 +67,8 @@ pub(super) struct Modes {
     /// The number of colors, or 0 without a palette, and the direction in which they are written.
     pub palette_size: u8,
     pub colors_by_columns: bool,
-    pub copy: Option<CopySource>,
-    /// Whether a copy has no coefficients.
+    pub motion: Option<Motion>,
+    /// Whether a block that is copied has no coefficients.
     pub skip: bool,
 }
 
@@ -71,7 +88,7 @@ impl Default for Modes {
             tx_partition: 0,
             palette_size: 0,
             colors_by_columns: false,
-            copy: None,
+            motion: None,
             skip: false,
         }
     }
@@ -95,10 +112,12 @@ impl Modes {
         block.info.palette_size = self.palette_size;
         block.colors_by_columns = self.colors_by_columns;
         block.info.skip = self.skip;
-        if let Some(copy) = self.copy {
-            block.motion.references = [reference::SAME_FRAME, reference::NONE];
-            block.motion.vectors[0] = copy.vector;
-            block.copy_choice = copy.choice;
+        if let Some(motion) = self.motion {
+            block.motion.references = motion.references;
+            block.motion.vectors = motion.vectors;
+            block.motion.mode = motion.mode;
+            block.motion.filter = motion.filter;
+            block.choice = motion.choice;
         }
     }
 }

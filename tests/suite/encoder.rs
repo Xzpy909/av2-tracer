@@ -36,20 +36,40 @@ pub fn encode(frame: &Frame, quantizers: &[u8]) -> Vec<Packet> {
 
 /// The upper left corner of a frame. If that is too small, its edges are repeated.
 pub fn cut(frame: &Frame, width: usize, height: usize) -> Frame {
+    cut_at(frame, (0, 0), width, height)
+}
+
+/// A part of a frame that starts at the given column and row, which have to be even.
+fn cut_at(frame: &Frame, (left, top): (usize, usize), width: usize, height: usize) -> Frame {
     let layout = frame.layout();
     let planes = frame.planes().enumerate().map(|(i, plane)| {
         let (shift_x, shift_y) = if i > 0 { layout.shifts() } else { (0, 0) };
         let (width, height) = ((width + shift_x) >> shift_x, (height + shift_y) >> shift_y);
+        let (left, top) = (left >> shift_x, top >> shift_y);
         let rows: Vec<&[u16]> = plane.rows().collect();
         let row = |y: usize| {
             let row = rows[y.min(rows.len() - 1)];
-            (0..width).map(move |x| row[x.min(row.len() - 1)])
+            (left..left + width).map(move |x| row[x.min(row.len() - 1)])
         };
-        (0..height).flat_map(row).collect()
+        (top..top + height).flat_map(row).collect()
     });
     let planes: Vec<Vec<u16>> = planes.collect();
     let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
     Frame::new(width, height, frame.bit_depth(), layout, frame.color(), &planes).unwrap()
+}
+
+/// A video of a camera that moves over a frame.
+pub fn pan(frame: &Frame, count: usize, width: usize, height: usize) -> Vec<Frame> {
+    (0..count).map(|i| cut_at(frame, (6 * i, 2 * i), width, height)).collect()
+}
+
+/// Encodes a video. The last digit of the quantizer is also the speed.
+pub fn encode_video(frames: &[Frame], quantizer: u8) -> Vec<Packet> {
+    let mut encoder = encoder(quantizer, quantizer % 10, &frames[0]);
+    let mut packets: Vec<Packet> =
+        frames.iter().flat_map(|frame| encoder.encode(frame).unwrap()).collect();
+    packets.extend(encoder.finish().unwrap());
+    packets
 }
 
 /// Replaces all samples with noise that is as strong as possible: they are only black or white.
@@ -83,14 +103,23 @@ fn error(a: &Frame, b: &Frame) -> f64 {
     sum / a.len() as f64
 }
 
+/// Videos in which something moves.
+const MOVING: [&str; 5] = [
+    "inter.ivf",
+    "inter-fast.ivf",
+    "inter-10-bits-422.ivf",
+    "inter-444.ivf",
+    "inter-monochrome.ivf",
+];
+
 #[test]
 fn videos_stay_similar() {
-    for name in FORMATS {
+    for name in FORMATS.into_iter().chain(MOVING) {
         let frames = decode(video(name)).unwrap();
         for (quantizer, limit) in [(1, 0.7), (50, 3.0), (120, 40.0)] {
             let mut encoder = encoder(quantizer, 2, &frames[0]);
             let mut decoder = Decoder::new();
-            for frame in frames.iter().take(2) {
+            for frame in frames.iter().take(5) {
                 let packets = encoder.encode(frame).unwrap();
                 assert_eq!(packets.len(), 1);
                 let decoded = decoder.decode(&packets[0].data).unwrap();
@@ -106,15 +135,33 @@ fn videos_stay_similar() {
     }
 }
 
+/// Whether something moves or not, later frames need much less data than the first one.
+#[test]
+fn later_frames_are_small() {
+    for name in ["filters-10-bits.ivf", "filters-422.ivf"] {
+        let source = &decode(video(name)).unwrap()[0];
+        let (width, height) = (source.width() - 24, source.height() - 8);
+        let still = vec![cut(source, width, height); 3];
+        for (frames, limit) in [(still, 20), (pan(source, 3, width, height), 4)] {
+            let packets = encode_video(&frames, 95);
+            let sizes: Vec<usize> = packets.iter().map(|packet| packet.data.len()).collect();
+            assert!(sizes[1..].iter().all(|size| size * limit < sizes[0]), "{name}: {sizes:?}");
+        }
+    }
+}
+
 /// Larger frames have to be divided into tiles.
 #[test]
 fn tiles() {
     let source = &decode(video("intra.ivf")).unwrap()[0];
     for (width, height) in [(4097, 70), (4096, 2310)] {
         let frame = cut(source, width, height);
-        let packets = encode(&frame, &[124]);
+        let packets = encode_video(&pan(source, 2, width, height), 129);
         let decoded = decode(&ivf(&frame, &packets)).unwrap();
-        assert!(raw_samples(&decoded[0]) == raw_samples(&packets[0].frame));
+        assert_eq!(decoded.len(), 2);
+        for (packet, decoded) in packets.iter().zip(&decoded) {
+            assert!(raw_samples(decoded) == raw_samples(&packet.frame));
+        }
     }
 }
 

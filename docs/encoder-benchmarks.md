@@ -1,7 +1,7 @@
 # Speed and size of the encoder
 
-The encoder only makes key frames so far, so everything here is about single pictures. None of them
-were used while the encoder was developed.
+So far, everything here is about single pictures, which are the same as the key frames of videos. None
+of them were used while the encoder was developed.
 
 ## Photos
 

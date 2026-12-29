@@ -49,6 +49,20 @@ pub(super) struct Effort {
     pub lines: usize,
     /// How many places to copy a block from are tried.
     pub copies: usize,
+
+    /// In how many other frames the encoder looks for blocks.
+    pub references: usize,
+    /// The most vectors with whole samples that are compared for a superblock and a reference, and
+    /// how many of the best ones are made more precise.
+    pub vectors: usize,
+    pub centers: usize,
+    /// How many ways to predict a block from other frames are looked at closely, and how many of
+    /// them are encoded.
+    pub motions: usize,
+    pub tried_motions: usize,
+    /// Whether other filters for places between samples are tried.
+    pub motion_filters: bool,
+
     /// How many types of transforms each mode tries.
     pub types: usize,
     /// The highest number of the ways to split the transform that are tried.
@@ -102,6 +116,14 @@ impl Effort {
                 false => [2, 2, 2, 1, 1, 1, 1, 0, 0, 0][speed],
             },
             copies: [3, 2, 2, 1, 1, 1, 1, 1, 1, 1][speed],
+
+            references: [6, 4, 3, 3, 2, 2, 2, 1, 1, 1][speed],
+            vectors: [600, 400, 300, 200, 150, 100, 80, 60, 40, 30][speed],
+            centers: [64, 32, 24, 16, 12, 8, 6, 4, 3, 2][speed],
+            motions: [4, 3, 3, 2, 2, 2, 2, 1, 1, 1][speed],
+            tried_motions: [3, 2, 1, 1, 1, 1, 1, 1, 1, 1][speed],
+            motion_filters: speed < 6,
+
             types: [6, 6, 6, 4, 4, 4, 4, 3, 3, 3][speed],
             transforms: if speed == 0 { 7 } else { 0 },
             secondary_sets: [7, 7, 7, 3, 2, 2, 1, 1, 1, 0][speed],
@@ -142,6 +164,11 @@ mod tests {
                         effort.modes,
                         effort.lines,
                         effort.copies,
+                        effort.references,
+                        effort.vectors,
+                        effort.centers,
+                        effort.motions,
+                        effort.tried_motions,
                         effort.types,
                         effort.transforms,
                         effort.secondary_sets,

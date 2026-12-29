@@ -13,13 +13,13 @@ mod tiles;
 
 pub use color::{ChromaPosition, ColorInfo};
 pub(crate) use filters::{
-    coefficient_count, filter_set, filter_shape, has_coefficient, offset_unit_log2,
-    restoration_kinds, unit_fits, Cdef, CdefStrength, FilterContext, FilterSources, Filters,
-    FrameFilters, GuidedFilter, Restoration, RestorationKind, SampleOffsets, WienerFilter,
-    FRAME_FILTER_COUNTS, WIENER_RANGES,
+    coefficient_count, earlier_filters, filter_set, filter_shape, has_coefficient,
+    offset_unit_log2, restoration_kinds, unit_fits, Cdef, CdefStrength, FilterContext,
+    FilterSources, Filters, FrameFilters, GuidedFilter, Restoration, RestorationKind,
+    SampleOffsets, WienerFilter, FRAME_FILTER_COUNTS, WIENER_RANGES,
 };
 pub(crate) use grain::{parse_models, Grain, GrainModel, GrainModels, PlaneGrain};
-pub(crate) use inter::InterHeader;
+pub(crate) use inter::{InterHeader, Reference};
 pub(crate) use multi::MultiFrameHeader;
 pub(crate) use quant::{max_index, Quantization, MATRIX_NONE};
 pub(crate) use references::{can_scale, distance, Order, Slot, Slots, StoredFrame, MAX_REFERENCES};
@@ -281,6 +281,11 @@ impl FrameHeader {
     /// The part of a header for inter frames.
     pub fn is_intra(&self) -> bool {
         self.inter.is_none()
+    }
+
+    /// Whether blocks can come from other places or other frames.
+    pub fn has_vectors(&self) -> bool {
+        self.block_copy.is_some() || self.inter.is_some()
     }
 
     /// Whether there is nothing after the header, because the frame has no blocks of its own.

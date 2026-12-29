@@ -9,10 +9,14 @@ mod costs;
 mod directions;
 pub(super) mod draft;
 pub(super) mod estimate;
+mod inter;
 mod levels;
 mod lossless;
 mod luma;
+mod motion;
+mod motion_costs;
 mod palettes;
+mod previews;
 mod samples;
 mod secondary;
 mod transforms;
@@ -32,7 +36,9 @@ use comparison::{Comparison, Slot};
 pub(super) use copies::Sources;
 use costs::{CoefficientCosts, ModeCosts, TOO_MUCH};
 use estimate::{energy, LOG_FACTOR};
+use inter::MotionDraft;
 use levels::{LevelChooser, MAX_COUNT};
+pub(super) use motion::{MotionSources, SearchedReference};
 use palettes::PaletteCosts;
 use samples::SampleChooser;
 use transforms::Costs;
@@ -90,6 +96,9 @@ pub(super) struct Search<'a> {
     error_cost: f32,
     /// If blocks can be copied from others.
     pub sources: Option<Sources<'a>>,
+    /// If blocks can be predicted from other frames.
+    pub motion_sources: Option<&'a MotionSources<'a>>,
+    motion: Option<Box<MotionDraft>>,
     progress: &'a ImageProgress,
     counter: BitCounter,
     stage: Stage,
@@ -137,6 +146,8 @@ impl<'a> Search<'a> {
             scales: Default::default(),
             error_cost: 0.0,
             sources: None,
+            motion_sources: None,
+            motion: None,
             progress,
             counter: BitCounter::default(),
             stage: Stage::Following,
@@ -256,9 +267,12 @@ impl Symbols for Search<'_> {
 impl Coder for Search<'_> {
     const IS_ENCODER: bool = true;
 
-    fn predict_copy(tile: &mut Tile<Self>, block: &Block) -> bool {
-        copies::predict(tile, block);
-        true
+    fn predict(tile: &mut Tile<Self>, block: &Block) -> bool {
+        let is_copy = block.motion.is_copy();
+        if is_copy {
+            copies::predict(tile, block);
+        }
+        is_copy
     }
 
     fn partition(tile: &mut Tile<Self>, part: &Part, tree: Tree) -> Partition {
