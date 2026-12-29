@@ -18,21 +18,27 @@ pub(super) struct Masking {
     /// The share of this that belongs to the texture around a square. One half is always for the
     /// quarters of the square, and the rest is for the square as a whole.
     surroundings: f32,
+    /// Edges can have a much higher variance than any texture. A square with one hides no more than
+    /// with this.
+    limit: f32,
     /// How much less errors count in white than in middle gray, and there than in black, as a power
     /// of 2.
     light: f32,
 }
 
 impl Masking {
-    pub const PHOTO: Masking = Masking { texture: 0.35, surroundings: 0.2, light: 0.265 };
+    pub const PHOTO: Masking =
+        Masking { texture: 0.35, surroundings: 0.2, limit: f32::MAX, light: 0.265 };
     /// Texture hides less in letters and symbols.
-    pub const TEXT: Masking = Masking { texture: 0.3, surroundings: 0.0, light: 0.0 };
-    pub const VIDEO: Masking = Masking { texture: 0.33, surroundings: 0.0, light: 0.3 };
+    pub const TEXT: Masking =
+        Masking { texture: 0.3, surroundings: 0.0, limit: f32::MAX, light: 0.0 };
+    pub const VIDEO: Masking =
+        Masking { texture: 0.33, surroundings: 0.0, limit: 1000.0, light: 0.3 };
 
     /// The base 2 logarithm of how well errors are seen in texture with a certain variance.
     #[inline(always)]
     fn visibility(&self, variance: f32) -> f32 {
-        -self.texture * log2((variance + 12.0) / 112.0)
+        -self.texture * log2((variance.min(self.limit) + 12.0) / 112.0)
     }
 }
 
@@ -47,7 +53,7 @@ struct Square {
 /// The area around a square has so many others to each side.
 const REACH: usize = 2;
 
-/// Edges can have a much higher variance than any texture. They hide no more than this.
+/// Edges around a square hide no more than this variance.
 const MAX_VARIANCE: f32 = 4000.0;
 
 /// How much errors matter in each 8x8 luma samples, compared with those in gray squares with a usual
@@ -190,7 +196,9 @@ mod tests {
         let row = row(&picture, 1, Masking::VIDEO);
         assert!(row[0] > 1.5 && row[0] == row[2] && row[0] == row[4] && row[0] == row[7]);
         assert!(row[1] < row[0] && row[1] > row[5]);
-        assert!(row[3] < 0.5 && row[5] > 1.5 * row[3]);
+        assert!(row[3] < 0.6 && row[5] > 1.5 * row[3]);
+        // Edges in videos hide no more than strong texture.
+        assert_eq!(Masking::VIDEO.visibility(5000.0), Masking::VIDEO.visibility(1000.0));
     }
 
     #[test]

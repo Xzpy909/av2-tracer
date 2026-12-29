@@ -1,7 +1,6 @@
 # Speed and size of the encoder
 
-So far, everything here is about single pictures, which are the same as the key frames of videos. None
-of them were used while the encoder was developed.
+None of these pictures and videos were used to choose settings while the encoder was developed.
 
 ## Photos
 
@@ -101,3 +100,40 @@ If nothing may get lost (`--lossless`), the 8 files together have this size:
 | av1-tracer | 1258 |
 | PNG | 2272 |
 | WebP | 758 |
+
+## Videos
+
+These are 8 clips with 33 frames, 480x270 pixels and 10 bits per sample: a concert, a game, a lesson,
+a music video, news, sports, a television show and somebody who talks to the camera. The table compares
+our files with those from av1-tracer 0.2.0 at the same speed level. Both have one thread.
+
+| Speed | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 3.6 times | +1.8 % | +2.1 % | -2.4 % |
+| 5 | 3.6 times | +3.0 % | +4.5 % | -1.6 % |
+
+PSNR is measured in all frames, with 6 parts for luma and one for each color plane, and the other scores
+in every eighth frame.
+
+So for now, the videos are about as large as with AV1. Those with much motion are up to 13 % smaller, and
+those that hardly move are up to 11 % larger. One reason is that av1-tracer removes noise from frames
+that many others are predicted from. This encoder does not do that yet. Without it, the files from
+av1-tracer would be 2 to 3 % larger.
+
+One thread needs about 10 seconds per megapixel at the default speed.
+
+Compared with that, the other speed levels need this much time, and make files with this size at the same
+quality. This was measured with 17 frames and small parts of these clips (256x144 pixels):
+
+| Speed | Time | Size |
+| ---: | ---: | ---: |
+| 0 | 2.6 times | -3.1 % |
+| 1 | 1.6 times | -1.1 % |
+| 2 | 1 | |
+| 3 | 0.78 times | +1.4 % |
+| 4 | 0.49 times | +3.8 % |
+| 5 | 0.42 times | +4.5 % |
+| 6 | 0.33 times | +6.7 % |
+| 7 | 0.28 times | +8.1 % |
+| 8 | 0.26 times | +11.7 % |
+| 9 | 0.22 times | +17.1 % |

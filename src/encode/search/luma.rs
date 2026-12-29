@@ -215,12 +215,12 @@ fn find_candidates(tile: &mut Tile<Search>, block: &Block) -> Vec<(f32, Modes)> 
     candidates
 }
 
-/// If the estimate for a way to encode a block is so many times as high as that for another one, it is
-/// not tried.
+/// If the estimate for a way to encode a block is so many times as high as that for another one, it
+/// is not tried.
 const FACTOR: f32 = 1.5;
 
 /// In which ways the transform of a block can be split.
-fn tx_partitions(block: &Block, is_reduced: bool) -> [bool; 8] {
+pub fn tx_partitions(block: &Block, is_reduced: bool) -> [bool; 8] {
     let size = block.size.largest_transform();
     let (width, height) = (size.width(), size.height());
     let mut possible = [true; 8];

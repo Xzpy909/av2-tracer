@@ -26,6 +26,7 @@ use crate::matrices::OwnMatrices;
 use crate::motion::{MotionField, SavedMotion, SavedVectors};
 use crate::predict::{Layer, Mask, Prediction, Predictor, Rows, Scale, MASK_STRIDE, MAX_ROWS};
 use crate::symbol::{SymbolDecoder, Symbols};
+pub(crate) use candidates::MAX_CANDIDATES;
 use candidates::{VectorBank, WarpBank};
 pub(crate) use coefficients::{count_class, diagonal_order, Contexts, Order, NEXT_STATE};
 use compensation::{RefinedBlock, RefinedVectors};
@@ -107,8 +108,8 @@ impl Decoded {
         self.motions.truncate(1);
     }
 
-    /// Takes over some rows and columns of another frame, whose rows start somewhere else. Blocks still
-    /// have the numbers that their motion has there.
+    /// Takes over some rows and columns of another frame, whose rows start somewhere else. Blocks
+    /// still have the numbers that their motion has there.
     pub fn copy_part(
         &mut self,
         row: usize,
@@ -335,7 +336,7 @@ pub(crate) trait Coder: Symbols + Sized {
     ) {
     }
 
-    /// Predicts a block from other frames or from the same one. Gives false to leave it to the tile.
+    /// Predicts a block from other frames or the same one. Gives false to leave it to the tile.
     #[inline(always)]
     fn predict(_: &mut Tile<Self>, _: &Block) -> bool {
         false

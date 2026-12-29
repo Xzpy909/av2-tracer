@@ -1,7 +1,7 @@
 //! What the choices for the motion of a block cost, for the current probabilities.
 
 use super::costs::costs;
-use crate::block::Vector;
+use crate::block::{MotionMode, Vector};
 use crate::cdf::{Cdfs, VectorCdfs};
 
 /// What the differences between vectors cost. They have a precision of a quarter of a sample.
@@ -78,6 +78,12 @@ impl VectorCosts {
         // The signs
         bits + f32::from(u8::from(y > 0) + u8::from(x > 0))
     }
+
+    /// The bits for the difference between a vector and one of those that are known.
+    pub fn lowest(&self, known: &[Vector], vector: Vector) -> f32 {
+        let bits = known.iter().map(|&other| self.bits(vector + -other));
+        bits.fold(f32::INFINITY, f32::min)
+    }
 }
 
 /// How the motion of a block is given.
@@ -94,10 +100,21 @@ pub struct MotionCosts {
     pub vectors: VectorCosts,
     /// Whether a block comes from other frames, by the number of blocks around that do not.
     pub is_inter: [[f32; 2]; 4],
+    /// Whether it comes from two of them.
+    pub is_pair: [[f32; 2]; 5],
     /// Whether a reference is used, and not one of those after it. The first index says if blocks
     /// around use these more often, and the second one is the number of the reference.
     references: [[[f32; 2]; 6]; 3],
+    /// The same for the first and for the second one of two references. For the second one, it
+    /// matters whether it is on the other side of the frame.
+    first: [[[f32; 2]; 6]; 3],
+    second: [[[[f32; 2]; 6]; 2]; 3],
     modes: [[f32; 3]; 5],
+    /// Whether both vectors have one difference together, by whether the distances are different.
+    is_joint: [[f32; 2]; 2],
+    pair_modes: [[f32; 5]; 5],
+    /// That the difference for the second vector follows from that for the first as usual.
+    usual_scale: f32,
     /// Whether it is a later candidate.
     later: [[[f32; 2]; 5]; 3],
     /// By the number of blocks around without coefficients.
@@ -110,10 +127,24 @@ impl MotionCosts {
         MotionCosts {
             vectors: VectorCosts::new(&cdfs.vectors),
             is_inter: std::array::from_fn(|context| costs(&modes.is_inter[context])),
+            is_pair: std::array::from_fn(|context| costs(&modes.comp_mode[context])),
             references: std::array::from_fn(|context| {
                 std::array::from_fn(|number| costs(&modes.single_ref[context][number]))
             }),
+            first: std::array::from_fn(|context| {
+                std::array::from_fn(|number| costs(&modes.comp_ref0[context][number]))
+            }),
+            second: std::array::from_fn(|context| {
+                std::array::from_fn(|side| {
+                    std::array::from_fn(|number| costs(&modes.comp_ref1[context][side][number]))
+                })
+            }),
             modes: std::array::from_fn(|context| costs(&modes.single_mode[context])),
+            is_joint: std::array::from_fn(|context| costs(&modes.is_joint[context])),
+            pair_modes: std::array::from_fn(|context| {
+                costs(&modes.compound_mode_non_joint[context])
+            }),
+            usual_scale: costs::<6, 5>(&modes.jmvd_scale_mode)[0],
             later: std::array::from_fn(|step| {
                 std::array::from_fn(|context| costs(&modes.drl_mode[step][context]))
             }),
@@ -121,21 +152,47 @@ impl MotionCosts {
         }
     }
 
-    /// The bits for a reference out of `count`, if `uses` tells how often blocks around use one.
-    pub fn of_reference(&self, number: usize, count: usize, uses: impl Fn(usize) -> usize) -> f32 {
-        let mut later: usize = (0..count).map(&uses).sum();
-        let mut bits = 0.0;
-        for i in 0..=number.min(count.saturating_sub(2)) {
-            let own = uses(i);
-            later -= own;
-            let popularity = match own.cmp(&later) {
-                std::cmp::Ordering::Less => 0,
-                std::cmp::Ordering::Equal => 1,
-                std::cmp::Ordering::Greater => 2,
-            };
-            bits += self.references[popularity][i][usize::from(i == number)];
+    /// The bits for a reference out of `count`.
+    pub fn of_reference(&self, popularity: &Popularity, number: usize, count: usize) -> f32 {
+        let last = number.min(count.saturating_sub(2));
+        (0..=last).map(|i| self.references[popularity.0[i]][i][usize::from(i == number)]).sum()
+    }
+
+    /// The bits for two references out of `count`. The first one has the lower number, which is not
+    /// above two. `is_across` tells whether others are on the other side of the frame.
+    pub fn of_references(
+        &self,
+        popularity: &Popularity,
+        [first, second]: [usize; 2],
+        count: usize,
+        is_across: impl Fn(usize) -> bool,
+    ) -> f32 {
+        debug_assert!(first < second && second < count && first <= 2);
+        let has_choice = |&i: &usize| i < 2 && i + 2 < count;
+        let bits: f32 = (0..=first)
+            .filter(has_choice)
+            .map(|i| self.first[popularity.0[i]][i][usize::from(i == first)])
+            .sum();
+        let others = first + 1..=second.min(count - 2);
+        let side = |i: usize| usize::from(is_across(i));
+        others.fold(bits, |bits, i| {
+            bits + self.second[popularity.0[i]][side(i)][i][usize::from(i == second)]
+        })
+    }
+
+    /// The bits for the mode of a block with two references.
+    pub fn of_pair_mode(&self, context: usize, mode: MotionMode, is_uneven: bool) -> f32 {
+        let joint = self.is_joint[usize::from(is_uneven)];
+        match MotionMode::PAIRS.iter().position(|&other| other == mode) {
+            Some(number) => joint[0] + self.pair_modes[context][number],
+            None => joint[1] + self.usual_scale,
         }
-        bits
+    }
+
+    /// The bits for the number of a candidate, which can go up to `last`.
+    pub fn of_candidate(&self, context: usize, index: usize, last: usize) -> f32 {
+        let flags = 0..last.min(index + 1);
+        flags.map(|i| self.later[i.min(2)][context][usize::from(index > i)]).sum()
     }
 
     /// The bits for the way in which a vector is given, without its difference. The candidate can
@@ -145,9 +202,30 @@ impl MotionCosts {
             Kind::Near(index) => (0, index),
             Kind::New(index) => (2, index),
         };
-        let flags =
-            (0..last.min(index + 1)).map(|i| self.later[i.min(2)][context][usize::from(index > i)]);
-        self.modes[context][mode] + flags.sum::<f32>()
+        self.modes[context][mode] + self.of_candidate(context, index, last)
+    }
+}
+
+/// Whether the blocks around use a reference less often than those after it, as often, or more
+/// often, by its number.
+#[derive(Clone, Copy, Debug)]
+pub struct Popularity([usize; 8]);
+
+impl Popularity {
+    /// Takes the number of references, and how often blocks around use each one.
+    pub fn new(count: usize, uses: impl Fn(usize) -> usize) -> Self {
+        let mut later = 0;
+        let mut popularity = [1; 8];
+        for number in (0..count.min(8)).rev() {
+            let own = uses(number);
+            popularity[number] = match own.cmp(&later) {
+                std::cmp::Ordering::Less => 0,
+                std::cmp::Ordering::Equal => 1,
+                std::cmp::Ordering::Greater => 2,
+            };
+            later += own;
+        }
+        Popularity(popularity)
     }
 }
 

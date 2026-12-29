@@ -42,6 +42,9 @@ pub(super) struct Effort {
     /// How much more than the best way a way to split a superblock may seem to cost, so that it is
     /// tried too.
     pub slack: f32,
+    /// Blocks with motion are tried both whole and split if one of them seems to cost only this
+    /// much more than the other, as a part of the cost. With 0, this does not happen.
+    pub doubt: f32,
     /// How many modes of the draft are compared for each block, and how many of them are encoded.
     pub candidates: usize,
     pub modes: usize,
@@ -62,6 +65,8 @@ pub(super) struct Effort {
     pub tried_motions: usize,
     /// Whether other filters for places between samples are tried.
     pub motion_filters: bool,
+    /// The highest number of the ways to split the transform of such a block that are tried.
+    pub motion_transforms: usize,
 
     /// How many types of transforms each mode tries.
     pub types: usize,
@@ -109,6 +114,7 @@ impl Effort {
             margin: if speed < 2 { 0.13 } else { 0.09 },
 
             slack: if speed == 0 { 2.0 } else { 0.0 },
+            doubt: [0.15, 0.06, 0.05, 0.04, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0][speed],
             candidates: [6, 4, 4, 2, 2, 2, 2, 1, 1, 1][speed],
             modes: [4, 3, 3, 2, 2, 2, 1, 1, 1, 1][speed],
             lines: match is_lossless {
@@ -117,12 +123,13 @@ impl Effort {
             },
             copies: [3, 2, 2, 1, 1, 1, 1, 1, 1, 1][speed],
 
-            references: [6, 4, 3, 3, 2, 2, 2, 1, 1, 1][speed],
+            references: [6, 4, 3, 3, 2, 2, 2, 2, 2, 2][speed],
             vectors: [600, 400, 300, 200, 150, 100, 80, 60, 40, 30][speed],
             centers: [64, 32, 24, 16, 12, 8, 6, 4, 3, 2][speed],
-            motions: [4, 3, 3, 2, 2, 2, 2, 1, 1, 1][speed],
-            tried_motions: [3, 2, 1, 1, 1, 1, 1, 1, 1, 1][speed],
+            motions: [6, 6, 5, 4, 4, 4, 2, 2, 2, 1][speed],
+            tried_motions: [4, 3, 3, 2, 2, 2, 1, 1, 1, 1][speed],
             motion_filters: speed < 6,
+            motion_transforms: [3, 3, 3, 3, 3, 3, 2, 1, 0, 0][speed],
 
             types: [6, 6, 6, 4, 4, 4, 4, 3, 3, 3][speed],
             transforms: if speed == 0 { 7 } else { 0 },
@@ -169,6 +176,7 @@ mod tests {
                         effort.centers,
                         effort.motions,
                         effort.tried_motions,
+                        effort.motion_transforms,
                         effort.types,
                         effort.transforms,
                         effort.secondary_sets,
