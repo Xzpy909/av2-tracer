@@ -7,9 +7,9 @@ use crate::header::{
     coefficient_count, filter_shape, has_coefficient, restoration_kinds, CandidateOrder, Cdef,
     Choice, ChromaLayout, ChromaPosition, ColorInfo, Cropping, FilterSources, FilterTools, Filters,
     FrameFields, FrameHeader, FrameKind, GuidedFilter, IntraTools, Layers, MotionTools,
-    PartitionTools, Quantization, Restoration, RestorationKind, SampleOffsets, SequenceHeader,
-    StreamInfo, TileInfo, TileLimits, TransformTools, WienerFilter, FRAME_FILTER_COUNTS,
-    WIENER_RANGES,
+    PartitionTools, Quantization, Restoration, RestorationKind, SampleOffsets, Segmentation,
+    SequenceHeader, StreamInfo, TileInfo, TileLimits, TransformTools, WienerFilter,
+    FRAME_FILTER_COUNTS, WIENER_RANGES,
 };
 
 /// The width and height of superblocks.
@@ -482,8 +482,22 @@ fn write_with_blocks(
 
     let quantization = &header.quantization;
     write_quantization(w, sequence, quantization);
-    w.flag(false); // Segments
-    w.flag(false); // Matrices
+    write_segmentation(w, sequence, &header.segmentation);
+    w.flag(quantization.matrix_levels.is_some());
+    if quantization.matrix_levels.is_some() {
+        // All segments have the same matrices.
+        if header.segmentation.enabled {
+            w.bits(0, 2);
+        }
+        let [y, u, _] = quantization.large_matrix_levels;
+        w.bits(y.into(), 4);
+        if sequence.info.layout.planes() > 1 {
+            w.flag(u == y);
+            if u != y {
+                w.bits(u.into(), 4);
+            }
+        }
+    }
     if quantization.base_index > 0 {
         w.flag(quantization.block_change_shift.is_some());
         if let Some(shift) = quantization.block_change_shift {
@@ -517,6 +531,21 @@ fn write_quantization(w: &mut BitWriter, sequence: &SequenceHeader, settings: &Q
     debug_assert!(tools.equal_ac_dc && !tools.separate_uv_delta);
     if sequence.info.layout.planes() > 1 && tools.frame_uv_ac {
         write_change(settings.ac_change[1] - tools.base_uv_ac);
+    }
+}
+
+fn write_segmentation(w: &mut BitWriter, sequence: &SequenceHeader, segmentation: &Segmentation) {
+    w.flag(segmentation.enabled);
+    if !segmentation.enabled {
+        return;
+    }
+    for segment in &segmentation.segments[..sequence.max_segments] {
+        w.flag(segment.quantizer_change.is_some());
+        if let Some(change) = segment.quantizer_change {
+            w.signed(change, 10);
+        }
+        w.flag(segment.skip);
+        w.flag(segment.global_motion);
     }
 }
 
@@ -811,10 +840,11 @@ pub(super) fn write_colors(color: &ColorInfo) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::bits::BitReader;
-    use crate::encode::effort::DEFAULT_SPEED;
+    use crate::encode::effort::{Kind, DEFAULT_SPEED};
     use crate::encode::tests::Random;
     use crate::header::{
-        max_index, offset_unit_log2, CdefStrength, FilterContext, FrameFilters, KnownHeaders, Slots,
+        max_index, offset_unit_log2, CdefStrength, FilterContext, FrameFilters, KnownHeaders,
+        Slots, MATRIX_NONE,
     };
     use crate::obu::ObuKind;
 
@@ -829,7 +859,7 @@ mod tests {
         {
             for layout in [Monochrome, Yuv420, Yuv422, Yuv444] {
                 for (bit_depth, single) in [(8, false), (10, false), (8, true), (10, true)] {
-                    let effort = Effort::new(DEFAULT_SPEED, false);
+                    let effort = Effort::new(DEFAULT_SPEED, Kind::Video);
                     let mut sequence = sequence_header(size, bit_depth, layout, single, &effort);
                     let parsed = SequenceHeader::parse(&write_sequence(&sequence)).unwrap();
                     assert_eq!(parsed, sequence);
@@ -839,15 +869,24 @@ mod tests {
 
                     let has_chroma = layout != Monochrome;
                     let change = if has_chroma { [0, -3, 5, 40, -64, 0, 1][i] } else { 0 };
+                    let [y, color] = [[1, 1], [15, 6], [14, 0]][i % 3];
+                    let color = if has_chroma { color } else { y };
+                    let levels = [y, color, color];
+                    let has_matrices = [true, true, false, false, true, true, false][i];
+                    let mut matrix_levels = [[MATRIX_NONE; 3]; 16];
+                    matrix_levels[..sequence.max_segments].fill(levels);
                     let quantization = Quantization {
                         base_index: [1, 40, 255, 0, 100, 7, 77][i].min(max_index(bit_depth)),
                         dc_change: [0, change, change],
                         ac_change: [0, change, change],
                         block_change_shift: [None, Some(2), None, None, Some(0), None, None][i],
+                        matrix_levels: has_matrices.then_some(matrix_levels),
+                        large_matrix_levels: if has_matrices { levels } else { [0; 3] },
                         ..Default::default()
                     };
                     let order = if single { 0 } else { 3 * i as i32 };
-                    let header = key_frame_header(&sequence, order, size, quantization).unwrap();
+                    let header =
+                        key_frame_header(&sequence, order, size, quantization.clone()).unwrap();
                     let filters = Filters {
                         deblocking: match i {
                             0 => [Some(0), None, None, None],
@@ -857,7 +896,19 @@ mod tests {
                         },
                         ..header.filters.clone()
                     };
-                    let header = FrameHeader { filters, screen_content: i == 2, ..header };
+                    let mut segmentation = Segmentation::default();
+                    if i % 2 == 1 && quantization.base_index > 0 {
+                        segmentation.enabled = true;
+                        segmentation.updates = true;
+                        segmentation.last_active = i;
+                        for (number, segment) in
+                            segmentation.segments.iter_mut().enumerate().take(i + 1)
+                        {
+                            segment.quantizer_change = Some(20 * number as i32 - 6);
+                        }
+                    }
+                    let header =
+                        FrameHeader { filters, segmentation, screen_content: i == 2, ..header };
                     let tiles = vec![vec![7]; header.tiles.count()];
                     let data = write_key_frame(&sequence, &header, &tiles).unwrap();
 
@@ -875,6 +926,10 @@ mod tests {
                     assert_eq!(known.base_index, header.quantization.base_index);
                     assert_eq!(known.ac_change, header.quantization.ac_change);
                     assert_eq!(known.block_change_shift, header.quantization.block_change_shift);
+                    assert_eq!(known.matrix_levels, header.quantization.matrix_levels);
+                    let known_levels = known.large_matrix_levels;
+                    assert_eq!(known_levels, header.quantization.large_matrix_levels);
+                    assert_eq!(parsed.segmentation, header.segmentation);
                     assert_eq!((parsed.order, parsed.refreshes), (header.order, header.refreshes));
                     assert_eq!(parsed.screen_content, header.screen_content);
                     if parsed.tiles.count() > 1 {
@@ -994,7 +1049,7 @@ mod tests {
                 [Monochrome, Yuv420, Yuv422, Yuv444][i % 4]
             };
             let size = (16 + random.below(400), 16 + random.below(400));
-            let effort = Effort::new(DEFAULT_SPEED, false);
+            let effort = Effort::new(DEFAULT_SPEED, Kind::Video);
             let mut sequence = sequence_header(size, 10, layout, random.below(2) > 0, &effort);
             let mut flag = || random.below(3) > 0;
             let has_kinds = [[flag(), flag()], [false, flag()]];

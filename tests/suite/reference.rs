@@ -264,7 +264,7 @@ fn encoded_images() {
                     for (i, layout) in layouts.into_iter().enumerate() {
                         for bit_depth in [8, 10] {
                             let mut options = EncodeOptions::default();
-                            options.quality = 60;
+                            options.quality = [60, 20, 80, 95][i];
                             (options.layout, options.bit_depth) = (layout, Some(bit_depth));
                             let name = format!("{width}x{height}-{channels}-{i}-{bit_depth}");
                             let image = image_encoder::picture(width, height, channels);

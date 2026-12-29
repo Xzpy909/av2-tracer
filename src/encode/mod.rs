@@ -4,40 +4,40 @@ mod bits;
 mod effort;
 mod filters;
 mod headers;
+mod logarithm;
 mod plan;
 mod progress;
+mod quality;
 mod rows;
 mod search;
 mod symbol;
 mod transform;
+mod visibility;
 
 use crate::cdf::Cdfs;
 use crate::error::EncodeError;
 use crate::frame::{check_bit_depth, Frame, Picture};
 use crate::grid::Grid;
 use crate::header::{
-    max_index, Choice, ChromaLayout, ColorInfo, FrameHeader, FrameSize, Quantization,
-    SequenceHeader, StreamInfo,
+    max_index, ChromaLayout, ColorInfo, FrameHeader, FrameSize, Quantization, SequenceHeader,
+    StreamInfo,
 };
 use crate::matrices::OwnMatrices;
 use crate::motion::MotionField;
 use crate::obu::ObuKind;
 use crate::threads::{default_threads, Threads};
 use crate::tile::{Decoded, FilterChoices, FrameContext, Tile};
-use crate::transform::quantizer_step;
 use bits::write_obu;
 pub(crate) use effort::DEFAULT_SPEED;
-use effort::{Effort, FASTEST};
+use effort::{Effort, Kind, FASTEST};
 use filters::FilterSearch;
 use plan::{Plan, Writer};
+use quality::{choose_index, FrameQuality, Segments, BIT_PRICE};
 use rows::Rows;
 use std::ops::Range;
+use visibility::{fine_texture, Masking, WEIGHT_SIZE};
 
 pub use progress::{ImageFormat, ImageProgress, Progress};
-
-/// How much the sum of all squared errors may grow to save one bit. The unit is the square of the
-/// step between the levels of coefficients.
-const BIT_PRICE: f32 = 0.1;
 
 /// Settings for an [`Encoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,7 +156,7 @@ impl Encoder {
         check_color(frame.layout(), &frame.color())?;
         let frame = frame.with_bit_depth(self.settings.bit_depth.unwrap_or(10))?;
         let size = (frame.width(), frame.height());
-        let effort = Effort::new(self.settings.speed, false);
+        let effort = Effort::new(self.settings.speed, Kind::Video);
         let sequence =
             headers::sequence_header(size, frame.bit_depth(), frame.layout(), false, &effort);
         let format = (sequence, frame.color());
@@ -165,25 +165,18 @@ impl Encoder {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
 
-        let quantizer = self.settings.quantizer;
-        let quantization = quantization(sequence, quantizer.into());
+        let quantizer = Some(self.settings.quantizer.into());
         let progress = ImageProgress::default();
         let threads = Threads::new(self.settings.threads);
-        let KeyFrame { payload, output, .. } = encode_key_frame(
-            &frame,
-            sequence,
-            self.next,
-            quantization,
-            &effort,
-            threads,
-            &progress,
-        )?;
+        let KeyFrame { payload, output, quantizer, .. } =
+            encode_key_frame(&frame, sequence, self.next, quantizer, &effort, threads, &progress)?;
         let mut data = Vec::new();
         write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
         write_start(sequence, &frame.color(), &mut data);
         write_obu(ObuKind::ClosedLoopKey, &payload, &mut data);
         self.next += 1;
         self.progress.add_frame();
+        let quantizer = quantizer.clamp(1, 255) as u8;
         let contents = vec![EncodedFrame { layer: 0, quantizer, size: data.len() }];
         Ok(vec![Packet { data, frame: output, contents }])
     }
@@ -204,20 +197,28 @@ pub(crate) fn encode_image(
     threads: Threads,
     progress: &ImageProgress,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
+    let (picture, data) = encode_picture(frame, quantizer, speed, threads, progress)?;
+    Ok((picture.sequence.info, data))
+}
+
+/// Encodes a frame as a single picture. Also gives all the data that a decoder needs.
+fn encode_picture(
+    frame: &Frame,
+    quantizer: Option<i32>,
+    speed: u8,
+    threads: Threads,
+    progress: &ImageProgress,
+) -> Result<(KeyFrame, Vec<u8>), EncodeError> {
     check_color(frame.layout(), &frame.color())?;
     let size = (frame.width(), frame.height());
-    let effort = Effort::new(speed, quantizer.is_none());
+    let kind = if quantizer.is_none() { Kind::ExactPicture } else { Kind::Picture };
+    let effort = Effort::new(speed, kind);
     let sequence = headers::sequence_header(size, frame.bit_depth(), frame.layout(), true, &effort);
-    let quantization = match quantizer {
-        Some(quantizer) => quantization(&sequence, quantizer),
-        None => Quantization::default(),
-    };
-    let KeyFrame { payload, sequence, .. } =
-        encode_key_frame(frame, &sequence, 0, quantization, &effort, threads, progress)?;
+    let picture = encode_key_frame(frame, &sequence, 0, quantizer, &effort, threads, progress)?;
     let mut data = Vec::new();
-    write_start(&sequence, &frame.color(), &mut data);
-    write_obu(ObuKind::ClosedLoopKey, &payload, &mut data);
-    Ok((sequence.info, data))
+    write_start(&picture.sequence, &frame.color(), &mut data);
+    write_obu(ObuKind::ClosedLoopKey, &picture.payload, &mut data);
+    Ok((picture, data))
 }
 
 /// Writes what comes in front of each key frame.
@@ -250,60 +251,101 @@ fn check_color(layout: ChromaLayout, color: &ColorInfo) -> Result<(), EncodeErro
     }
 }
 
-/// How to scale coefficients, for a quantizer in the scale for 8 bits. With more bits, samples are
-/// larger, and so are the steps for the same quantizer.
-fn quantization(sequence: &SequenceHeader, quantizer: i32) -> Quantization {
-    let max = max_index(sequence.info.bit_depth);
-    let base_index = (quantizer + max as i32 - 255).clamp(1, max as i32) as usize;
-    let trellis = sequence.transform.trellis == Choice::On;
-    Quantization { base_index, trellis, ..Default::default() }
-}
-
 /// A frame that is encoded without looking at others.
 struct KeyFrame {
     /// The payload of its unit.
     payload: Vec<u8>,
     /// What decoders get.
     output: Frame,
+    /// The usual quantizer in the scale for 8 bits.
+    quantizer: i32,
     /// The sequence header that goes with it. For single pictures, this has just the tools that
     /// they use.
     sequence: SequenceHeader,
+}
+
+/// Chooses how much errors count in each part of a frame, and the usual steps between the levels of
+/// coefficients. The quantizer is in the scale for 8 bits. With more bits, samples are larger, and so
+/// are the steps for the same quantizer.
+fn choose_quality(
+    source: &[Grid<u16>],
+    size: (usize, usize),
+    sequence: &SequenceHeader,
+    is_rgb: bool,
+    quantizer: Option<i32>,
+    threads: Threads,
+) -> (Grid<f32>, Quantization) {
+    let Some(quantizer) = quantizer else {
+        let [rows, columns] = [size.1, size.0].map(|size| size.next_multiple_of(256));
+        let weights = Grid::new(rows / WEIGHT_SIZE, columns / WEIGHT_SIZE, 1.0);
+        return (weights, Quantization::default());
+    };
+    let (is_picture, bit_depth) = (sequence.single_picture, sequence.info.bit_depth);
+    let masking = if is_picture { Masking::PHOTO } else { Masking::VIDEO };
+    let mut weights = visibility::weights(&source[0], size, bit_depth, masking, threads);
+    let texture = is_picture.then(|| fine_texture(&source[0], &weights, size, bit_depth));
+    let max = max_index(bit_depth) as i32;
+    let usual = (quantizer + max - 255).clamp(1, max) as usize;
+    let index = choose_index(usual, &mut weights, bit_depth);
+    (weights, quality::quantization(sequence, is_rgb, index, usual, texture))
+}
+
+/// For all planes, samples that are similar to those that a decoder will have, and about how many
+/// bits the details in each square of 8x8 samples take.
+fn roughen(
+    source: &[Grid<u16>],
+    sequence: &SequenceHeader,
+    header: &FrameHeader,
+    quality: &FrameQuality,
+    threads: Threads,
+) -> (Vec<Grid<u16>>, Vec<Grid<f32>>) {
+    let max = (1 << sequence.info.bit_depth) - 1;
+    let rough = threads.in_parallel(source.iter().enumerate().collect(), |(plane, source)| {
+        let (shift_x, shift_y) = if plane > 0 { sequence.info.layout.shifts() } else { (0, 0) };
+        let rows = (4 * header.size.rows).next_multiple_of(64) >> shift_y;
+        if header.quantization.all_lossless {
+            return (source.clone(), Grid::new(rows / 8, source.stride() / 8, 0.0));
+        }
+        let step = quality.segments.usual_steps[plane];
+        let step_of = |row: usize, column: usize| {
+            let rows = row << shift_y..(row + 1) << shift_y;
+            let columns = column << shift_x..(column + 1) << shift_x;
+            let count = (rows.len() * columns.len()) as f32;
+            let weights = rows.flat_map(|row| quality.weights.row(row, columns.clone()));
+            step / (weights.sum::<f32>() / count).sqrt()
+        };
+        search::draft::roughen(source, rows, step_of, max)
+    });
+    rough.into_iter().unzip()
 }
 
 fn encode_key_frame(
     frame: &Frame,
     sequence: &SequenceHeader,
     order: i32,
-    quantization: Quantization,
+    quantizer: Option<i32>,
     effort: &Effort,
     threads: Threads,
     progress: &ImageProgress,
 ) -> Result<KeyFrame, EncodeError> {
     let size = (frame.width(), frame.height());
+    let source = fill_up(frame, &FrameSize::whole(size.0, size.1));
+    let is_rgb = frame.color().matrix == 0;
+    let (weights, quantization) =
+        choose_quality(&source, size, sequence, is_rgb, quantizer, threads);
     let mut header = headers::key_frame_header(sequence, order, size, quantization)?;
-    let source = fill_up(frame, &header.size);
-    let steps = steps(sequence, &header.quantization);
+    let segments = Segments::new(&header.quantization, &weights, sequence.info.bit_depth);
+    header.segmentation = segments.header();
+    let quality = FrameQuality { weights, segments };
     let mut decoded = Decoded::new(sequence, &header, &[]);
-    let max = (1 << sequence.info.bit_depth) - 1;
-    let rough = threads.in_parallel(
-        source.iter().zip(steps).enumerate().collect(),
-        |(plane, (source, step))| {
-            let shift = if plane > 0 { sequence.info.layout.shifts().1 } else { 0 };
-            let rows = (4 * header.size.rows).next_multiple_of(64) >> shift;
-            match header.quantization.all_lossless {
-                true => (source.clone(), Grid::new(rows / 8, source.stride() / 8, 0.0)),
-                false => search::draft::roughen(source, rows, step, max),
-            }
-        },
-    );
-    let (rough, details): (Vec<_>, Vec<_>) = rough.into_iter().unzip();
+    let (rough, details) = roughen(&source, sequence, &header, &quality, threads);
     let rows = Rows {
         sequence,
         header: &header,
         source: &source,
         rough: &rough,
         details: &details,
-        steps,
+        quality: &quality,
         effort,
         progress,
     };
@@ -311,9 +353,16 @@ fn encode_key_frame(
 
     let mut sequence = sequence.clone();
     if !header.quantization.all_lossless {
-        let weights = steps.map(|step| 1.0 / (BIT_PRICE * step * step));
-        let search =
-            FilterSearch { sequence: &sequence, source: &source, weights, effort, threads };
+        let usual = quality.segments.usual_steps;
+        let weights = usual.map(|step| 1.0 / (BIT_PRICE * step * step));
+        let search = FilterSearch {
+            sequence: &sequence,
+            source: &source,
+            weights,
+            visibility: &quality.weights,
+            effort,
+            threads,
+        };
         search.run(&mut header, &mut decoded);
     }
     if sequence.single_picture {
@@ -329,15 +378,10 @@ fn encode_key_frame(
         color: frame.color(),
         planes: decoded.planes,
     };
-    Ok(KeyFrame { payload, output: Frame::from_picture(picture), sequence })
-}
-
-/// The steps between the levels of coefficients in each plane, in the scale of samples.
-fn steps(sequence: &SequenceHeader, quantization: &Quantization) -> [f32; 3] {
-    let max = max_index(sequence.info.bit_depth);
-    quantization
-        .ac_change
-        .map(|change| quantizer_step(quantization.base_index, change, max) as f32 / 64.0)
+    let output = Frame::from_picture(picture);
+    let more_steps = max_index(sequence.info.bit_depth) as i32 - 255;
+    let quantizer = header.quantization.base_index as i32 - more_steps;
+    Ok(KeyFrame { payload, output, quantizer, sequence })
 }
 
 /// The areas of all tiles, as rows and columns in units of four luma samples.
@@ -498,21 +542,26 @@ pub(crate) mod tests {
         packet
     }
 
-    fn check_lossless(frame: &Frame, speed: u8) {
-        let progress = ImageProgress::default();
-        let (_, data) = encode_image(frame, None, speed, Threads::new(2), &progress).unwrap();
+    /// The same for a single picture. Without a quantizer, nothing gets lost.
+    fn check_picture(frame: &Frame, quantizer: Option<i32>, speed: u8) {
+        let (progress, threads) = (ImageProgress::default(), Threads::new(2));
+        let (picture, data) = encode_picture(frame, quantizer, speed, threads, &progress).unwrap();
         let mut decoder = Decoder::new();
         let mut decoded = decoder.decode(&data).unwrap();
         decoded.extend(decoder.finish());
         let (width, height, layout) = (frame.width(), frame.height(), frame.layout());
-        assert_same(frame, &decoded[0], &format!("{width}x{height} {layout:?}, speed {speed}"));
+        let name = format!("{width}x{height} {layout:?}, quantizer {quantizer:?}, speed {speed}");
+        assert_same(&picture.output, &decoded[0], &name);
+        if quantizer.is_none() {
+            assert_same(frame, &decoded[0], &name);
+        }
     }
 
     #[test]
     fn lossless() {
         for (width, height) in [(8, 8), (17, 15), (64, 64), (100, 75)] {
             for layout in ALL_LAYOUTS {
-                check_lossless(&test_frame(width, height, 8, layout), DEFAULT_SPEED);
+                check_picture(&test_frame(width, height, 8, layout), None, DEFAULT_SPEED);
             }
         }
     }
@@ -523,7 +572,8 @@ pub(crate) mod tests {
             let frame = test_frame(100, 75, bit_depth, layout);
             for speed in 0..=EncoderSettings::MAX_SPEED {
                 check(&frame, EncoderSettings { speed, ..Default::default() });
-                check_lossless(&frame, speed);
+                check_picture(&frame, Some(100), speed);
+                check_picture(&frame, None, speed);
             }
         }
     }
@@ -554,23 +604,14 @@ pub(crate) mod tests {
     #[test]
     fn filters_help() {
         let progress = ImageProgress::default();
-        let usual = Effort::new(DEFAULT_SPEED, false);
+        let usual = Effort::new(DEFAULT_SPEED, Kind::Video);
         for layout in [ChromaLayout::Yuv420, ChromaLayout::Yuv444] {
             let frame = test_frame(150, 100, 8, layout);
             let sequence = headers::sequence_header((150, 100), 8, layout, true, &usual);
-            let quantization = quantization(&sequence, 140);
             let error_with = |effort: Effort| {
                 let threads = Threads::new(2);
-                let quantization = quantization.clone();
-                let result = encode_key_frame(
-                    &frame,
-                    &sequence,
-                    0,
-                    quantization,
-                    &effort,
-                    threads,
-                    &progress,
-                );
+                let result =
+                    encode_key_frame(&frame, &sequence, 0, Some(140), &effort, threads, &progress);
                 error(&frame, &result.unwrap().output)
             };
             let none = Effort {
@@ -614,8 +655,11 @@ pub(crate) mod tests {
             for bit_depth in [8, 10] {
                 for layout in ALL_LAYOUTS {
                     let frame = test_frame(width, height, bit_depth, layout);
-                    for quantizer in [1, 60, 130, 255] {
+                    for quantizer in [1, 130, 255] {
                         check(&frame, EncoderSettings { quantizer, ..Default::default() });
+                    }
+                    for quantizer in [-40, 60, 130, 255] {
+                        check_picture(&frame, Some(quantizer), DEFAULT_SPEED);
                     }
                 }
             }

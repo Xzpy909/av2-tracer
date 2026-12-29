@@ -280,8 +280,8 @@ fn image_properties(image: &Image, info: &StreamInfo, color: &ColorInfo) -> Vec<
 /// av1-tracer does with the same quality. The best qualities depend on the number of bits.
 fn quantizer(quality: u8, bit_depth: u8) -> i32 {
     /// For the qualities 0, 10, 20 and so on. The others lie on a line between two of them.
-    const QUANTIZERS: [i32; 11] = [205, 188, 171, 155, 139, 124, 110, 99, 86, 66, 17];
-    const WITH_10_BITS: [i32; 11] = [205, 188, 171, 155, 139, 124, 109, 98, 82, 55, -27];
+    const QUANTIZERS: [i32; 11] = [200, 184, 168, 152, 136, 122, 109, 99, 86, 65, 17];
+    const WITH_10_BITS: [i32; 11] = [200, 184, 168, 152, 136, 122, 108, 98, 82, 55, -19];
     let quantizers = if bit_depth > 8 { WITH_10_BITS } else { QUANTIZERS };
     let (index, rest) = (usize::from(quality / 10), i32::from(quality % 10));
     let first = quantizers[index];
@@ -297,7 +297,7 @@ mod tests {
     fn qualities() {
         assert_eq!(
             [0, 5, 80, 99, 100].map(|quality| quantizer(quality, 8)),
-            [205, 197, 86, 22, 17]
+            [200, 192, 86, 22, 17]
         );
         for bit_depth in [8, 10] {
             for quality in 0..100 {

@@ -218,11 +218,8 @@ impl<S: Coder> Tile<'_, S> {
         Ok(())
     }
 
-    pub(super) fn read_segment(&mut self, block: &Block) -> Result<u8> {
-        let segmentation = &self.header.segmentation;
-        if !segmentation.enabled {
-            return Ok(0);
-        }
+    /// The segment that a block is likely to have, and the context for reading it.
+    pub(crate) fn predict_segment(&self, block: &Block) -> (u8, usize) {
         let (row, column) = (block.row, block.column);
         let segment = |row: usize, column: usize| self.output.blocks[(row, column)].segment;
         let above = block.has_above.then(|| segment(row - 1, column));
@@ -242,18 +239,32 @@ impl<S: Coder> Tile<'_, S> {
             },
             _ => 0,
         };
+        (expected, context)
+    }
+
+    pub(super) fn read_segment(&mut self, block: &Block) -> Result<u8> {
+        let segmentation = &self.header.segmentation;
+        if !segmentation.enabled {
+            return Ok(0);
+        }
+        let (expected, context) = self.predict_segment(block);
         if block.info.skip && !self.header.quantization.lossless.contains(&true) {
             return Ok(expected);
         }
-        let cdfs = &mut self.cdfs.modes;
-        let is_high =
-            self.sequence.max_segments > 8 && self.symbols.flag(&mut cdfs.seg_id_ext_flag[context]);
-        let difference = if is_high {
-            8 + self.symbols.symbol(&mut cdfs.segment_id_ext[context])
-        } else {
-            self.symbols.symbol(&mut cdfs.segment_id[context])
-        };
         let count = segmentation.last_active + 1;
+        // Encoders know the segment.
+        let known = match S::IS_ENCODER {
+            true => segment_difference(block.info.segment, expected, count),
+            false => 0,
+        };
+        let cdfs = &mut self.cdfs.modes;
+        let is_high = self.sequence.max_segments > 8
+            && self.symbols.code_flag(&mut cdfs.seg_id_ext_flag[context], known >= 8);
+        let difference = if is_high {
+            8 + self.symbols.code(&mut cdfs.segment_id_ext[context], known.saturating_sub(8))
+        } else {
+            self.symbols.code(&mut cdfs.segment_id[context], known)
+        };
         let segment = undo_difference(difference, usize::from(expected), count);
         match segment {
             Some(segment) if segment < count => Ok(segment as u8),
@@ -595,6 +606,14 @@ fn undo_difference(difference: usize, expected: usize, count: usize) -> Option<u
     } else {
         expected.checked_sub(difference / 2)
     }
+}
+
+/// The opposite, for encoders.
+pub(crate) fn segment_difference(segment: u8, expected: u8, count: usize) -> usize {
+    let is_right = |&difference: &usize| {
+        undo_difference(difference, expected.into(), count) == Some(segment.into())
+    };
+    (0..count).find(is_right).unwrap_or(0)
 }
 
 #[cfg(test)]

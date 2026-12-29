@@ -7,7 +7,7 @@
 use super::blocks::{Blocks, DetailCheck, Node, UNITS};
 use super::costs::{LUMA_MODES, TOO_MUCH};
 use super::directions::{Directions, FIRST_DIRECTION};
-use super::estimate::{cost_of_coefficients, LOG_FACTOR};
+use super::estimate::{cost_of_coefficients, cost_of_visible, LOG_FACTOR};
 use super::lossless::Squares;
 use super::transforms::{choose_type, Types};
 use super::Search;
@@ -210,6 +210,7 @@ impl Drafter<'_, '_, '_> {
         let best_split = found.costs.iter().copied().fold(TOO_MUCH, f32::min);
         if allowed[Partition::None as usize] && self.draft.details.fits(number, node) {
             found.partition_bits[0] = bits_of_partition(self.tile, Partition::None);
+            self.tile.symbols.start_draft((part.row, part.column), size);
             let cost = match self.tile.header.quantization.all_lossless {
                 true => self.choose_lossless(number, &mut found),
                 false => self.estimate_block(number, &mut found),
@@ -277,7 +278,7 @@ impl Drafter<'_, '_, '_> {
         self.collect(number);
         let mut ranking = [(TOO_MUCH, 0u8); LUMA_MODES];
         let mut count = 0;
-        let factor = LOG_FACTOR * self.tile.symbols.scales[0].inverse_step;
+        let factor = self.tile.symbols.scales[0].log_factor;
         for mode in (0..LUMA_MODES).filter(|&mode| is_candidate[mode]) {
             let (area, lost) = self.predict(number, mode);
             let search = &mut self.tile.symbols;
@@ -290,7 +291,8 @@ impl Drafter<'_, '_, '_> {
                 &mut search.buffers,
             );
             let bits = search.costs().1.luma[context][usize::from(places[mode])];
-            let cost = cost_of_coefficients(&search.coefficients[0][..area], factor) + lost;
+            let matrix = search.matrix(0, size, TxType::DctDct);
+            let cost = cost_of_visible(&search.coefficients[0][..area], matrix, factor) + lost;
             ranking[count] = (cost + bits, mode as u8);
             count += 1;
         }
@@ -448,6 +450,8 @@ impl Drafter<'_, '_, '_> {
     /// Estimates what the coefficients of a block cost if it has a single transform.
     fn cost_of_transform(&mut self, number: usize, mode: usize) -> f32 {
         let node = &self.draft.blocks.nodes[number];
+        let place = (self.root.row + node.row, self.root.column + node.column);
+        self.tile.symbols.start_draft(place, node.size);
         let size = node.size.largest_transform();
         self.collect(number);
         let block = self.block(number, mode);
@@ -459,7 +463,7 @@ impl Drafter<'_, '_, '_> {
         let count = self.tile.symbols.effort.draft_types;
         let has_states = self.tile.header.quantization.trellis;
         let search = &mut self.tile.symbols;
-        lost + choose_type(search, &types, size, &contexts, zero_bits, has_states, count, None)
+        lost + choose_type(search, &types, size, &contexts, zero_bits, has_states, count, None).all
     }
 }
 
@@ -500,17 +504,23 @@ pub fn subtract(
 }
 
 /// Makes a plane similar to what decoders get, by transforming and rounding squares of 8x8 samples.
-/// Also estimates how many bits the details in each of them take.
-pub fn roughen(source: &Grid<u16>, rows: usize, step: f32, max: i32) -> (Grid<u16>, Grid<f32>) {
+/// Also estimates how many bits the details in each of them take. `step_of` gives the step for the
+/// row and column of a square.
+pub fn roughen(
+    source: &Grid<u16>,
+    rows: usize,
+    step_of: impl Fn(usize, usize) -> f32,
+    max: i32,
+) -> (Grid<u16>, Grid<f32>) {
     let mut output = source.clone();
     let columns = source.stride();
     let mut details = Grid::new(rows / 8, columns / 8, 0.0);
     let mut buffers = Default::default();
     let mut samples = [0.0; 64];
     let mut coefficients = [0.0; 64];
-    let factor = LOG_FACTOR / step;
     for y in (0..rows).step_by(8) {
         for x in (0..columns).step_by(8) {
+            let step = step_of(y / 8, x / 8);
             for (i, row) in samples.chunks_exact_mut(8).enumerate() {
                 for (value, &sample) in row.iter_mut().zip(source.row(y + i, x..x + 8)) {
                     *value = f32::from(sample as i16);
@@ -519,7 +529,7 @@ pub fn roughen(source: &Grid<u16>, rows: usize, step: f32, max: i32) -> (Grid<u1
             let size = TxSize::new(3, 3);
             transform(size, TxType::DctDct, &samples, &mut coefficients, &mut buffers);
             let mean = std::mem::take(&mut coefficients[0]);
-            details[(y / 8, x / 8)] = cost_of_coefficients(&coefficients, factor);
+            details[(y / 8, x / 8)] = cost_of_coefficients(&coefficients, LOG_FACTOR / step);
             coefficients[0] = mean;
             for value in &mut coefficients {
                 let level = (value.abs() / step + 0.35) as i32;
@@ -549,7 +559,7 @@ mod tests {
         for (y, x) in (0..8).flat_map(|y| (8..24).map(move |x| (y, x))) {
             source[(y, x)] += random.below(if x < 16 { 3 } else { 100 }) as u16;
         }
-        let (rough, details) = roughen(&source, 8, 12.0, 255);
+        let (rough, details) = roughen(&source, 8, |_, _| 12.0, 255);
         let samples = |plane: &Grid<u16>, square: usize| -> Vec<u16> {
             let columns = 8 * square..8 * (square + 1);
             (0..8).flat_map(|y| plane.row(y, columns.clone()).to_vec()).collect()

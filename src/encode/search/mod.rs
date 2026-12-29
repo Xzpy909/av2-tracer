@@ -16,19 +16,21 @@ mod transforms;
 use super::effort::Effort;
 use super::plan::{Modes, Plan, PlanReader};
 use super::progress::ImageProgress;
-use super::symbol::BitCounter;
+use super::quality::{Segments, BIT_PRICE};
+use super::symbol::{bits_of, BitCounter};
 use super::transform::{shrink, Buffers};
-use super::BIT_PRICE;
-use crate::block::{Partition, TxSize};
+use super::visibility::WEIGHT_SIZE;
+use crate::block::{BlockSize, Partition, TxClass, TxSize, TxType};
 use crate::grid::Grid;
 use crate::symbol::Symbols;
-use crate::tile::{Area, Block, Coder, Part, SavedEdges, Tile, Tree};
+use crate::tile::{segment_difference, Area, Block, Coder, Part, SavedEdges, Tile, Tree};
 use comparison::{Comparison, Slot};
 use costs::{CoefficientCosts, ModeCosts, TOO_MUCH};
-use estimate::energy;
+use estimate::{energy, LOG_FACTOR};
 use levels::{LevelChooser, MAX_COUNT};
+use transforms::Costs;
 
-/// How errors in a plane count.
+/// How errors of a block count in a plane.
 #[derive(Clone, Copy, Default)]
 struct PlaneScale {
     /// One divided by the step between the levels of coefficients. These have the same scale as
@@ -38,6 +40,8 @@ struct PlaneScale {
     weight: f32,
     /// How many bits a squared error of one step is worth.
     step_weight: f32,
+    /// What `cost_of_coefficients` needs.
+    log_factor: f32,
 }
 
 /// What the search is doing at the moment.
@@ -65,11 +69,18 @@ pub(super) struct Search<'a> {
     rough: &'a [Grid<u16>],
     /// About how many bits the details in each square of 8x8 samples take, by plane.
     details: &'a [Grid<f32>],
+    /// How much errors count in each square of 8x8 luma samples.
+    weights: &'a Grid<f32>,
+    segments: &'a Segments,
+    /// The number of the segment of the current block.
+    segment: u8,
     draft: draft::Draft,
     chroma_draft: chroma::Draft,
     /// To check the search, what the last coefficients should take.
     expected: Option<ExpectedBits>,
     scales: [PlaneScale; 3],
+    /// What the errors of the current block are worth so far, in bits.
+    error_cost: f32,
     progress: &'a ImageProgress,
     counter: BitCounter,
     stage: Stage,
@@ -94,29 +105,27 @@ pub(super) struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    /// The steps are those between coefficients in each plane, for coefficients of the size that
-    /// `transform` gives them.
     pub fn new(
         source: &'a [Grid<u16>],
         rough: &'a [Grid<u16>],
         details: &'a [Grid<f32>],
-        steps: [f32; 3],
+        weights: &'a Grid<f32>,
+        segments: &'a Segments,
         effort: &Effort,
         progress: &'a ImageProgress,
     ) -> Self {
-        let scales = steps.map(|step| PlaneScale {
-            inverse_step: 1.0 / step,
-            weight: 1.0 / (BIT_PRICE * step * step),
-            step_weight: 1.0 / BIT_PRICE,
-        });
         Search {
             source,
             rough,
             details,
+            weights,
+            segments,
+            segment: 0,
             draft: Default::default(),
             chroma_draft: Default::default(),
             expected: None,
-            scales,
+            scales: Default::default(),
+            error_cost: 0.0,
             progress,
             counter: BitCounter::default(),
             stage: Stage::Following,
@@ -135,6 +144,46 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// The average of what a grid has for each 8x8 luma samples of a block.
+    fn average(grid: &Grid<f32>, (row, column): (usize, usize), size: BlockSize) -> f32 {
+        const UNITS: usize = WEIGHT_SIZE / 4;
+        let rows = row / UNITS..(row + size.rows()).div_ceil(UNITS);
+        let columns = column / UNITS..(column + size.columns()).div_ceil(UNITS);
+        let count = rows.len() * columns.len();
+        let sums = rows.map(|row| grid.row(row, columns.clone()).iter().sum::<f32>());
+        sums.sum::<f32>() / count as f32
+    }
+
+    /// Prepares for a block without knowing the segments of the blocks around it.
+    fn start_draft(&mut self, place: (usize, usize), size: BlockSize) {
+        let weight = Self::average(self.weights, place, size);
+        self.start_block(place, size, self.segments.find(weight) as u8);
+    }
+
+    /// Prepares for a block in a certain segment: finds out how much its errors count.
+    fn start_block(&mut self, place: (usize, usize), size: BlockSize, segment: u8) {
+        let weight = Self::average(self.weights, place, size);
+        self.segment = segment;
+        let steps = self.segments.steps[usize::from(self.segment)];
+        let root = weight.sqrt();
+        for (plane, scale) in self.scales.iter_mut().enumerate() {
+            let (step, usual) = (steps[plane], self.segments.usual_steps[plane]);
+            let weight = weight / (BIT_PRICE * usual * usual);
+            *scale = PlaneScale {
+                inverse_step: 1.0 / step,
+                weight,
+                step_weight: weight * step * step,
+                log_factor: LOG_FACTOR * root / usual,
+            };
+        }
+    }
+
+    /// The matrix for a transform of the current block, if the type has one.
+    fn matrix(&self, plane: usize, size: TxSize, kind: TxType) -> Option<&'a [f32]> {
+        let has_one = kind != TxType::Identity && kind.class() == TxClass::TwoD;
+        self.segments.matrix(self.segment, plane, size).filter(|_| has_one)
+    }
+
     /// Prepares the differences in `whole` for a transform, which makes 32 values out of 64 samples
     /// in a row. Gives what the details cost that get lost.
     fn shrink(&mut self, size: TxSize, plane: usize) -> f32 {
@@ -145,16 +194,18 @@ impl<'a> Search<'a> {
         }
         let whole = energy(&self.whole[..size.width() * size.height()]);
         let coded = energy(&self.shrunk[..coded.width() * coded.height()]);
-        (whole - coded).max(0.0) * self.scales[plane].weight
+        // These have even higher frequencies than the last coefficient.
+        let matrix = self.matrix(plane, size, TxType::DctDct);
+        let factor = matrix.and_then(|matrix| matrix.last()).map_or(1.0, |last| last * last);
+        factor * (whole - coded).max(0.0) * self.scales[plane].weight
     }
 
-    /// Makes sure that the coefficients that come next take as many bits as they should. Their cost
-    /// also contains what their errors are worth.
-    fn expect_bits(&mut self, cost: f32, errors: f32) {
+    /// Makes sure that the coefficients that come next take as many bits as they should.
+    fn expect_bits(&mut self, costs: Costs) {
         // Large numbers are not exact.
-        let tolerance = 0.1 + 1e-6 * errors;
-        self.expected =
-            Some(ExpectedBits { start: self.counter.peek(), bits: cost - errors, tolerance });
+        let tolerance = 0.1 + 1e-6 * costs.errors;
+        let bits = costs.all - costs.errors;
+        self.expected = Some(ExpectedBits { start: self.counter.peek(), bits, tolerance });
     }
 
     /// Checks the last coefficients.
@@ -317,6 +368,13 @@ fn try_partition(
     if partition == Partition::None {
         let mut block = tile.new_block(part, tree);
         block.lossless = tile.header.quantization.all_lossless;
+        let place = (part.row, part.column);
+        // Blocks of the color planes have the segment of a luma block.
+        let segment = match tree {
+            Tree::Chroma => tile.output.blocks[place].segment,
+            _ => choose_segment(tile, &block),
+        };
+        tile.symbols.start_block(place, part.size, segment);
         let result = cost
             + match tree {
                 Tree::Chroma => chroma::search_block(tile, &block, limit - cost),
@@ -334,47 +392,42 @@ fn try_partition(
     cost
 }
 
+/// Chooses the segment of a block. Its steps should go with how well people see errors in the
+/// block, but the choice should not take many bits.
+fn choose_segment(tile: &Tile<Search>, block: &Block) -> u8 {
+    let search = &tile.symbols;
+    let place = (block.row, block.column);
+    let weight = Search::average(search.weights, place, block.size);
+    let best = search.segments.find(weight) as u8;
+    let (expected, context) = tile.predict_segment(block);
+    if best == expected {
+        return best;
+    }
+    let details = Search::average(&search.details[0], place, block.size)
+        * (block.size.width() * block.size.height()) as f32
+        / (WEIGHT_SIZE * WEIGHT_SIZE) as f32;
+    let count = search.segments.steps.len();
+    let cost = |segment: u8| {
+        let difference = segment_difference(segment, expected, count);
+        let bits = bits_of(&tile.cdfs.modes.segment_id[context], difference);
+        bits + details * search.segments.mismatch(segment.into(), weight)
+    };
+    let mut best = (cost(best), best);
+    for segment in best.1.min(expected)..=best.1.max(expected) {
+        let cost = cost(segment);
+        if cost < best.0 {
+            best = (cost, segment);
+        }
+    }
+    best.1
+}
+
 /// Encodes a block with modes that are already chosen, and gives its cost.
 fn try_block(tile: &mut Tile<Search>, block: &Block, modes: Modes) -> f32 {
-    tile.symbols.modes = modes;
+    tile.symbols.modes = Modes { segment: tile.symbols.segment, ..modes };
+    tile.symbols.error_cost = 0.0;
     tile.symbols.counter.take();
     tile.decode_block(*block).expect("the modes of the block are possible");
     tile.symbols.check_bits();
-    let bits = tile.symbols.counter.take();
-    let error = cost_of_errors(tile, block);
-    bits + error
-}
-
-/// What the differences between a block and its source are worth, in bits.
-fn cost_of_errors(tile: &Tile<Search>, block: &Block) -> f32 {
-    let frame = &tile.header.size;
-    let mut cost = 0.0;
-    for plane in 0..tile.layout.planes() {
-        let (row, column, size) = match (plane, block.tree, &block.chroma) {
-            (0, Tree::Luma | Tree::Shared, _) => (block.row, block.column, block.size),
-            (1.., _, Some(chroma)) => (chroma.row, chroma.column, chroma.size),
-            _ => continue,
-        };
-        let (x, y) = tile.shifts(plane);
-        // Only what is inside the frame counts.
-        let end =
-            |end: usize, limit: usize, shift: usize| (4 * end).min(limit).div_ceil(1 << shift);
-        let rows = (4 * row) >> y..end(row + size.rows(), frame.height, y);
-        let columns = (4 * column) >> x..end(column + size.columns(), frame.width, x);
-        let mut sum = 0u64;
-        for y in rows {
-            let a = tile.symbols.source[plane].row(y, columns.clone());
-            let b = tile.output.planes[plane].row(y, columns.clone());
-            sum += u64::from(squared_error(a, b));
-        }
-        cost += sum as f32 * tile.symbols.scales[plane].weight;
-    }
-    cost
-}
-
-/// The sum of the squared differences between two rows of samples.
-#[inline]
-fn squared_error(a: &[u16], b: &[u16]) -> u32 {
-    let differences = a.iter().zip(b).map(|(&a, &b)| i32::from(a as i16 - b as i16));
-    differences.map(|difference| (difference * difference) as u32).sum()
+    tile.symbols.counter.take() + tile.symbols.error_cost
 }

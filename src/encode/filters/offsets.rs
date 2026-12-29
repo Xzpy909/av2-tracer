@@ -16,7 +16,7 @@ const BANDS: usize = 8;
 const ONLY_BANDS: usize = 64;
 
 /// How many samples there are of some kind, and the sum of their errors.
-type Sum = (i32, i32);
+type Sum = (f32, f32);
 
 /// All thresholds from the smallest to the largest, with the number of the scale for the offsets.
 fn thresholds() -> [(i32, usize); THRESHOLDS] {
@@ -141,8 +141,8 @@ impl FilterSearch<'_> {
         let weight = 2.0 * self.weights[plane];
         let mut best = Best { cost: 0.0, offsets: None };
         for direction in 0..NEIGHBORS.len() {
-            let mut sums = vec![(0, 0); BANDS * KINDS * KINDS];
-            let mut only_bands = [(0, 0); ONLY_BANDS];
+            let mut sums = vec![(0.0, 0.0); BANDS * KINDS * KINDS];
+            let mut only_bands = [(0.0, 0.0); ONLY_BANDS];
             let handle = |y: usize, errors: &[i16], [middle, first, second]: [&[i16]; 3]| {
                 let samples = errors.iter().zip(middle).zip(first.iter().zip(second));
                 for (x, ((&error, &middle), (&first, &second))) in samples.enumerate() {
@@ -151,13 +151,14 @@ impl FilterSearch<'_> {
                     }
                     let band = (middle >> (bit_depth - 3)) as usize;
                     let (first, second) = (kind(first - middle), kind(second - middle));
+                    let weight = self.visibility_at(0, (x << shift_x, y));
                     let sum: &mut Sum = &mut sums[(band * KINDS + first) * KINDS + second];
-                    sum.0 += 1;
-                    sum.1 += i32::from(error);
+                    sum.0 += weight;
+                    sum.1 += weight * f32::from(error);
                     if direction == 0 {
                         let sum: &mut Sum = &mut only_bands[(middle >> (bit_depth - 6)) as usize];
-                        sum.0 += 1;
-                        sum.1 += i32::from(error);
+                        sum.0 += weight;
+                        sum.1 += weight * f32::from(error);
                     }
                 }
             };
@@ -193,7 +194,8 @@ impl FilterSearch<'_> {
                 let offset =
                     i32::from(offsets.offset((middle >> band_shift) as usize, differences));
                 let gain = &mut row[x << shift_x >> unit_log2];
-                *gain += (offset * (offset - 2 * i32::from(error))) as f32;
+                let weight = self.visibility_at(0, (x << shift_x, y));
+                *gain += weight * (offset * (offset - 2 * i32::from(error))) as f32;
             }
         };
         self.for_each_row(header, plane, luma, samples, offsets.direction, handle);
@@ -242,13 +244,13 @@ impl Best {
         weight: f32,
     ) {
         // The sums over all kinds that come before others
-        let mut before = vec![(0, 0); BANDS * (KINDS + 1) * (KINDS + 1)];
+        let mut before = vec![(0.0, 0.0); BANDS * (KINDS + 1) * (KINDS + 1)];
         let at = |band: usize, first: usize, second: usize| {
             (band * (KINDS + 1) + first) * (KINDS + 1) + second
         };
         for band in 0..BANDS {
             for first in 0..KINDS {
-                let mut row: Sum = (0, 0);
+                let mut row: Sum = (0.0, 0.0);
                 for second in 0..KINDS {
                     let sum = sums[(band * KINDS + first) * KINDS + second];
                     row = (row.0 + sum.0, row.1 + sum.1);
@@ -266,7 +268,7 @@ impl Best {
                 }
                 let ends = [0, low, if darker_only { KINDS } else { high }, KINDS];
                 let kinds = if darker_only { 2 } else { 3 };
-                let mut all = [[[(0, 0); 3]; 3]; BANDS];
+                let mut all = [[[(0.0, 0.0); 3]; 3]; BANDS];
                 for (band, all) in all.iter_mut().enumerate() {
                     for first in 0..kinds {
                         for second in 0..kinds {
@@ -286,7 +288,7 @@ impl Best {
                     for (offsets, all) in offsets.iter_mut().zip(all.chunks(step)) {
                         for first in 0..kinds {
                             for second in 0..kinds {
-                                let sum = all.iter().fold((0, 0), |sum: Sum, all| {
+                                let sum = all.iter().fold((0.0, 0.0), |sum: Sum, all| {
                                     let next = all[first][second];
                                     (sum.0 + next.0, sum.1 + next.1)
                                 });
@@ -316,14 +318,14 @@ impl Best {
 }
 
 fn add_up(sums: &[Sum]) -> Sum {
-    sums.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    sums.iter().fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
 
 /// Finds the best offset for some samples: its number, and what the cost changes by.
 fn best_offset((count, errors): Sum, scale: usize, weight: f32) -> (usize, f32) {
     let cost = |index: usize| {
         let offset = f32::from(SampleOffsets::OFFSETS[index]) * (scale + 1) as f32;
-        let change = offset * (offset * count as f32 - 2.0 * errors as f32);
+        let change = offset * (offset * count - 2.0 * errors);
         change * weight + (index + 1).min(7) as f32
     };
     let costs = (0..SampleOffsets::OFFSETS.len()).map(|index| (index, cost(index)));

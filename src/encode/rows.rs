@@ -7,6 +7,7 @@
 use super::effort::Effort;
 use super::plan::Plan;
 use super::progress::ImageProgress;
+use super::quality::FrameQuality;
 use super::search::Search;
 use super::{frame_context, tile_areas, NO_ERRORS};
 use crate::cdf::Cdfs;
@@ -31,7 +32,7 @@ pub(super) struct Rows<'a> {
     /// See `Search`.
     pub rough: &'a [Grid<u16>],
     pub details: &'a [Grid<f32>],
-    pub steps: [f32; 3],
+    pub quality: &'a FrameQuality,
     pub effort: &'a Effort,
     pub progress: &'a ImageProgress,
 }
@@ -118,8 +119,11 @@ impl Rows<'_> {
             details.part((frame.start / 2) >> shift..(frame.end / 2) >> shift)
         });
         let details: Vec<Grid<f32>> = details.collect();
+        let weights = self.quality.weights.part(frame.start / 2..frame.end / 2);
+        let [source, rough] = &parts;
+        let segments = &self.quality.segments;
         let search =
-            Search::new(&parts[0], &parts[1], &details, self.steps, self.effort, self.progress);
+            Search::new(source, rough, &details, &weights, segments, self.effort, self.progress);
         let mut output = Decoded::new(self.sequence, &header, &[]);
         let rows = 0..row.rows.end.min(frame.end) - first;
         let mut tile = Tile::new(&context, &mut output, rows, row.columns.clone(), search);

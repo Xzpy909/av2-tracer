@@ -23,6 +23,8 @@ pub(super) struct Plan {
 pub(super) struct Modes {
     /// The luma mode together with the change of its angle.
     pub joint_mode: u8,
+    /// The number of the group with the same quantizer.
+    pub segment: u8,
     pub skip_coding: bool,
     pub line: usize,
     pub second_line: bool,
@@ -39,6 +41,7 @@ impl Default for Modes {
     fn default() -> Self {
         Modes {
             joint_mode: 0,
+            segment: 0,
             skip_coding: false,
             line: 0,
             second_line: false,
@@ -56,6 +59,7 @@ impl Modes {
     /// Tells a block what was decided about it.
     pub fn apply(&self, block: &mut Block) {
         block.info.joint_mode = self.joint_mode;
+        block.info.segment = self.segment;
         block.info.skip_coding = self.skip_coding;
         block.info.matrix = self.matrix.is_some();
         (block.matrix_mode, block.matrix_transposed) = self.matrix.unwrap_or_default();

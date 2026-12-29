@@ -10,5 +10,7 @@
 - Speed levels from 0 to 9 for the encoder (`--speed`, `EncoderSettings::speed`, `EncodeOptions::speed`)
 - The encoder uses all processor cores
 - Photos from the encoder need about a third less data than at first, with the same quality
+- The encoder spends more bits where people see errors best, such as smooth areas, and fewer on texture.
+  Photos that look the same are smaller now.
 - Faster decoding of videos with the guided detail filter, and a bit faster of all others
 - All programs have `--version`
