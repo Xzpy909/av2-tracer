@@ -6,19 +6,16 @@
 
 use super::copies::Finished;
 use super::effort::Effort;
+use super::frame::{tile_areas, NO_ERRORS};
 use super::plan::Plan;
 use super::progress::ImageProgress;
 use super::quality::FrameQuality;
 use super::repeats::Repeats;
-use super::search::{Search, Sources};
-use super::{frame_context, tile_areas, NO_ERRORS};
-use crate::cdf::Cdfs;
+use super::search::{MotionSources, Search, Sources};
 use crate::grid::Grid;
-use crate::header::{FrameHeader, FrameSize, SequenceHeader};
-use crate::matrices::OwnMatrices;
-use crate::motion::MotionField;
+use crate::header::FrameSize;
 use crate::threads::{lock, Shared, Threads};
-use crate::tile::{Border, Decoded, Place, Tile};
+use crate::tile::{Border, Decoded, FrameContext, Place, Tile};
 use std::ops::Range;
 use std::sync::Mutex;
 
@@ -28,8 +25,7 @@ const LEAD: usize = 3;
 
 /// A frame whose blocks are not chosen yet.
 pub(super) struct Rows<'a> {
-    pub sequence: &'a SequenceHeader,
-    pub header: &'a FrameHeader,
+    pub context: &'a FrameContext<'a>,
     pub source: &'a [Grid<u16>],
     /// See `Search`.
     pub rough: &'a [Grid<u16>],
@@ -39,6 +35,8 @@ pub(super) struct Rows<'a> {
     pub progress: &'a ImageProgress,
     /// If blocks can be copied from others.
     pub copies: Option<(&'a Repeats, Finished)>,
+    /// If they can be predicted from other frames.
+    pub motion: Option<&'a MotionSources<'a>>,
 }
 
 /// A row of superblocks in a tile.
@@ -68,10 +66,11 @@ impl Rows<'_> {
     /// Finds out how to encode the blocks of all tiles. `decoded` has their samples before filters
     /// afterwards.
     pub fn plan(&self, decoded: &mut Decoded, threads: Threads) -> Vec<Plan> {
-        let units = self.header.superblock_size / 4;
-        let areas: Vec<(Range<usize>, Range<usize>)> = tile_areas(self.header).collect();
+        let header = self.context.header;
+        let units = header.superblock_size / 4;
+        let areas: Vec<(Range<usize>, Range<usize>)> = tile_areas(header).collect();
         let count = |rows: &Range<usize>| rows.len().div_ceil(units);
-        let has_motion = self.copies.is_some();
+        let has_motion = header.has_vectors();
         let new_borders = |rows| {
             (0..count(rows)).map(|_| Shared::new(Border::new(decoded, has_motion))).collect()
         };
@@ -102,27 +101,25 @@ impl Rows<'_> {
 
     fn plan_row(&self, row: &Row, decoded: &Mutex<&mut Decoded>) -> Plan {
         let _guard = Guard(row.border);
-        let units = self.header.superblock_size / 4;
+        let FrameContext { sequence, header: whole, .. } = *self.context;
+        let units = whole.superblock_size / 4;
         let count = row.columns.len().div_ceil(units);
         // The place of the row in its own frame, which starts there in the whole one
         let top = if row.above.is_some() { units } else { 0 };
         let first = row.rows.start - top;
         let frame = first..first + top + units;
 
-        let mut header = self.header.clone();
-        header.size = part_of(&self.header.size, &frame);
-        let cdfs = match row.above {
-            Some(above) => above.wait_for(|above| above.cdfs.take()),
-            None => {
-                let reduced = self.sequence.transform.reduced_partitions;
-                Box::new(Cdfs::new(header.quantization.base_index, reduced))
-            }
+        let mut header = whole.clone();
+        header.size = part_of(&whole.size, &frame);
+        let cdfs = row.above.map(|above| above.wait_for(|above| above.cdfs.take()));
+        let context = FrameContext {
+            header: &header,
+            cdfs: cdfs.as_deref().unwrap_or(self.context.cdfs),
+            scales: self.context.scales.clone(),
+            place: Place { first_row: first, rows: whole.size.rows },
+            ..*self.context
         };
-        let (own_matrices, motion_field) = (OwnMatrices::default(), MotionField::default());
-        let place = Place { first_row: first, rows: self.header.size.rows };
-        let context =
-            frame_context(self.sequence, &header, &cdfs, &own_matrices, &motion_field, place);
-        let layout = self.sequence.info.layout;
+        let layout = sequence.info.layout;
         let part_of_plane = |(i, plane): (usize, &Grid<u16>)| {
             let shift = if i > 0 { layout.shifts().1 } else { 0 };
             plane.part((4 * frame.start) >> shift..(4 * frame.end) >> shift)
@@ -144,7 +141,8 @@ impl Rows<'_> {
             repeats,
             rows: row.tile_start..row.rows.end,
         });
-        let mut output = Decoded::new(self.sequence, &header, &[]);
+        search.motion_sources = self.motion;
+        let mut output = Decoded::new(sequence, &header, context.references);
         let rows = 0..row.rows.end.min(frame.end) - first;
         let mut tile = Tile::new(&context, &mut output, rows, row.columns.clone(), search);
 
@@ -167,8 +165,7 @@ impl Rows<'_> {
             if let Some((_, finished)) = &self.copies {
                 let start = superblock(number).start;
                 let columns = 4 * start..4 * (start + units);
-                let has_color =
-                    !self.sequence.partition.separate_chroma && layout.shifts() == (0, 0);
+                let has_color = !sequence.partition.separate_chroma && layout.shifts() == (0, 0);
                 let planes = &tile.output.planes[..if has_color { layout.planes() } else { 1 }];
                 let lines = planes.iter().flat_map(|plane| {
                     (4 * top..4 * (top + units)).flat_map(|y| plane.row(y, columns.clone()))

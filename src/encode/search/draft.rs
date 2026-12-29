@@ -9,6 +9,7 @@ use super::colors::MAX_COLORS;
 use super::costs::{LUMA_MODES, TOO_MUCH};
 use super::directions::{Directions, FIRST_DIRECTION};
 use super::estimate::{cost_of_coefficients, cost_of_visible, LOG_FACTOR};
+use super::inter::MovedBlock;
 use super::lossless::Squares;
 use super::transforms::{choose_type, Types};
 use super::{chroma, copies, lossless, palettes, Search};
@@ -18,7 +19,7 @@ use crate::encode::plan::Modes;
 use crate::encode::symbol::bits_of;
 use crate::encode::transform::{invert_square, transform};
 use crate::grid::Grid;
-use crate::predict::{Around, Method, Prediction};
+use crate::predict::{Around, Method};
 use crate::tile::{places_of_joint_modes, split_joint_mode, Block, Contexts, Part, Tile, Tree};
 
 /// How many modes are remembered for a block.
@@ -45,12 +46,19 @@ pub struct Found {
     /// palette are only for luma.
     pub copy: Option<(f32, Offset)>,
     pub palette: Option<(f32, palettes::Way)>,
+    /// How to predict the block from other frames.
+    pub motion: Option<MovedBlock>,
     /// The cost of the color planes if the block is not a copy, as far as they belong to it.
     pub chroma: f32,
 }
 
 /// Up to how many modes of a block are looked at closely.
 const CLOSER: usize = 4;
+
+/// Intra modes are only looked at if the best prediction from another frame costs more than this: a
+/// part of the bits for the details in the block, and some more bits.
+const INTRA_DETAILS: f32 = 0.5;
+const INTRA_BITS: f32 = 12.0;
 
 /// How many bits must have exact costs until half of the correction for other blocks comes from
 /// those with the same size.
@@ -69,6 +77,7 @@ impl Default for Found {
             is_exact: [false; CLOSER],
             copy: None,
             palette: None,
+            motion: None,
             chroma: 0.0,
         }
     }
@@ -95,10 +104,11 @@ impl Found {
         }
     }
 
-    /// The lowest cost of a copy or a palette.
+    /// The lowest cost of a copy, a palette, or a prediction from another frame.
     fn special(&self) -> f32 {
         let copy = self.copy.map_or(TOO_MUCH, |copy| copy.0);
-        self.palette.map_or(copy, |palette| (palette.0 + self.chroma).min(copy))
+        let moved = self.motion.map_or(copy, |motion| motion.cost().min(copy));
+        self.palette.map_or(moved, |palette| (palette.0 + self.chroma).min(moved))
     }
 }
 
@@ -120,6 +130,11 @@ impl Draft {
     /// Finds the block with a place in the superblock and a size.
     pub fn find(&self, row: usize, column: usize, size: BlockSize) -> Option<&Found> {
         self.found.get(self.blocks.find(row, column, size)?)
+    }
+
+    /// The number of such a block.
+    pub fn number(&self, row: usize, column: usize, size: BlockSize) -> Option<usize> {
+        self.blocks.find(row, column, size)
     }
 
     /// What is known about a block that loses nothing, and its number.
@@ -151,16 +166,23 @@ pub fn draft_luma(tile: &mut Tile<Search>, root: &Part, tree: Tree) {
         let tools = &tile.sequence.partition;
         let count = if tools.extended { 5 } else { 3 };
         let effort = &tile.symbols.effort;
-        let has_small_color = tile.layout.planes() > 1 && tile.layout.shifts() != (0, 0);
+        let has_small_color =
+            tree == Tree::Shared && tile.layout.planes() > 1 && tile.layout.shifts() != (0, 0);
+        // No blocks that share their color with others, and no tiny ones with motion
+        let lowest = if has_small_color || tile.header.inter.is_some() { 8 } else { 4 };
         let (min_side, strictness) = match is_lossless {
-            // No blocks that share their color with others
-            true => (if has_small_color { 8 } else { 4 }, 0.0),
-            false => (effort.min_side, effort.strictness),
+            true => (lowest, 0.0),
+            false => (effort.min_side.max(lowest), effort.strictness),
         };
         draft.blocks = Blocks::new(&Partition::ALL[1..count], tools.max_aspect_ratio, min_side);
         draft.details = DetailCheck::new(&draft.blocks, (0, 0), strictness);
         let count = draft.blocks.nodes.len();
         draft.found = vec![Found::default(); count];
+    }
+    if tile.header.inter.is_some() {
+        let mut motion = tile.symbols.motion.take().unwrap_or_default();
+        motion.prepare(tile, root, &draft.blocks);
+        tile.symbols.motion = Some(motion);
     }
     let mut drafter = Drafter { tile, draft: &mut draft, root: *root, tree };
     drafter.prepare();
@@ -251,7 +273,12 @@ impl Drafter<'_, '_, '_> {
             found.partition_bits[0] = bits_of_partition(self.tile, Partition::None);
             self.tile.symbols.start_draft((part.row, part.column), size);
             let is_lossless = self.tile.header.quantization.all_lossless;
-            let mut cost = match (fits, is_lossless) {
+            found.motion = self.estimate_motion(number);
+            // Most blocks do not need intra modes if there is motion.
+            let details = self.draft.details.sum(&self.draft.blocks.nodes[number]);
+            let limit = INTRA_DETAILS * details + INTRA_BITS;
+            let needs_modes = !found.motion.is_some_and(|motion| motion.cost() < limit);
+            let mut cost = match (fits && needs_modes, is_lossless) {
                 (false, _) => TOO_MUCH,
                 (_, true) => self.choose_lossless(number, &mut found),
                 (_, false) => self.estimate_block(number, &mut found),
@@ -275,10 +302,24 @@ impl Drafter<'_, '_, '_> {
                 for modes in &mut self.draft.modes[row + 1..][..size.rows()] {
                     modes[column + 1..][..size.columns()].fill(found.modes[0]);
                 }
+                if let Some(draft) = &mut self.tile.symbols.motion {
+                    let moved = found.motion.filter(|motion| motion.cost() <= cost);
+                    draft.remember(&self.draft.blocks.nodes[number], moved.as_ref());
+                }
             }
         }
         found.best = best_split.min(found.costs[0]);
         self.draft.found[number] = found;
+    }
+
+    /// Finds out how a block can be predicted from other frames, if there are any.
+    fn estimate_motion(&mut self, number: usize) -> Option<MovedBlock> {
+        let mut motion = self.tile.symbols.motion.take()?;
+        let node = &self.draft.blocks.nodes[number];
+        let root = (self.root.row, self.root.column);
+        let found = motion.estimate(self.tile, root, (number, node));
+        self.tile.symbols.motion = Some(motion);
+        found
     }
 
     /// The modes at the bottom left and at the top right of a block.
@@ -491,12 +532,12 @@ impl Drafter<'_, '_, '_> {
             }
         }
         let found = &mut self.draft.found[number];
-        if found.count > 0 {
+        if found.count > 0 || found.motion.is_some() {
             let costs = found.costs_of_modes(scales[self.draft.blocks.nodes[number].class()]);
             let cost = (costs[lowest(&costs)] + found.chroma).min(found.special());
             found.costs[0] = found.partition_bits[0] + cost;
         }
-        if found.count > 0 || found.best > 0.0 {
+        if found.count > 0 || found.motion.is_some() || found.best > 0.0 {
             found.best = found.costs[lowest(&found.costs)];
         }
     }
@@ -512,9 +553,10 @@ impl Drafter<'_, '_, '_> {
         let node = &self.draft.blocks.nodes[number];
         let place = (self.root.row + node.row, self.root.column + node.column);
         let part = Part::for_draft(place, node.size);
+        let (shift_x, shift_y) = self.tile.layout.shifts();
         let around = Around {
-            top_right: 4 * node.top_right,
-            bottom_left: 4 * node.bottom_left,
+            top_right: (4 * node.top_right) >> shift_x,
+            bottom_left: (4 * node.bottom_left) >> shift_y,
             ..Default::default()
         };
         self.tile.partition.from_luma = true;
@@ -553,7 +595,7 @@ impl Drafter<'_, '_, '_> {
         let search = &mut tile.symbols;
         let is_long = size.width().max(size.height()) > 32;
         let output = if is_long { &mut search.whole[..] } else { &mut search.shrunk[..] };
-        subtract(&search.source[plane], (4 * column, 4 * row), &tile.prediction, size, output);
+        subtract(&search.source[plane], (4 * column, 4 * row), &tile.prediction[..], size, output);
         if is_long {
             search.shrink(size, plane)
         } else {
@@ -733,7 +775,7 @@ impl Drafter<'_, '_, '_> {
         let (x, y) = (4 * block.column, 4 * block.row);
         let is_long = size.width().max(size.height()) > 32;
         let output = if is_long { &mut search.whole[..] } else { &mut search.shrunk[..] };
-        subtract(&search.source[0], (x, y), &tile.prediction, size, output);
+        subtract(&search.source[0], (x, y), &tile.prediction[..], size, output);
         let area = size.coded().width() * size.coded().height();
         if !is_long {
             return (area, 0.0);
@@ -762,7 +804,7 @@ impl Drafter<'_, '_, '_> {
 }
 
 /// Makes a quick estimate for the coefficients of a transform similar to what they really cost.
-fn adjust(estimate: f32, size: TxSize) -> f32 {
+pub fn adjust(estimate: f32, size: TxSize) -> f32 {
     /// By the base two logarithm of the number of samples, starting at 4.
     const EXTRA: [f32; 9] = [2.95, 4.0, 5.2, 7.3, 10.0, 14.5, 24.0, 30.0, 40.0];
     0.96 * estimate + EXTRA[size.width_log2() + size.height_log2() - 4]
@@ -783,12 +825,12 @@ fn lowest<const N: usize>(costs: &[f32; N]) -> usize {
 pub fn subtract(
     source: &Grid<u16>,
     (x, y): (usize, usize),
-    prediction: &Prediction,
+    prediction: &[u16],
     size: TxSize,
     output: &mut [f32],
 ) {
     let width = size.width();
-    let rows = output.chunks_exact_mut(width).zip(prediction.chunks_exact(64));
+    let rows = output.chunks_exact_mut(width).zip(prediction.chunks(64));
     for (i, (output, prediction)) in rows.enumerate().take(size.height()) {
         let source = source.row(y + i, x..x + width);
         for ((output, &source), &predicted) in output.iter_mut().zip(source).zip(prediction) {

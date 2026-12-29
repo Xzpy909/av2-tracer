@@ -18,6 +18,15 @@ pub fn search_block(tile: &mut Tile<Search>, block: &Block, limit: f32) -> f32 {
         return lossless::search_block(tile, block, limit);
     }
     let mut comparison = Comparison::new(tile, block.area(), limit);
+    if tile.header.inter.is_some() {
+        let cost = super::inter::search_block(tile, block, &mut comparison);
+        // Intra modes are only good if they have a much lower estimate.
+        let found = tile.symbols.draft.find(block.row, block.column, block.size);
+        let modes = found.map_or(TOO_MUCH, |found| found.cost_of_modes());
+        if modes > cost && cost < TOO_MUCH {
+            return comparison.settle(tile);
+        }
+    }
     let mut choice = Choice { palette: None, tries_modes: true };
     let found = tile.symbols.draft.find(block.row, block.column, block.size);
     if let Some(found) = found.filter(|_| tile.header.screen_content) {
@@ -295,7 +304,7 @@ fn estimate_luma(tile: &mut Tile<Search>, block: &Block, size: TxSize) -> f32 {
     super::draft::subtract(
         &search.source[0],
         (around.x, around.y),
-        &tile.prediction,
+        &tile.prediction[..],
         size,
         &mut search.whole[..],
     );

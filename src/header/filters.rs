@@ -326,9 +326,7 @@ fn parse_restoration(
                 None => {
                     let count = if plane == 0 { FRAME_FILTER_COUNTS[classes] } else { 1 };
                     let has_known = sequence.filters.restoration_kinds[0][0];
-                    let with_order = references.iter().filter(|slot| slot.order.is_some());
-                    let earlier = with_order.flat_map(|slot| frame_filters(slot, plane));
-                    let earlier: Vec<_> = earlier.flatten().copied().collect();
+                    let earlier = earlier_filters(references.iter().copied(), plane);
                     parse_frame_filters(r, plane > 0, count, earlier, has_known)?
                 }
             };
@@ -352,6 +350,15 @@ fn frame_filters(slot: &Slot, plane: usize) -> impl Iterator<Item = &Vec<WienerF
     let filters =
         |plane: usize| Some(&restoration[plane].as_ref()?.frame_filters.as_ref()?.filters);
     planes.into_iter().flatten().filter_map(filters)
+}
+
+/// The filters for the whole frame that all references used for a plane.
+pub(crate) fn earlier_filters<'a>(
+    references: impl Iterator<Item = &'a Slot>,
+    plane: usize,
+) -> Vec<WienerFilter> {
+    let with_order = references.filter(|slot| slot.order.is_some());
+    with_order.flat_map(|slot| frame_filters(slot, plane)).flatten().copied().collect()
 }
 
 /// Whether units of loop restoration with this size in luma samples never reach over the end of a

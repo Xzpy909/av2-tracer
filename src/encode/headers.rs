@@ -2,14 +2,15 @@
 
 use super::bits::BitWriter;
 use super::effort::Effort;
+use crate::block::Precision;
 use crate::error::EncodeError;
 use crate::header::{
-    coefficient_count, filter_shape, has_coefficient, restoration_kinds, CandidateOrder, Cdef,
-    Choice, ChromaLayout, ChromaPosition, ColorInfo, Cropping, FilterSources, FilterTools, Filters,
-    FrameFields, FrameHeader, FrameKind, GuidedFilter, IntraTools, Layers, MotionTools,
-    PartitionTools, Quantization, Restoration, RestorationKind, SampleOffsets, Segmentation,
-    SequenceHeader, StreamInfo, TileInfo, TileLimits, TransformTools, WienerFilter,
-    FRAME_FILTER_COUNTS, WIENER_RANGES,
+    coefficient_count, earlier_filters, filter_shape, has_coefficient, restoration_kinds,
+    CandidateOrder, Cdef, Choice, ChromaLayout, ChromaPosition, ColorInfo, Cropping, FilterSources,
+    FilterTools, Filters, FrameFields, FrameHeader, FrameKind, GuidedFilter, InterHeader,
+    IntraTools, Layers, MotionTools, PartitionTools, Quantization, Restoration, RestorationKind,
+    SampleOffsets, Segmentation, SequenceHeader, Slot, Slots, StreamInfo, TileInfo, TileLimits,
+    TransformTools, WienerFilter, FRAME_FILTER_COUNTS, MAX_REFERENCES, WIENER_RANGES,
 };
 
 /// The width and height of superblocks.
@@ -419,24 +420,67 @@ fn fewest_tiles(
         .map_err(|_| EncodeError::Unsupported("frames of this size"))
 }
 
-/// The payload of the only tile group of a key frame: its header and all tiles.
-pub(super) fn write_key_frame(
+/// Prepares the header of a frame that is predicted from those in the slots, and shown at once.
+/// `refreshes` are the slots that it goes to, as bits.
+pub(super) fn inter_frame_header(
+    sequence: &SequenceHeader,
+    order: i32,
+    size: (usize, usize),
+    quantization: Quantization,
+    slots: &Slots,
+    refreshes: u32,
+) -> Result<FrameHeader, EncodeError> {
+    let wrong = |_| EncodeError::Unsupported("frames that are predicted from these ones");
+    let limit = MAX_REFERENCES.min(sequence.fields.references as usize);
+    let indices = slots.choose(order, limit, Some(size));
+    let mut inter = InterHeader::new(&indices, order, slots).map_err(wrong)?;
+    inter.vector_bits = sequence.motion.vector_bits;
+    inter.precision = Precision::QUARTER;
+    let base_index = quantization.base_index;
+    inter.choose_origins(FrameKind::Inter, order, base_index, slots, None).map_err(wrong)?;
+    if !sequence.transform.blend_cdfs {
+        inter.origins.blended_cdfs = None;
+    }
+    let header = key_frame_header(sequence, order, size, quantization)?;
+    Ok(FrameHeader {
+        kind: FrameKind::Inter,
+        refreshes,
+        superblock_size: sequence.superblock_size,
+        inter: Some(inter),
+        ..header
+    })
+}
+
+/// The payload of the only tile group of a frame: its header and all tiles. The references are those
+/// in the header.
+pub(super) fn write_frame(
     sequence: &SequenceHeader,
     header: &FrameHeader,
+    references: &[Slot],
     tiles: &[Vec<u8>],
 ) -> Result<Vec<u8>, EncodeError> {
     let w = &mut BitWriter::default();
     w.flag(true); // The first tile group
     w.variable_length(0); // A header for several frames
     w.variable_length(sequence.id);
+    if !header.is_intra() {
+        w.flag(true); // Predicted from other frames
+    }
     if !sequence.single_picture {
         let fields = &sequence.fields;
-        w.bits(0, fields.long_term_id_bits);
+        if header.is_intra() {
+            w.bits(0, fields.long_term_id_bits);
+        }
         w.flag(header.is_shown_now);
         w.flag(false); // Another size
         w.bits(header.order as u32 & ((1 << fields.order_hint_bits) - 1), fields.order_hint_bits);
+        if !header.is_intra() {
+            w.flag(false); // A choice of the frame that the probabilities come from
+            w.flag(false); // Other probabilities than those of earlier frames
+            w.bits(header.refreshes, fields.references);
+        }
     }
-    write_with_blocks(w, sequence, header)?;
+    write_with_blocks(w, sequence, header, references)?;
     if tiles.len() > 1 {
         w.flag(false); // All tiles are here.
     }
@@ -456,6 +500,7 @@ fn write_with_blocks(
     w: &mut BitWriter,
     sequence: &SequenceHeader,
     header: &FrameHeader,
+    references: &[Slot],
 ) -> Result<(), EncodeError> {
     if sequence.screen_content == Choice::PerFrame {
         w.flag(header.screen_content);
@@ -465,12 +510,17 @@ fn write_with_blocks(
     }
     w.flag(header.block_copy.is_some());
     if header.block_copy.is_some() {
-        // Copies can come from everywhere, also from places nearby.
-        w.flag(true);
-        w.flag(true);
+        if header.is_intra() {
+            // Copies can come from everywhere, also from places nearby.
+            w.flag(true);
+            w.flag(true);
+        }
         if sequence.motion.block_vector_bits_can_change {
             w.flag(false);
         }
+    }
+    if let Some(inter) = &header.inter {
+        write_vectors(w, sequence, header, inter);
     }
     w.flag(!header.adapt_cdfs);
 
@@ -484,7 +534,8 @@ fn write_with_blocks(
 
     let quantization = &header.quantization;
     write_quantization(w, sequence, quantization);
-    write_segmentation(w, sequence, &header.segmentation);
+    let has_map = header.inter.as_ref().is_some_and(|inter| inter.origins.segments.is_some());
+    write_segmentation(w, sequence, &header.segmentation, has_map);
     w.flag(quantization.matrix_levels.is_some());
     if quantization.matrix_levels.is_some() {
         // All segments have the same matrices.
@@ -513,11 +564,35 @@ fn write_with_blocks(
         if sequence.transform.parity_hiding && !quantization.trellis {
             w.flag(quantization.parity_hiding);
         }
-        write_filters(w, sequence, header);
+        write_filters(w, sequence, header, references);
         w.flag(header.select_transform_size);
+    }
+    if let Some(inter) = &header.inter {
+        w.flag(inter.pairs);
+        w.flag(inter.skip_mode.is_some());
     }
     w.bits(header.reduced_transforms.into(), 2);
     Ok(())
+}
+
+/// Writes which vectors and filters blocks can have.
+fn write_vectors(
+    w: &mut BitWriter,
+    sequence: &SequenceHeader,
+    header: &FrameHeader,
+    inter: &InterHeader,
+) {
+    debug_assert!(!sequence.motion.vector_bits_can_change && !sequence.motion.modes_can_change);
+    if !header.whole_vectors {
+        w.flag(inter.precision == Precision::QUARTER);
+        if inter.precision != Precision::QUARTER {
+            w.flag(inter.precision == Precision::EIGHTH);
+        }
+    }
+    w.flag(inter.filter.is_none());
+    if let Some(filter) = inter.filter {
+        w.bits(filter as u32, 2);
+    }
 }
 
 fn write_quantization(w: &mut BitWriter, sequence: &SequenceHeader, settings: &Quantization) {
@@ -536,7 +611,13 @@ fn write_quantization(w: &mut BitWriter, sequence: &SequenceHeader, settings: &Q
     }
 }
 
-fn write_segmentation(w: &mut BitWriter, sequence: &SequenceHeader, segmentation: &Segmentation) {
+/// `has_map` says if there is an earlier frame with segments that blocks could keep.
+fn write_segmentation(
+    w: &mut BitWriter,
+    sequence: &SequenceHeader,
+    segmentation: &Segmentation,
+    has_map: bool,
+) {
     w.flag(segmentation.enabled);
     if !segmentation.enabled {
         return;
@@ -549,9 +630,20 @@ fn write_segmentation(w: &mut BitWriter, sequence: &SequenceHeader, segmentation
         w.flag(segment.skip);
         w.flag(segment.global_motion);
     }
+    if has_map {
+        w.flag(segmentation.updates);
+        if segmentation.updates {
+            w.flag(segmentation.temporal);
+        }
+    }
 }
 
-fn write_filters(w: &mut BitWriter, sequence: &SequenceHeader, header: &FrameHeader) {
+fn write_filters(
+    w: &mut BitWriter,
+    sequence: &SequenceHeader,
+    header: &FrameHeader,
+    references: &[Slot],
+) {
     let filters = &header.filters;
     write_deblocking(w, sequence, filters);
     let tools = &sequence.filters;
@@ -579,7 +671,7 @@ fn write_filters(w: &mut BitWriter, sequence: &SequenceHeader, header: &FrameHea
         }
     }
     if tools.restoration {
-        write_restoration(w, sequence, header);
+        write_restoration(w, sequence, header, references);
     }
     if tools.sample_offset {
         write_use(w, filters.sample_offsets.iter().any(Option::is_some));
@@ -587,6 +679,9 @@ fn write_filters(w: &mut BitWriter, sequence: &SequenceHeader, header: &FrameHea
             for offsets in &filters.sample_offsets[..sequence.info.layout.planes()] {
                 w.flag(offsets.is_some());
                 if let Some(offsets) = offsets {
+                    if !header.is_intra() {
+                        w.bits(0, 2); // Offsets and their places from earlier frames
+                    }
                     write_sample_offsets(w, offsets);
                 }
             }
@@ -635,7 +730,12 @@ fn write_cdef(w: &mut BitWriter, sequence: &SequenceHeader, cdef: &Cdef) {
     }
 }
 
-fn write_restoration(w: &mut BitWriter, sequence: &SequenceHeader, header: &FrameHeader) {
+fn write_restoration(
+    w: &mut BitWriter,
+    sequence: &SequenceHeader,
+    header: &FrameHeader,
+    references: &[Slot],
+) {
     let planes = &header.filters.restoration[..sequence.info.layout.planes()];
     for (plane, restoration) in planes.iter().enumerate() {
         let kinds = restoration_kinds(sequence, plane);
@@ -645,6 +745,9 @@ fn write_restoration(w: &mut BitWriter, sequence: &SequenceHeader, header: &Fram
         let Some(restoration) = restoration else { continue };
         if restoration.kind != RestorationKind::Classified {
             w.flag(restoration.frame_filters.is_some());
+            if restoration.frame_filters.is_some() && !references.is_empty() {
+                w.flag(false); // All filters of an earlier frame
+            }
         }
         if let Some(frame) = restoration.frame_filters.as_ref().filter(|_| plane == 0) {
             let count = frame.filters.len();
@@ -675,7 +778,8 @@ fn write_restoration(w: &mut BitWriter, sequence: &SequenceHeader, header: &Fram
         let frame = restoration.as_ref().and_then(|restoration| restoration.frame_filters.as_ref());
         if let Some(frame) = frame {
             let has_known = sequence.filters.restoration_kinds[0][0];
-            write_frame_filters(w, plane > 0, &frame.filters, has_known);
+            let earlier = earlier_filters(references.iter(), plane);
+            write_frame_filters(w, plane > 0, &frame.filters, earlier, has_known);
         }
     }
 }
@@ -685,9 +789,10 @@ fn write_frame_filters(
     w: &mut BitWriter,
     is_chroma: bool,
     filters: &[WienerFilter],
+    earlier: Vec<WienerFilter>,
     has_known: bool,
 ) {
-    let mut sources = FilterSources::new(is_chroma, filters.len(), Vec::new(), has_known);
+    let mut sources = FilterSources::new(is_chroma, filters.len(), earlier, has_known);
     let mut references = Vec::new();
     for (i, filter) in filters.iter().enumerate() {
         let groups: Vec<usize> = sources.groups().collect();
@@ -912,7 +1017,7 @@ mod tests {
                     let header =
                         FrameHeader { filters, segmentation, screen_content: i == 2, ..header };
                     let tiles = vec![vec![7]; header.tiles.count()];
-                    let data = write_key_frame(&sequence, &header, &tiles).unwrap();
+                    let data = write_frame(&sequence, &header, &[], &tiles).unwrap();
 
                     let mut known = KnownHeaders::default();
                     known.add_sequence(sequence);
@@ -1089,7 +1194,7 @@ mod tests {
             }
             header.filters = filters;
             let mut w = BitWriter::default();
-            write_filters(&mut w, &sequence, &header);
+            write_filters(&mut w, &sequence, &header, &[]);
             let count = w.len();
             let data = w.finish();
             let mut r = BitReader::new(&data);

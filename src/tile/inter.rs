@@ -1,4 +1,5 @@
-//! Reads how blocks are made from those of earlier frames.
+//! Reads how blocks are made from those of earlier frames. Encoders know everything about them
+//! before.
 
 use super::candidates::{Choices, ModeContext};
 use super::vectors::Choice;
@@ -12,10 +13,11 @@ use crate::header::{distance, FrameKind, InterHeader, OpticalFlow, Order, Segmen
 use crate::motion::scale;
 use crate::tables::sizes::SIZE_GROUPS;
 use crate::warp::Warp;
+use std::ops::Range;
 
 /// The shape of a mask that divides a block with a line: the angle, and the distance of the line
 /// from the center.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Wedge {
     pub angle: usize,
     pub distance: usize,
@@ -110,6 +112,21 @@ fn has_wedges(size: BlockSize) -> bool {
 
 const INTER_INTRA_MODES: [Mode; 4] = [Mode::Dc, Mode::Vertical, Mode::Horizontal, Mode::Smooth];
 
+/// The weights that the first of two references can have, for references on different sides of the
+/// frame and for those on the same side.
+const WEIGHTS: [[i8; 5]; 2] = [[8, 12, 4, 10, 6], [8, 12, 4, 20, -4]];
+
+/// The usual modes for a single reference.
+const SINGLE_MODES: [MotionMode; 3] = [MotionMode::Near, MotionMode::Global, MotionMode::New];
+
+/// What an encoder has decided about a block before its symbols. Decoders have something without a
+/// meaning here.
+struct Known {
+    motion: BlockMotion,
+    tools: MotionTools,
+    choice: Choice,
+}
+
 impl<S: Coder> Tile<'_, S> {
     /// The blocks that contexts depend on. Without `with_above_superblock`, they are in the same
     /// row of superblocks.
@@ -155,7 +172,8 @@ impl<S: Coder> Tile<'_, S> {
             return Ok(known);
         }
         if is_early && !segmentation.before_skip {
-            return Ok(0);
+            // It comes later. Encoders know it already.
+            return Ok(block.info.segment);
         }
         if !is_early && block.info.skip {
             self.above.known_segments[columns].fill(0);
@@ -187,7 +205,8 @@ impl<S: Coder> Tile<'_, S> {
             return false;
         }
         let context = self.all_near(block, true).count(|near| near.motion.is_skip_mode);
-        self.symbols.flag(&mut self.cdfs.modes.skip_mode[context])
+        let cdf = &mut self.cdfs.modes.skip_mode[context];
+        self.symbols.code_flag(cdf, block.motion.is_skip_mode)
     }
 
     pub(super) fn read_is_inter(&mut self, block: &Block) -> bool {
@@ -204,7 +223,8 @@ impl<S: Coder> Tile<'_, S> {
             (1, 1) => 2,
             _ => intra,
         };
-        self.symbols.flag(&mut self.cdfs.modes.is_inter[context])
+        let is_inter = reference::is_other(block.motion.references[0]);
+        self.symbols.code_flag(&mut self.cdfs.modes.is_inter[context], is_inter)
     }
 
     fn order_of(&self, inter: &InterHeader, number: i8) -> Order {
@@ -245,7 +265,7 @@ impl<S: Coder> Tile<'_, S> {
     }
 
     /// Reads everything about the motion of a block with a reference to another frame.
-    pub(super) fn read_inter_modes(&mut self, block: &mut Block) {
+    pub(crate) fn read_inter_modes(&mut self, block: &mut Block) {
         let header = self.header;
         let Some(inter) = &header.inter else { return };
         let tools = &self.sequence.motion;
@@ -254,6 +274,7 @@ impl<S: Coder> Tile<'_, S> {
         let segment = self.segment(block);
         let is_skip_mode = block.motion.is_skip_mode;
         let is_fixed = segment.skip || segment.global_motion;
+        let known = Known { motion: block.motion, tools: block.tools, choice: block.choice };
         block.motion.precision = inter.precision;
         block.motion.references = self.read_references(block, inter, is_fixed);
         let references = block.motion.references;
@@ -266,9 +287,9 @@ impl<S: Coder> Tile<'_, S> {
         } else if is_fixed {
             block.motion.mode = MotionMode::Global;
         } else if is_pair {
-            self.read_pair_mode(block, inter, &context);
+            self.read_pair_mode(block, inter, &context, &known);
         } else {
-            self.read_single_mode(block, inter, &context);
+            self.read_single_mode(block, inter, &context, &known);
         }
         let mode = block.motion.mode;
 
@@ -289,52 +310,57 @@ impl<S: Coder> Tile<'_, S> {
             }
             choices.global[1] = second.global[0];
         }
-        self.read_motion_kind(block, inter, &context, is_fixed);
+        self.read_motion_kind(block, inter, &context, is_fixed, &known);
         let mut warp_index = 0;
         if mode == MotionMode::NearWarp || block.motion.kind == MotionKind::DeltaWarp {
-            while warp_index < 3 && self.symbols.flag(&mut self.cdfs.modes.warp_idx[warp_index]) {
+            let cdfs = &mut self.cdfs.modes.warp_idx;
+            let last = known.choice.warp_index;
+            while warp_index < 3 && self.symbols.code_flag(&mut cdfs[warp_index], last > warp_index)
+            {
                 warp_index += 1;
             }
         }
-        let has_difference = mode == MotionMode::NearWarp
-            && warp_index < 2
-            && self.symbols.flag(&mut self.cdfs.modes.warp_with_mvd);
+        let has_difference = mode == MotionMode::NearWarp && warp_index < 2 && {
+            let cdf = &mut self.cdfs.modes.warp_with_mvd;
+            self.symbols.code_flag(cdf, known.choice.has_difference)
+        };
         let mut joint_scale = 0;
         if mode == MotionMode::Joint {
             let cdfs = &mut self.cdfs.modes;
             joint_scale = if block.motion.is_adaptive {
-                self.symbols.symbol(&mut cdfs.jmvd_adaptive_scale_mode)
+                self.symbols.code(&mut cdfs.jmvd_adaptive_scale_mode, known.choice.joint_scale)
             } else {
-                self.symbols.symbol(&mut cdfs.jmvd_scale_mode)
+                self.symbols.code(&mut cdfs.jmvd_scale_mode, known.choice.joint_scale)
             };
         }
         let mut indices = [0; 2];
         if mode.has_new() || mode.has_near() {
             let bits = inter.vector_bits;
-            let first = self.read_vector_choice(block, context.new, 0, bits);
+            let last = known.choice.indices;
+            let first = self.read_vector_choice(block, context.new, 0..bits, last[0]);
             indices = [first; 2];
             if has_two_lists {
                 let skips = references[0] == references[1] && mode == MotionMode::NearNear;
                 let start = if skips { first + 1 } else { 0 };
-                indices[1] = self.read_vector_choice(block, context.new, start, bits);
+                indices[1] = self.read_vector_choice(block, context.new, start..bits, last[1]);
             }
         }
-        self.read_precision(block, inter);
+        self.read_precision(block, inter, &known);
         let choice = Choice { indices, warp_index, has_difference, joint_scale };
-        self.read_vectors(block, inter, &choices, &choice);
-        self.find_warps(block, &choices, &context, &choice);
+        self.read_vectors(block, inter, &choices, &choice, &known);
+        self.find_warps(block, &choices, &context, &choice, &known);
         if mode == MotionMode::NearWarp && size.width() <= 64 && size.height() <= 64 {
-            let group = usize::from(SIZE_GROUPS[size.index()]);
-            if self.symbols.flag(&mut self.cdfs.modes.warp_inter_intra[group]) {
-                self.read_inter_intra(block);
+            let cdf = &mut self.cdfs.modes.warp_inter_intra[usize::from(SIZE_GROUPS[size.index()])];
+            if self.symbols.code_flag(cdf, known.tools.inter_intra.is_some()) {
+                self.read_inter_intra(block, &known);
             }
         }
 
         let mut was_refined = false;
         if is_pair {
-            self.read_refinement(block, inter);
+            self.read_refinement(block, inter, &known);
             was_refined = block.tools.is_refined;
-            self.read_blend(block, inter);
+            self.read_blend(block, inter, &known);
         }
         let is_refined = block.tools.is_refined;
         if tools.weights && is_pair {
@@ -346,13 +372,15 @@ impl<S: Coder> Tile<'_, S> {
                 && !block.tools.has_optical_flow
                 && (mode == MotionMode::NearNear || mode == MotionMode::Joint && joint_scale == 0)
             {
-                const WEIGHTS: [[i8; 5]; 2] = [[8, 12, 4, 10, 6], [8, 12, 4, 20, -4]];
+                let is_same_side = self.is_same_side(inter, references);
+                let weights = WEIGHTS[usize::from(is_same_side)];
+                let last = S::index_of(weights.len(), |i| weights[i] == known.motion.weight);
+                let cdfs = &mut self.cdfs.modes.cwp_idx;
                 let mut index = 0;
-                while index < 4 && self.symbols.flag(&mut self.cdfs.modes.cwp_idx[index]) {
+                while index < 4 && self.symbols.code_flag(&mut cdfs[index], last > index) {
                     index += 1;
                 }
-                let is_same_side = self.is_same_side(inter, references);
-                block.motion.weight = WEIGHTS[usize::from(is_same_side)][index];
+                block.motion.weight = weights[index];
             }
         }
         if is_pair
@@ -373,7 +401,7 @@ impl<S: Coder> Tile<'_, S> {
             _ if is_sharp => InterpolationFilter::Sharp,
             Some(filter) => filter,
             None if is_plain => InterpolationFilter::Regular,
-            None => self.read_filter(block),
+            None => self.read_filter(block, known.motion.filter),
         };
     }
 
@@ -401,7 +429,8 @@ impl<S: Coder> Tile<'_, S> {
         let is_large = size.width().min(size.height()) >= 8;
         if inter.interpolation.is_some() && is_large && !block.shares_chroma {
             let context = near.count(|near| near.motion.is_interpolated());
-            if self.symbols.flag(&mut self.cdfs.modes.tip_mode[context]) {
+            let cdf = &mut self.cdfs.modes.tip_mode[context];
+            if self.symbols.code_flag(cdf, block.motion.is_interpolated()) {
                 return [reference::INTERPOLATED, reference::NONE];
             }
         }
@@ -423,14 +452,18 @@ impl<S: Coder> Tile<'_, S> {
                 std::cmp::Ordering::Greater => 2,
             }
         };
+        let known = block.motion.references;
         let is_pair = inter.pairs && can_be_pair(size) && {
             let context = pair_context(inter, &near);
-            self.symbols.flag(&mut self.cdfs.modes.comp_mode[context])
+            self.symbols.code_flag(&mut self.cdfs.modes.comp_mode[context], block.motion.is_pair())
         };
         if !is_pair {
-            let cdfs = &mut self.cdfs.modes.single_ref;
             let mut number = 0;
-            while number + 1 < count && !self.symbols.flag(&mut cdfs[popularity(number)][number]) {
+            while number + 1 < count {
+                let cdf = &mut self.cdfs.modes.single_ref[popularity(number)][number];
+                if self.symbols.code_flag(cdf, known[0] == number as i8) {
+                    break;
+                }
                 number += 1;
             }
             return [number as i8, reference::NONE];
@@ -440,15 +473,17 @@ impl<S: Coder> Tile<'_, S> {
         let mut number = 0;
         while number + 1 < count && found_count < 2 {
             let is_last = number + 2 == count && number + 1 >= inter.same_reference_pairs;
+            let is_known = known[found_count] == number as i8;
             let is_used = if found_count == 0 {
-                number == 2
-                    || is_last
-                    || self.symbols.flag(&mut self.cdfs.modes.comp_ref0[popularity(number)][number])
+                number == 2 || is_last || {
+                    let cdf = &mut self.cdfs.modes.comp_ref0[popularity(number)][number];
+                    self.symbols.code_flag(cdf, is_known)
+                }
             } else {
                 let is_past = |number: usize| inter.references[number].distance >= 0;
                 let is_across = is_past(found[0] as usize) != is_past(number);
                 let cdfs = &mut self.cdfs.modes.comp_ref1[popularity(number)];
-                self.symbols.flag(&mut cdfs[usize::from(is_across)][number])
+                self.symbols.code_flag(&mut cdfs[usize::from(is_across)][number], is_known)
             };
             if is_used {
                 found[found_count] = number as i8;
@@ -462,12 +497,20 @@ impl<S: Coder> Tile<'_, S> {
         found
     }
 
-    fn read_pair_mode(&mut self, block: &mut Block, inter: &InterHeader, context: &ModeContext) {
+    fn read_pair_mode(
+        &mut self,
+        block: &mut Block,
+        inter: &InterHeader,
+        context: &ModeContext,
+        known: &Known,
+    ) {
         let references = block.motion.references;
         let smaller_side = block.size.width().min(block.size.height());
-        let cdfs = &mut self.cdfs.modes;
+        let known_mode = known.motion.mode;
+        let number = S::index_of(MotionMode::PAIRS.len(), |i| MotionMode::PAIRS[i] == known_mode);
         block.motion.mode = if references[0] == references[1] {
-            let number = self.symbols.symbol(&mut cdfs.compound_mode_same_refs[context.new]);
+            let cdf = &mut self.cdfs.modes.compound_mode_same_refs[context.new];
+            let number = self.symbols.code(cdf, if number < 2 { number } else { number - 1 });
             MotionMode::PAIRS[if number < 2 { number } else { number + 1 }]
         } else {
             let [first, second] = references.map(|number| self.frames_since(inter, number).abs());
@@ -476,11 +519,12 @@ impl<S: Coder> Tile<'_, S> {
                 || first != second
                 || first_order.is_none() != second_order.is_none();
             let cdfs = &mut self.cdfs.modes;
-            if self.symbols.flag(&mut cdfs.is_joint[usize::from(is_uneven)]) {
+            let cdf = &mut cdfs.is_joint[usize::from(is_uneven)];
+            if self.symbols.code_flag(cdf, known_mode == MotionMode::Joint) {
                 MotionMode::Joint
             } else {
                 let cdf = &mut cdfs.compound_mode_non_joint[context.new];
-                MotionMode::PAIRS[self.symbols.symbol(cdf)]
+                MotionMode::PAIRS[self.symbols.code(cdf, number)]
             }
         };
         let mode = block.motion.mode;
@@ -489,15 +533,15 @@ impl<S: Coder> Tile<'_, S> {
             && mode != MotionMode::GlobalGlobal
             && self.allows_optical_flow(inter, references)
         {
-            let context = usize::from(mode != MotionMode::NearNear);
+            let cdf = &mut self.cdfs.modes.use_optflow[usize::from(mode != MotionMode::NearNear)];
             block.tools.has_optical_flow =
-                self.symbols.flag(&mut self.cdfs.modes.use_optflow[context]);
+                self.symbols.code_flag(cdf, known.tools.has_optical_flow);
         }
-        self.read_adaptive(block);
+        self.read_adaptive(block, known);
     }
 
     /// Reads whether there are only a few choices for the difference of a vector.
-    fn read_adaptive(&mut self, block: &mut Block) {
+    fn read_adaptive(&mut self, block: &mut Block, known: &Known) {
         let has_flow = usize::from(block.tools.has_optical_flow);
         let index = match block.motion.mode {
             MotionMode::NearNew => 2 * has_flow,
@@ -512,31 +556,43 @@ impl<S: Coder> Tile<'_, S> {
             let context = self
                 .all_near(block, true)
                 .count(|near| near.motion.references[0] == wanted && near.motion.is_adaptive);
-            block.motion.is_adaptive =
-                self.symbols.flag(&mut self.cdfs.modes.use_amvd[index][context]);
+            let cdf = &mut self.cdfs.modes.use_amvd[index][context];
+            block.motion.is_adaptive = self.symbols.code_flag(cdf, known.motion.is_adaptive);
         }
     }
 
-    fn read_single_mode(&mut self, block: &mut Block, inter: &InterHeader, context: &ModeContext) {
+    fn read_single_mode(
+        &mut self,
+        block: &mut Block,
+        inter: &InterHeader,
+        context: &ModeContext,
+        known: &Known,
+    ) {
         let is_large = block.size.width().min(block.size.height()) >= 8;
+        let known_mode = known.motion.mode;
         let cdfs = &mut self.cdfs.modes;
         if block.motion.is_interpolated() {
-            let is_new = self.symbols.flag(&mut cdfs.tip_pred_mode);
+            let is_new =
+                self.symbols.code_flag(&mut cdfs.tip_pred_mode, known_mode == MotionMode::New);
             block.motion.mode = if is_new { MotionMode::New } else { MotionMode::Near };
-            self.read_adaptive(block);
+            self.read_adaptive(block, known);
             return;
         }
-        if inter.warp_vectors && is_large && self.symbols.flag(&mut cdfs.is_warp[context.warps]) {
-            let is_near = self.header.whole_vectors || self.symbols.flag(&mut cdfs.warp_mv);
+        let is_near = known_mode == MotionMode::NearWarp;
+        let is_warp = is_near || known_mode == MotionMode::NewWarp;
+        if inter.warp_vectors
+            && is_large
+            && self.symbols.code_flag(&mut cdfs.is_warp[context.warps], is_warp)
+        {
+            let is_near =
+                self.header.whole_vectors || self.symbols.code_flag(&mut cdfs.warp_mv, is_near);
             block.motion.mode = if is_near { MotionMode::NearWarp } else { MotionMode::NewWarp };
             return;
         }
-        block.motion.mode = match self.symbols.symbol(&mut cdfs.single_mode[context.new]) {
-            0 => MotionMode::Near,
-            1 => MotionMode::Global,
-            _ => MotionMode::New,
-        };
-        self.read_adaptive(block);
+        let number = S::index_of(SINGLE_MODES.len(), |number| SINGLE_MODES[number] == known_mode);
+        let number = self.symbols.code(&mut cdfs.single_mode[context.new], number);
+        block.motion.mode = SINGLE_MODES[number];
+        self.read_adaptive(block, known);
         let mode = block.motion.mode;
         let number = block.motion.references[0];
         if !inter.adapted_brightness
@@ -547,7 +603,8 @@ impl<S: Coder> Tile<'_, S> {
             return;
         }
         let cdfs = &mut self.cdfs.modes;
-        if !self.symbols.flag(&mut cdfs.use_bawp) {
+        let known = known.tools.brightness;
+        if !self.symbols.code_flag(&mut cdfs.use_bawp, known.is_some()) {
             return;
         }
         let kind = match mode {
@@ -556,15 +613,18 @@ impl<S: Coder> Tile<'_, S> {
             _ => 2,
         };
         let mut factor = None;
-        if self.symbols.flag(&mut cdfs.explicit_bawp[kind]) {
-            let is_brighter = self.symbols.flag(&mut cdfs.explicit_bawp_scale);
+        let known_factor = known.and_then(|known| known.factor);
+        if self.symbols.code_flag(&mut cdfs.explicit_bawp[kind], known_factor.is_some()) {
+            let is_brighter = known_factor.is_some_and(|factor| factor > 256);
+            let is_brighter = self.symbols.code_flag(&mut cdfs.explicit_bawp_scale, is_brighter);
             let is_far =
                 distance(self.header_order(), inter.references[number as usize].order).abs() > 4;
             let steps = 1 + kind as i32 + i32::from(is_far);
             factor = Some(256 + 16 * if is_brighter { steps } else { -steps });
         }
-        let cdfs = &mut self.cdfs.modes;
-        let for_chroma = block.chroma.is_some() && self.symbols.flag(&mut cdfs.use_bawp_chroma);
+        let cdf = &mut self.cdfs.modes.use_bawp_chroma;
+        let for_chroma = known.is_some_and(|known| known.for_chroma);
+        let for_chroma = block.chroma.is_some() && self.symbols.code_flag(cdf, for_chroma);
         block.tools.brightness = Some(Brightness { factor, for_chroma });
     }
 
@@ -578,7 +638,9 @@ impl<S: Coder> Tile<'_, S> {
         inter: &InterHeader,
         context: &ModeContext,
         is_fixed: bool,
+        known: &Known,
     ) {
+        let known_kind = known.motion.kind;
         let size = block.size;
         let mode = block.motion.mode;
         let near = self.all_near(block, false);
@@ -590,11 +652,14 @@ impl<S: Coder> Tile<'_, S> {
             block.motion.kind = MotionKind::DeltaWarp;
             if mode == MotionMode::NewWarp && context.has_samples[0] {
                 let cdfs = &mut self.cdfs.modes;
-                if inter.modes.extended_warp && self.symbols.flag(&mut cdfs.use_extend_warp[warps])
+                let is_extended = known_kind == MotionKind::ExtendedWarp;
+                let is_local = known_kind == MotionKind::LocalWarp;
+                if inter.modes.extended_warp
+                    && self.symbols.code_flag(&mut cdfs.use_extend_warp[warps], is_extended)
                 {
                     block.motion.kind = MotionKind::ExtendedWarp;
                 } else if inter.modes.local_warp
-                    && self.symbols.flag(&mut cdfs.use_local_warp[local_context])
+                    && self.symbols.code_flag(&mut cdfs.use_local_warp[local_context], is_local)
                 {
                     block.motion.kind = MotionKind::LocalWarp;
                 }
@@ -616,9 +681,9 @@ impl<S: Coder> Tile<'_, S> {
             && width <= 64
             && height <= 64
         {
-            let group = usize::from(SIZE_GROUPS[size.index()]);
-            if self.symbols.flag(&mut self.cdfs.modes.inter_intra[group]) {
-                self.read_inter_intra(block);
+            let cdf = &mut self.cdfs.modes.inter_intra[usize::from(SIZE_GROUPS[size.index()])];
+            if self.symbols.code_flag(cdf, known_kind == MotionKind::InterIntra) {
+                self.read_inter_intra(block, known);
                 block.motion.kind = MotionKind::InterIntra;
                 return;
             }
@@ -632,33 +697,44 @@ impl<S: Coder> Tile<'_, S> {
             && !block.tools.has_optical_flow
             && inter.optical_flow != OpticalFlow::All
             && context.has_samples == [true; 2]
-            && self.symbols.flag(&mut self.cdfs.modes.use_local_warp[local_context])
         {
-            block.motion.kind = MotionKind::LocalWarp;
+            let cdf = &mut self.cdfs.modes.use_local_warp[local_context];
+            if self.symbols.code_flag(cdf, known_kind == MotionKind::LocalWarp) {
+                block.motion.kind = MotionKind::LocalWarp;
+            }
         }
     }
 
-    fn read_inter_intra(&mut self, block: &mut Block) {
-        let group = usize::from(SIZE_GROUPS[block.size.index()]);
+    fn read_inter_intra(&mut self, block: &mut Block, known: &Known) {
+        let known = known.tools.inter_intra;
         let cdfs = &mut self.cdfs.modes;
-        let mode = INTER_INTRA_MODES[self.symbols.symbol(&mut cdfs.inter_intra_mode[group])];
+        let number = S::index_of(INTER_INTRA_MODES.len(), |number| {
+            known.is_some_and(|known| known.mode == INTER_INTRA_MODES[number])
+        });
+        let cdf = &mut cdfs.inter_intra_mode[usize::from(SIZE_GROUPS[block.size.index()])];
+        let mode = INTER_INTRA_MODES[self.symbols.code(cdf, number)];
         block.motion.references[1] = reference::SAME_FRAME;
+        let known = known.and_then(|known| known.wedge);
         let mut wedge = None;
-        if has_wedges(block.size) && self.symbols.flag(&mut cdfs.wedge_inter_intra) {
-            wedge = Some(self.read_wedge());
+        if has_wedges(block.size)
+            && self.symbols.code_flag(&mut cdfs.wedge_inter_intra, known.is_some())
+        {
+            wedge = Some(self.read_wedge(known.unwrap_or_default()));
         }
         block.tools.inter_intra = Some(InterIntra { mode, wedge });
     }
 
-    fn read_wedge(&mut self) -> Wedge {
+    fn read_wedge(&mut self, known: Wedge) -> Wedge {
+        const ANGLES: usize = 5;
         let cdfs = &mut self.cdfs.modes;
-        let quadrant = self.symbols.symbol(&mut cdfs.wedge_quad);
-        let angle = 5 * quadrant + self.symbols.symbol(&mut cdfs.wedge_angle[quadrant]);
+        let quadrant = self.symbols.code(&mut cdfs.wedge_quad, known.angle / ANGLES);
+        let angle = self.symbols.code(&mut cdfs.wedge_angle[quadrant], known.angle % ANGLES);
+        let angle = ANGLES * quadrant + angle;
         // Lines through the center are only there once, and not at all for straight ones.
-        let distance = if angle >= 10 || angle % 5 == 0 {
-            self.symbols.symbol(&mut cdfs.wedge_dist2) + 1
+        let distance = if angle >= 10 || angle % ANGLES == 0 {
+            self.symbols.code(&mut cdfs.wedge_dist2, known.distance.saturating_sub(1)) + 1
         } else {
-            self.symbols.symbol(&mut cdfs.wedge_dist1)
+            self.symbols.code(&mut cdfs.wedge_dist1, known.distance)
         };
         Wedge { angle, distance }
     }
@@ -667,12 +743,12 @@ impl<S: Coder> Tile<'_, S> {
         &mut self,
         block: &Block,
         context: usize,
-        start: usize,
-        bits: usize,
+        bits: Range<usize>,
+        known: usize,
     ) -> usize {
         let cdfs = &mut self.cdfs.modes;
-        let mut index = start;
-        while index < bits {
+        let mut index = bits.start;
+        while index < bits.end {
             let step = index.min(2);
             let cdf = if block.motion.is_interpolated() {
                 &mut cdfs.tip_drl_mode[step]
@@ -681,7 +757,7 @@ impl<S: Coder> Tile<'_, S> {
             } else {
                 &mut cdfs.drl_mode[step][context]
             };
-            if !self.symbols.flag(cdf) {
+            if !self.symbols.code_flag(cdf, known > index) {
                 break;
             }
             index += 1;
@@ -689,7 +765,7 @@ impl<S: Coder> Tile<'_, S> {
         index
     }
 
-    fn read_precision(&mut self, block: &mut Block, inter: &InterHeader) {
+    fn read_precision(&mut self, block: &mut Block, inter: &InterHeader, known: &Known) {
         block.motion.has_likely_precision = true;
         if block.motion.is_adaptive || !inter.block_precision || !block.motion.mode.has_new() {
             return;
@@ -697,18 +773,23 @@ impl<S: Coder> Tile<'_, S> {
         let near = self.all_near(block, false);
         let context = near.count(|near| near.motion.has_likely_precision);
         let cdfs = &mut self.cdfs.modes;
-        if self.symbols.flag(&mut cdfs.use_most_probable_precision[context]) {
+        let known = known.motion.precision;
+        let is_likely = known == inter.precision;
+        if self.symbols.code_flag(&mut cdfs.use_most_probable_precision[context], is_likely) {
             return;
         }
         block.motion.has_likely_precision = false;
         let is_low = |near: &Near| near.motion.precision < inter.precision;
         let context = usize::from(near.iter().any(is_low));
         let index = usize::from(inter.precision.0 - Precision::HALF.0);
-        let lower = self.symbols.symbol(&mut cdfs.pb_mv_precision[context][index]) as u8;
         let highest = Precision::WHOLE.0.max(inter.precision.0 - 2);
-        let precision = highest.saturating_sub(lower);
-        block.motion.precision =
-            Precision(if precision <= 2 { precision.saturating_sub(1) } else { precision });
+        let precision_of = |lower: usize| {
+            let precision = highest.saturating_sub(lower as u8);
+            Precision(if precision <= 2 { precision.saturating_sub(1) } else { precision })
+        };
+        let lower = S::index_of(3, |lower| precision_of(lower) == known);
+        let lower = self.symbols.code(&mut cdfs.pb_mv_precision[context][index], lower);
+        block.motion.precision = precision_of(lower);
     }
 
     /// Finds the warps of a block. Some of them have differences in the stream.
@@ -718,11 +799,13 @@ impl<S: Coder> Tile<'_, S> {
         choices: &Choices,
         context: &ModeContext,
         choice: &Choice,
+        known: &Known,
     ) {
         match block.motion.kind {
             MotionKind::DeltaWarp => {
-                let warp =
-                    self.read_warp(block, choices.warps[choice.warp_index], choice.warp_index);
+                let known = known.motion.warps[0];
+                let warp = choices.warps[choice.warp_index];
+                let warp = self.read_warp(block, warp, choice.warp_index, known);
                 let vector = block.motion.vectors[0];
                 block.motion.warps[0] = warp.reduced().through(block.center(), vector);
             }
@@ -745,33 +828,44 @@ impl<S: Coder> Tile<'_, S> {
         }
     }
 
-    fn read_warp(&mut self, block: &Block, mut warp: Warp, index: usize) -> Warp {
+    fn read_warp(&mut self, block: &Block, mut warp: Warp, index: usize, known: Warp) -> Warp {
         let has_six = self.sequence.motion.six_parameters && index == 1;
         if block.motion.mode != MotionMode::NewWarp || !(has_six || index == 0) {
             return warp;
         }
         let cdfs = &mut self.cdfs.modes;
         let symbols = &mut self.symbols;
-        let is_precise = symbols.flag(&mut cdfs.warp_precision[block.size.index()]);
-        let mut read = |is_side: bool| {
+        // What encoders want to add to each number
+        let differences: [i32; 6] = match S::IS_ENCODER {
+            true => std::array::from_fn(|i| known.0[i] - warp.0[i]),
+            false => [0; 6],
+        };
+        let differences = &differences[2..if has_six { 6 } else { 4 }];
+        let is_fine = differences.iter().any(|difference| difference >> 10 & 1 == 1);
+        let is_precise = symbols.code_flag(&mut cdfs.warp_precision[block.size.index()], is_fine);
+        let mut read = |i: usize, is_side: bool| {
             const MAX_LOW: usize = 7;
             let side = usize::from(is_side);
-            let mut value = symbols.symbol(&mut cdfs.warp_delta_param_low[side]);
+            let shift = if is_precise { 10 } else { 11 };
+            let known = differences[i - 2];
+            let size = (known.unsigned_abs() >> shift) as usize;
+            let mut value = symbols.code_up_to(&mut cdfs.warp_delta_param_low[side], size);
             if is_precise && value == MAX_LOW {
-                value += symbols.symbol(&mut cdfs.warp_delta_param_high[side]);
+                let more = size.saturating_sub(MAX_LOW);
+                value += symbols.code_up_to(&mut cdfs.warp_delta_param_high[side], more);
             }
-            let value = (value as i32) << if is_precise { 10 } else { 11 };
-            if value != 0 && symbols.flag(&mut cdfs.warp_delta_param_sign) {
+            let value = (value as i32) << shift;
+            if value != 0 && symbols.code_flag(&mut cdfs.warp_delta_param_sign, known < 0) {
                 -value
             } else {
                 value
             }
         };
-        warp.0[2] += read(false);
-        warp.0[3] += read(true);
+        warp.0[2] += read(2, false);
+        warp.0[3] += read(3, true);
         if has_six {
-            warp.0[4] += read(true);
-            warp.0[5] += read(false);
+            warp.0[4] += read(4, true);
+            warp.0[5] += read(5, false);
         } else {
             warp.0[4] = -warp.0[3];
             warp.0[5] = warp.0[2];
@@ -787,7 +881,7 @@ impl<S: Coder> Tile<'_, S> {
                 && inter.optical_flow == OpticalFlow::PerBlock)
     }
 
-    fn read_refinement(&mut self, block: &mut Block, inter: &InterHeader) {
+    fn read_refinement(&mut self, block: &mut Block, inter: &InterHeader, known: &Known) {
         let mode = block.motion.mode;
         let (width, height) = (block.size.width(), block.size.height());
         let has_flow = block.tools.has_optical_flow;
@@ -808,12 +902,13 @@ impl<S: Coder> Tile<'_, S> {
             if has_flow && mode > MotionMode::GlobalGlobal {
                 context -= 1;
             }
-            self.symbols.flag(&mut self.cdfs.modes.use_refinemv[context])
+            let cdf = &mut self.cdfs.modes.use_refinemv[context];
+            self.symbols.code_flag(cdf, known.tools.is_refined)
         };
     }
 
     /// Reads how the predictions from two references are put together.
-    fn read_blend(&mut self, block: &mut Block, inter: &InterHeader) {
+    fn read_blend(&mut self, block: &mut Block, inter: &InterHeader, known: &Known) {
         let has_no_choice = block.motion.is_skip_mode
             || block.tools.has_optical_flow
             || block.motion.mode == MotionMode::Joint && block.motion.is_adaptive
@@ -835,21 +930,30 @@ impl<S: Coder> Tile<'_, S> {
         let both = usize::from(contexts[0].min(contexts[1]) > 0);
         let context = contexts[0] + contexts[1] + both + 6 * usize::from(first == second);
         let cdfs = &mut self.cdfs.modes;
-        block.motion.has_mask = self.symbols.flag(&mut cdfs.comp_group_idx[context]);
+        let known = known.tools.blend;
+        block.motion.has_mask =
+            self.symbols.code_flag(&mut cdfs.comp_group_idx[context], known != Blend::Average);
         if !block.motion.has_mask {
             return;
         }
         block.tools.is_refined = false;
-        let is_wedge = has_wedges(block.size) && !self.symbols.flag(&mut cdfs.compound_type);
+        let (known_wedge, known_order) = match known {
+            Blend::Average => (None, false),
+            Blend::Wedge { wedge, is_swapped } => (Some(wedge), is_swapped),
+            Blend::Difference { is_swapped } => (None, is_swapped),
+        };
+        let is_wedge = has_wedges(block.size)
+            && !self.symbols.code_flag(&mut cdfs.compound_type, known_wedge.is_none());
         block.tools.blend = if is_wedge {
-            let wedge = self.read_wedge();
-            Blend::Wedge { wedge, is_swapped: self.symbols.bit() }
+            let wedge = self.read_wedge(known_wedge.unwrap_or_default());
+            Blend::Wedge { wedge, is_swapped: self.symbols.code_bit(known_order) }
         } else {
-            Blend::Difference { is_swapped: self.symbols.bit() }
+            Blend::Difference { is_swapped: self.symbols.code_bit(known_order) }
         };
     }
 
-    fn read_filter(&mut self, block: &Block) -> InterpolationFilter {
+    /// The context for the filter of a block.
+    fn filter_context(&self, block: &Block) -> usize {
         const ANY: usize = 3;
         let near = self.all_near(block, false);
         let wanted = block.motion.references[0];
@@ -862,8 +966,14 @@ impl<S: Coder> Tile<'_, S> {
             (ANY, other) | (other, ANY) => other,
             _ => ANY,
         };
-        let context = context + 4 * usize::from(block.motion.is_pair());
-        match self.symbols.symbol(&mut self.cdfs.modes.interp_filter[context]) {
+        context + 4 * usize::from(block.motion.is_pair())
+    }
+
+    fn read_filter(&mut self, block: &Block, known: InterpolationFilter) -> InterpolationFilter {
+        let context = self.filter_context(block);
+        let cdf = &mut self.cdfs.modes.interp_filter[context];
+        // Blocks cannot choose the bilinear filter.
+        match self.symbols.code_up_to(cdf, known as usize) {
             0 => InterpolationFilter::Regular,
             1 => InterpolationFilter::Smooth,
             _ => InterpolationFilter::Sharp,
@@ -877,6 +987,7 @@ impl<S: Coder> Tile<'_, S> {
         inter: &InterHeader,
         choices: &Choices,
         choice: &Choice,
+        known: &Known,
     ) {
         let mode = block.motion.mode;
         let references = block.motion.references;
@@ -903,6 +1014,7 @@ impl<S: Coder> Tile<'_, S> {
             _ => mode.is_new_for(list),
         };
         let mut expected = [Vector::default(); 2];
+        let mut known_differences = [Vector::default(); 2];
         let mut differences = [Vector::default(); 2];
         for list in 0..count {
             let candidate = &choices.vectors[choice.indices[list]];
@@ -922,14 +1034,18 @@ impl<S: Coder> Tile<'_, S> {
                 {
                     expected[list] = expected[list].rounded(precision);
                 }
+                if S::IS_ENCODER {
+                    known_differences[list] = known.motion.vectors[list] + -expected[list];
+                }
+                let known = known_differences[list];
                 differences[list] = if block.motion.is_adaptive {
-                    self.read_adaptive_difference()
+                    self.read_adaptive_difference(known)
                 } else {
-                    self.read_difference(precision)
+                    self.read_difference(precision, known)
                 };
             }
         }
-        self.read_signs(block, inter, &mut differences[..count], choice);
+        self.read_signs(block, inter, &mut differences[..count], choice, &known_differences);
 
         if mode == MotionMode::Joint {
             let mut other = scale(differences[base], distances[1], distances[0]);
@@ -956,6 +1072,7 @@ impl<S: Coder> Tile<'_, S> {
         inter: &InterHeader,
         differences: &mut [Vector],
         choice: &Choice,
+        known: &[Vector; 2],
     ) {
         let motion = &block.motion;
         let precision = motion.precision;
@@ -968,19 +1085,25 @@ impl<S: Coder> Tile<'_, S> {
             && precision < Precision::QUARTER
             && !motion.mode.has_near()
             && (differences.len() == 1 || choice.indices[0] == 0);
-        let parts = differences.iter_mut().flat_map(|vector| [&mut vector.y, &mut vector.x]);
-        let parts: Vec<&mut i32> = parts.filter(|part| **part != 0).collect();
-        let sum = parts.iter().map(|part| **part >> precision.zero_bits()).sum::<i32>();
         let enough = if motion.mode == MotionMode::NewNew { 4 } else { 1 };
-        let count = parts.len();
-        for (i, part) in parts.into_iter().enumerate() {
-            let is_negative = if is_derived && count >= enough && i + 1 == count {
-                sum & 1 == 1
-            } else {
-                self.symbols.bit()
-            };
-            if is_negative {
-                *part = -*part;
+        let parts = differences.iter().flat_map(|vector| [vector.y, vector.x]);
+        let count = parts.clone().filter(|&part| part != 0).count();
+        let sum = parts.map(|part| part >> precision.zero_bits()).sum::<i32>();
+        let mut number = 0;
+        for (difference, known) in differences.iter_mut().zip(known) {
+            for (part, known) in [(&mut difference.y, known.y), (&mut difference.x, known.x)] {
+                if *part == 0 {
+                    continue;
+                }
+                number += 1;
+                let is_negative = if is_derived && count >= enough && number == count {
+                    sum & 1 == 1
+                } else {
+                    self.symbols.code_bit(known < 0)
+                };
+                if is_negative {
+                    *part = -*part;
+                }
             }
         }
     }

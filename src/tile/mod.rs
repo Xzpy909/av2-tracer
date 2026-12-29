@@ -3,6 +3,7 @@
 mod candidates;
 mod coefficients;
 mod compensation;
+mod context;
 mod filters;
 mod inter;
 mod modes;
@@ -28,6 +29,7 @@ use crate::symbol::{SymbolDecoder, Symbols};
 use candidates::{VectorBank, WarpBank};
 pub(crate) use coefficients::{count_class, diagonal_order, Contexts, Order, NEXT_STATE};
 use compensation::{RefinedBlock, RefinedVectors};
+pub(crate) use context::{keeps_cdfs, start_cdfs, FrameContext, Place};
 pub(crate) use filters::{bits_of_coefficient, count_units, FilterBank, FilterChoices, UnitFilter};
 use inter::MotionTools;
 pub(crate) use modes::{
@@ -40,36 +42,12 @@ use partition::PartitionState;
 pub(crate) use saved::{Area, Border, SavedBlocks, SavedEdges};
 use std::ops::Range;
 pub(crate) use transforms::{copy_type_context, long_types, TypeChoice};
+#[cfg(test)]
+pub(crate) use vectors::code_difference;
+pub(crate) use vectors::Choice;
 
 /// The largest block, in units of four samples.
 const MAX_BLOCK_UNITS: usize = 64;
-
-/// What all tiles of a frame have in common.
-pub(crate) struct FrameContext<'a> {
-    pub sequence: &'a SequenceHeader,
-    pub header: &'a FrameHeader,
-    /// The probabilities for the start of each tile.
-    pub cdfs: &'a Cdfs,
-    /// The quantization matrices of the video.
-    pub own_matrices: &'a OwnMatrices,
-    /// The references, in the order of the header.
-    pub references: &'a [Slot],
-    /// How large the references are compared to the frame.
-    pub scales: Vec<Scale>,
-    pub motion_field: &'a MotionField,
-    /// The segments of an earlier frame, if they are known.
-    pub known_segments: Option<&'a Grid<u8>>,
-    pub place: Place,
-}
-
-/// Where the rows of `Decoded` are in the whole frame, in units of four luma samples. Decoders have
-/// all of them.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Place {
-    pub first_row: usize,
-    /// The number of rows of the whole frame.
-    pub rows: usize,
-}
 
 /// The decoded parts of a frame. Positions are in units of four luma samples, except for planes.
 pub(crate) struct Decoded {
@@ -129,8 +107,8 @@ impl Decoded {
         self.motions.truncate(1);
     }
 
-    /// Takes over some rows and columns of another frame without references, whose rows start
-    /// somewhere else.
+    /// Takes over some rows and columns of another frame, whose rows start somewhere else. Blocks still
+    /// have the numbers that their motion has there.
     pub fn copy_part(
         &mut self,
         row: usize,
@@ -142,6 +120,7 @@ impl Decoded {
         self.blocks.copy_part(row, &other.blocks, rows.clone(), columns.clone());
         self.chroma.copy_part(row, &other.chroma, rows.clone(), columns.clone());
         let shift = |range: &Range<usize>, by: usize| range.start >> by..range.end >> by;
+        self.motion.copy_part(row / 2, &other.motion, shift(&rows, 1), shift(&columns, 1));
         for (plane, (output, samples)) in self.planes.iter_mut().zip(&other.planes).enumerate() {
             let (x, y) = if plane > 0 { layout.shifts() } else { (0, 0) };
             let (row, rows, columns) = (row >> y, shift(&rows, y), shift(&columns, x));
@@ -290,8 +269,8 @@ pub(crate) struct Block {
     pub matrix_transposed: bool,
     /// Whether the colors of the samples are stored by columns, if the block has a palette.
     pub colors_by_columns: bool,
-    /// Which of the expected vectors a copy starts from. Only encoders need this.
-    pub copy_choice: usize,
+    /// Which of the expected vectors the block starts from. Only encoders need this.
+    pub choice: Choice,
     /// How the luma coefficients are split into transforms.
     pub tx_partition: usize,
 }
@@ -356,9 +335,9 @@ pub(crate) trait Coder: Symbols + Sized {
     ) {
     }
 
-    /// Predicts a block that is a copy from the same frame. Gives false to leave it to the tile.
+    /// Predicts a block from other frames or from the same one. Gives false to leave it to the tile.
     #[inline(always)]
-    fn predict_copy(_: &mut Tile<Self>, _: &Block) -> bool {
+    fn predict(_: &mut Tile<Self>, _: &Block) -> bool {
         false
     }
 
@@ -651,13 +630,16 @@ impl<'a, S: Coder> Tile<'a, S> {
             let size = (block.size.width(), block.size.height());
             self.store_part(0, (block.row, block.column), size);
         }
-        if has_motion && !block.motion.is_copy() {
-            self.predict_inter(&block);
-        } else {
-            if has_motion && S::HAS_SAMPLES && !S::predict_copy(self, &block) {
-                self.predict_copy(&block);
+        if S::HAS_SAMPLES {
+            let is_copy = block.motion.is_copy();
+            if has_motion && !S::predict(self, &block) {
+                if is_copy {
+                    self.predict_copy(&block);
+                } else {
+                    self.predict_inter(&block);
+                }
             }
-            if block.tree != Tree::Chroma {
+            if block.tree != Tree::Chroma && (is_copy || !has_motion) {
                 self.forget_motion(&block);
             }
         }

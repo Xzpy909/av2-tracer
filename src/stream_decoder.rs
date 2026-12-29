@@ -1,12 +1,10 @@
 //! Decodes the OBUs of a single video.
 
 use crate::bits::BitReader;
-use crate::block::BlockInfo;
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::filter::filter_frame;
-use crate::frame::{Frame, Picture};
-use crate::grid::Grid;
+use crate::frame::Frame;
 use crate::header::{
     parse_models, ColorInfo, ExistingFrame, FrameHeader, FrameKind, InterHeader, KnownHeaders,
     MultiFrameHeader, SequenceHeader, Slot, Slots, StoredFrame,
@@ -14,9 +12,8 @@ use crate::header::{
 use crate::matrices::OwnMatrices;
 use crate::motion::{self, MotionField, SavedVectors};
 use crate::obu::{Layer, Obu, ObuKind};
-use crate::predict::Scale;
 use crate::symbol::SymbolDecoder;
-use crate::tile::{Decoded, FrameContext, Place, Tile};
+use crate::tile::{keeps_cdfs, start_cdfs, Decoded, FrameContext, Tile};
 use std::sync::Arc;
 
 /// Decodes one of the videos of a stream. Usually there is only one.
@@ -344,63 +341,10 @@ impl StreamDecoder {
     }
 }
 
-/// The probabilities for the start of the tiles of a frame.
-fn start_cdfs(sequence: &SequenceHeader, header: &FrameHeader, references: &[Slot]) -> Cdfs {
-    let origins = header.inter.as_ref().map(|inter| inter.origins).unwrap_or_default();
-    let known = |index: Option<usize>| Some(&references.get(index?)?.frame.cdfs);
-    match known(origins.cdfs) {
-        Some(cdfs) => {
-            let mut cdfs = cdfs.clone();
-            if let Some(other) = known(origins.blended_cdfs) {
-                cdfs.blend(other);
-            }
-            cdfs
-        }
-        None => Cdfs::new(header.quantization.base_index, sequence.transform.reduced_partitions),
-    }
-}
-
-/// The segments of the earlier frame that a frame refers to, if it has the same size.
-fn known_segments<'a>(
-    header: &FrameHeader,
-    references: &'a [Slot],
-    blocks: &Grid<BlockInfo>,
-) -> Option<&'a Grid<u8>> {
-    let origin = header.inter.as_ref()?.origins.segments?;
-    let segments = &references.get(origin)?.frame.segments;
-    segments.is_like(blocks).then_some(segments)
-}
-
-/// What the tiles of a frame have in common.
-fn frame_context<'a>(
-    sequence: &'a SequenceHeader,
-    header: &'a FrameHeader,
-    (references, motion_field): (&'a [Slot], &'a MotionField),
-    (cdfs, own_matrices): (&'a Cdfs, &'a OwnMatrices),
-    blocks: &Grid<BlockInfo>,
-) -> FrameContext<'a> {
-    let size = (header.size.width, header.size.height);
-    let scale = |slot: &Slot| {
-        let known = slot.frame.size();
-        Scale::new((known.width, known.height), size)
-    };
-    FrameContext {
-        sequence,
-        header,
-        cdfs,
-        own_matrices,
-        references,
-        scales: references.iter().map(scale).collect(),
-        motion_field,
-        known_segments: known_segments(header, references, blocks),
-        place: Place { first_row: 0, rows: header.size.rows },
-    }
-}
-
 impl Current {
     /// Makes the whole frame from two references.
     fn interpolate(&mut self) {
-        let context = frame_context(
+        let context = FrameContext::new(
             &self.sequence,
             &self.header,
             (&self.references, &self.motion_field),
@@ -415,7 +359,7 @@ impl Current {
 
     /// Copies the reference to a frame of another size.
     fn copy_resized(&mut self) -> Result<()> {
-        let context = frame_context(
+        let context = FrameContext::new(
             &self.sequence,
             &self.header,
             (&self.references, &self.motion_field),
@@ -459,7 +403,7 @@ impl Current {
         };
         r.align();
         let mut data = r.remaining_bytes();
-        let context = frame_context(
+        let context = FrameContext::new(
             &self.sequence,
             &self.header,
             (&self.references, &self.motion_field),
@@ -490,11 +434,7 @@ impl Current {
             if has_changes && symbols.is_exhausted() {
                 return Err(DecodeError::Invalid("a tile is cut off"));
             }
-            let is_kept = match tiles.kept {
-                Some(kept) => number == kept,
-                None => number < 8,
-            };
-            if is_kept {
+            if keeps_cdfs(&self.header, number) {
                 self.ends.push(*end);
             }
         }
@@ -513,42 +453,13 @@ impl Current {
         self.copy_unchanged();
         let header = &self.header;
         filter_frame(&self.sequence, header, &mut self.decoded);
-        let mut cdfs = self.cdfs;
-        if let Some(end) = Cdfs::average(&self.ends) {
-            cdfs = end;
-            cdfs.forget_some_uses();
-        }
-        let picture = Picture {
-            size: header.size,
-            bit_depth: self.sequence.info.bit_depth,
-            layout: self.sequence.info.layout,
-            color: self.color,
-            planes: self.decoded.planes,
-        };
-        let inter = header.inter.as_ref();
-        let references = inter.map(|inter: &InterHeader| &inter.references[..]).unwrap_or(&[]);
-        let quantization = &header.quantization;
-        // Blocks without a segment of their own are in the same one as before.
-        let known = known_segments(header, &self.references, &self.decoded.blocks);
-        let segments = match known.filter(|_| header.segmentation.keeps_map()) {
-            Some(known) => known.clone(),
-            None => self.decoded.blocks.map(|block| block.segment),
-        };
-        Ok(StoredFrame {
-            picture: Arc::new(picture),
-            kind: header.kind,
-            layer: self.layer,
-            long_term_id: header.long_term_id,
-            is_shown: header.is_shown_now || header.is_shown_later,
-            base_index: quantization.base_index,
-            chroma_change: quantization.chroma_change(),
-            filters: self.header.filters.clone(),
-            offset_units: self.decoded.filters.offsets,
-            references: references.iter().map(|reference| reference.order).collect(),
-            global_motion: inter.map(|inter| inter.global_motion.clone()).unwrap_or_default(),
-            cdfs,
-            motion: self.decoded.motion,
-            segments,
-        })
+        Ok(StoredFrame::new(
+            &self.sequence,
+            header,
+            &self.references,
+            (self.layer, self.color),
+            (self.cdfs, &self.ends),
+            self.decoded,
+        ))
     }
 }

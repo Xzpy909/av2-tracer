@@ -111,6 +111,7 @@ pub(super) fn write_obu(kind: ObuKind, payload: &[u8], output: &mut Vec<u8>) {
         ObuKind::SequenceHeader => 1,
         ObuKind::TemporalDelimiter => 2,
         ObuKind::ClosedLoopKey => 4,
+        ObuKind::TileGroup => 7,
         ObuKind::ContentInterpretation => 24,
         _ => unreachable!("the encoder does not write {kind:?}"),
     };

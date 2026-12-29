@@ -260,7 +260,7 @@ impl<S: Coder> Tile<'_, S> {
                 .copy_from_slice(&saved.palettes[0][..columns.len()]);
             self.palettes_left[rows.clone()].copy_from_slice(&saved.palettes[1][..rows.len()]);
         }
-        if self.header.block_copy.is_some() {
+        if self.header.has_vectors() {
             // Blocks look for vectors in others that may not be there yet.
             self.output.blocks.fill(area.rows.clone(), area.columns.clone(), BlockInfo::default());
         }

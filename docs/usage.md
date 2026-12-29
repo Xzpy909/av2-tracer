@@ -107,8 +107,11 @@ writer.finish()?;
 ```
 
 `packet.frame` is the frame that a decoder gets from the packet. `encoder.progress()` counts the frames
-that are ready, and `packet.contents` tells how much data each of them needs. So far, all of them are key
-frames.
+that are ready, and `packet.contents` tells how much data each of them needs.
+
+Players can only start at key frames, which are stored as pictures of their own. They need much more
+data than the frames that are predicted from others, so there is only one every 240 frames.
+`settings.key_distance` changes that.
 
 **The quantizer** is the one of AV2, with the same range for 8 and 10 bits. Its steps are not those of
 AV1: the size of the errors doubles with every 24 more, everywhere on the scale. So smaller numbers lose

@@ -482,7 +482,34 @@ impl<'a, S: Coder> Tile<'a, S> {
             false => (2 * value) >> shift,
         };
         let distance = (distance(vector.x, shift_x), distance(vector.y, shift_y));
-        self.scales[number].start((part.x, part.y), distance)
+        let above = (4 * self.place.first_row) >> shift_y;
+        self.scales[number].start((part.x, part.y + above), distance)
+    }
+
+    /// Predicts a part of a plane from another frame, without a block that has this motion. Encoders
+    /// do this to compare vectors. The place is a column and a row of the plane. The samples are
+    /// written in rows of 64.
+    pub(crate) fn preview(
+        &mut self,
+        (plane, (x, y)): (usize, (usize, usize)),
+        (width, height): (usize, usize),
+        (number, vector, filter): (i8, Vector, InterpolationFilter),
+        output: &mut [u16],
+    ) {
+        let part = Part { plane, x, y, width, height };
+        let number = number as usize;
+        let source = self.source(number, plane);
+        let step = self.scales[number].step();
+        let start = self.start(number, part, vector, false);
+        let buffers = (&mut *self.filtered_rows, &mut self.layers[0]);
+        interpolate(&source, start, step, (width, height), filter as usize, SINGLE, buffers);
+        let max = (1 << self.sequence.info.bit_depth) - 1;
+        let rows = output.chunks_mut(STRIDE).zip(self.layers[0].chunks_exact(STRIDE));
+        for (output, layer) in rows.take(height) {
+            for (sample, &value) in output[..width].iter_mut().zip(layer) {
+                *sample = value.clamp(0, max) as u16;
+            }
+        }
     }
 
     /// Looks for a change of the vectors by whole samples that makes the predictions from both
@@ -758,9 +785,8 @@ impl<'a, S: Coder> Tile<'a, S> {
                     }
                 }
                 let mask = &self.mask[(i << shift_y) * MASK_STRIDE + (j << shift_x)..];
-                let size = &self.header.size;
-                let last_column = ((4 * size.columns) >> shift_x) as i32;
-                let last_row = ((4 * size.rows) >> shift_y) as i32;
+                let last_column = ((4 * self.header.size.columns) >> shift_x) as i32;
+                let last_row = ((4 * self.place.rows) >> shift_y) as i32;
                 let is_outside = |list: usize, x: usize, y: usize| {
                     let (start_x, start_y): (i32, i32) = starts[list];
                     let (x, y) = (start_x + (j + x) as i32, start_y + (i + y) as i32);

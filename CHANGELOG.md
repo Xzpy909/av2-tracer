@@ -6,7 +6,8 @@
 
 - Encodes AVIF images with `avif::encode`: gray or in color, with transparency, ICC profile, Exif and
   XMP, and also without any loss. `ppm2avif` does it on the command line.
-- Encodes videos of key frames with `Encoder` and `IvfWriter`, and with `av2enc` on the command line
+- Encodes videos with `Encoder` and `IvfWriter`, and with `av2enc` on the command line. Most frames are
+  predicted from earlier ones.
 - Speed levels from 0 to 9 for the encoder (`--speed`, `EncoderSettings::speed`, `EncodeOptions::speed`)
 - The encoder uses all processor cores
 - Photos from the encoder need about a third less data than at first, with the same quality

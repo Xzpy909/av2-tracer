@@ -103,12 +103,23 @@ impl DetailCheck {
 
     /// Whether a block has an amount of detail that is right for its size.
     pub fn fits(&self, number: usize, node: &Node) -> bool {
+        let (sum, count) = self.sum_and_count(node);
+        self.limits[number].contains(&(sum / count as f32))
+    }
+
+    /// The bits for the details in a block.
+    pub fn sum(&self, node: &Node) -> f32 {
+        self.sum_and_count(node).0
+    }
+
+    /// The same, and how many squares it has.
+    fn sum_and_count(&self, node: &Node) -> (f32, usize) {
         let (top, left) = (node.row / self.square.1, node.column / self.square.0);
         let bottom = (node.row + node.size.rows()).div_ceil(self.square.1);
         let right = (node.column + node.size.columns()).div_ceil(self.square.0);
         let sums = &self.sums;
         let sum = sums[bottom][right] - sums[top][right] - sums[bottom][left] + sums[top][left];
-        self.limits[number].contains(&(sum / ((bottom - top) * (right - left)) as f32))
+        (sum, (bottom - top) * (right - left))
     }
 }
 

@@ -13,7 +13,8 @@ It is still in development.
 
 - **Videos:** decodes IVF and OBU files with 8 or 10 bits, in all chroma layouts, with all coding tools
   of the specification. Every pixel is the same as with the reference software in 650 test videos. The
-  encoder only makes key frames so far, so its videos are large.
+  encoder predicts frames from earlier ones. It does not have all the tools for motion yet, so its
+  videos could still be smaller.
 - **Images:** decodes and encodes AVIF images with transparency, ICC profile, Exif and XMP, also
   without any loss. It decodes animated ones too. This is experimental, because the AVIF specification
   does not say yet how to store AV2.
