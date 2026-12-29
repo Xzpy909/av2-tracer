@@ -50,10 +50,21 @@ supported. AVIF images with AV1 are refused:
   also without any loss
 - Videos with 8 or 10 bits, in all chroma layouts
 
-The encoder is new. It only makes key frames, and knows few of the ways in which AV2 can save data yet:
-square blocks with up to 16x16 samples, their simple predictions, and one kind of transform. So its
-files are much larger than those of the reference encoder with the same quality, and videos are larger
-still, because each frame is stored as if it was a picture of its own.
+So far, all frames are key frames. A video is much larger than one from other encoders, because each
+frame is stored as if it was a picture of its own. For pictures, the encoder has most of what AV2
+offers:
 
-The reference decoder gets exactly the frames that the encoder expects from its videos, in all layouts
-and many sizes, and libavif reads its images with everything in them.
+- Blocks from 4x4 to 64x64 samples in all shapes, where the color planes have blocks of their own
+- All directions and smooth modes, farther lines, and color that is predicted from luma
+- All kinds of transforms with up to 64x64 samples, secondary transforms, and levels that depend on
+  those before them
+- All filters: deblocking, CDEF, CCSO, the guided detail filter, and loop restoration with Wiener
+  filters
+- [Speed levels](encoder-benchmarks.md) and threads
+
+It does not have palettes and intra block copy, which would make screenshots and drawings a lot
+smaller. All parts of a picture have the same quantizer, although people see errors in smooth areas
+better than in texture.
+
+The reference decoder gets exactly the frames that the encoder expects from its videos, in all layouts,
+with all speeds and many sizes, and libavif reads its images with everything in them.

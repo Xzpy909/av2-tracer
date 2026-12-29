@@ -28,8 +28,9 @@ use std::time::Instant;
 const NAME: &str = "av2enc";
 
 /// All options, and whether there is a value behind them.
-const OPTIONS: [(&str, bool); 9] = [
+const OPTIONS: [(&str, bool); 10] = [
     ("--quantizer", true),
+    ("--speed", true),
     ("--bits", true),
     ("--primaries", true),
     ("--transfer", true),
@@ -48,6 +49,7 @@ A - in place of a file stands for the standard input or output.
 
 Picture
   --quantizer 1-255   Smaller looks better and needs more data. Default: 100
+  --speed 0-MAX_SPEED         0 makes the smallest files, MAX_SPEED is the fastest. Default: 2
   --bits 8|10         Bits per sample. Default: 10
 
 Color, which y4m files say nothing about. For HDR10:
@@ -68,7 +70,8 @@ Any video:
   ffmpeg -v error -i in.mp4 -strict -1 -f yuv4mpegpipe - | av2enc - out.ivf";
 
 fn main() -> ExitCode {
-    shared::run(NAME, HELP, run)
+    let help = HELP.replace("MAX_SPEED", &EncoderSettings::MAX_SPEED.to_string());
+    shared::run(NAME, &help, run)
 }
 
 fn run(screen: &mut Screen) -> Result<(), String> {
@@ -76,6 +79,9 @@ fn run(screen: &mut Screen) -> Result<(), String> {
     let mut settings = EncoderSettings::default();
     if let Some(quantizer) = arguments.number("--quantizer", 1..=255)? {
         settings.quantizer = quantizer;
+    }
+    if let Some(speed) = arguments.number("--speed", 0..=EncoderSettings::MAX_SPEED)? {
+        settings.speed = speed;
     }
     settings.bit_depth = arguments.bits()?;
     let is_quiet = arguments.has("--quiet");
@@ -94,6 +100,7 @@ fn run(screen: &mut Screen) -> Result<(), String> {
         IvfWriter::new(writer, video.width, video.height, video.frame_rate).map_err(write_error)?;
 
     if !is_quiet {
+        screen.title(NAME, settings.threads);
         show_input(screen, input, &video, expected);
     }
     let start = Instant::now();
@@ -116,7 +123,8 @@ fn run(screen: &mut Screen) -> Result<(), String> {
         if let Some(info) = encoder.info() {
             screen.fact("", &describe_output(&info));
         }
-        screen.fact("Settings", &format!("quantizer {}", settings.quantizer));
+        let EncoderSettings { quantizer, speed, .. } = settings;
+        screen.fact("Settings", &format!("quantizer {quantizer}, speed {speed}"));
         screen.line("");
     }
 
@@ -213,7 +221,6 @@ fn show_input(
     video: &RawVideo<impl BufRead>,
     expected: Option<usize>,
 ) {
-    screen.title(NAME);
     screen.fact("Input", if input == "-" { "from another program" } else { input });
     screen.fact("", &video.describe(expected));
 }
@@ -581,11 +588,10 @@ mod tests {
 
     #[test]
     fn options_can_be_anywhere() {
-        let arguments =
-            read(&["--quantizer", "60", "-", "--quiet", "out.ivf", "--bits=8"]).unwrap();
+        let arguments = read(&["--speed", "6", "-", "--quiet", "out.ivf", "--bits=8"]).unwrap();
         assert_eq!(arguments.input_and_output(NAME), Ok(["-", "out.ivf"]));
         assert!(arguments.has("--quiet") && !arguments.has("--range"));
-        assert_eq!(arguments.number("--quantizer", 1..=255), Ok(Some(60)));
+        assert_eq!(arguments.number("--speed", 0..=7), Ok(Some(6)));
         assert_eq!(arguments.bits(), Ok(Some(8)));
         assert_eq!(arguments.number("--frames", 1..=9), Ok(None::<u8>));
     }
@@ -593,12 +599,12 @@ mod tests {
     #[test]
     fn wrong_options_are_explained() {
         let error = |arguments: &[&str]| read(arguments).err().unwrap();
-        assert_eq!(error(&["--frame", "6"]), "there is no option --frame. Did you mean --frames?");
+        assert_eq!(error(&["--sped", "6"]), "there is no option --sped. Did you mean --speed?");
         assert_eq!(error(&["--lossless"]), "there is no option --lossless");
-        assert_eq!(error(&["a", "b", "--frames"]), "--frames needs a value");
-        let number = |text| read(&["--quantizer", text]).unwrap().number("--quantizer", 1..=255u8);
-        assert_eq!(number("256").unwrap_err(), "--quantizer goes from 1 to 255, not 256");
-        assert_eq!(number("best").unwrap_err(), "--quantizer goes from 1 to 255, not best");
+        assert_eq!(error(&["a", "b", "--speed"]), "--speed needs a value");
+        let number = |text| read(&["--speed", text]).unwrap().number("--speed", 0..=7u8);
+        assert_eq!(number("12").unwrap_err(), "--speed goes from 0 to 7, not 12");
+        assert_eq!(number("fast").unwrap_err(), "--speed goes from 0 to 7, not fast");
         assert_eq!(read(&["--bits=12"]).unwrap().bits().unwrap_err(), "--bits is 8 or 10, not 12");
         assert!(read(&["a.y4m"]).unwrap().input_and_output(NAME).is_err());
     }

@@ -124,6 +124,21 @@ av2enc --primaries bt2020 --transfer pq --matrix bt2020nc --chroma topleft input
 
 The names are those of FFmpeg, and the numbers of ITU-T H.273 work too.
 
+## Speed
+
+`EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 9. With 0, files get as
+small as possible. Each step needs less time, and a bit more data for the same quality. The default is 2.
+The last tables in [Speed and size of the encoder](encoder-benchmarks.md) show the difference.
+
+## Threads
+
+By default, the encoder has one thread per CPU core. `EncoderSettings::threads` and
+`avif::EncodeOptions::threads` change that. The result does not depend on it. Use 1 if your program
+already works on several files at once.
+
+The threads work on several rows of blocks with 64x64 samples at the same time, so small images cannot
+make use of many cores. The decoder has only one thread so far.
+
 ## Examples
 
 The first one writes the frames of a video as raw samples, one plane after the other. The second turns
@@ -135,7 +150,7 @@ raw frames.
 cargo run --release --example av2dec -- input.ivf output.yuv
 cargo run --release --example avif2ppm -- input.avif output.ppm
 cargo run --release --example ppm2avif -- --quality 70 input.ppm output.avif
-cargo run --release --example av2enc -- --quantizer 90 input.y4m output.ivf
+cargo run --release --example av2enc -- --quantizer 90 --speed 4 input.y4m output.ivf
 ```
 
 The programs that encode have the same options as those of av1-tracer, as far as AV2 and this encoder

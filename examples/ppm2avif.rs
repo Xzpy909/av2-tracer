@@ -11,7 +11,7 @@
 mod shared;
 
 use av2_tracer::avif::{self, EncodeOptions, Image, ImageProgress, Pixels};
-use av2_tracer::ChromaLayout;
+use av2_tracer::{ChromaLayout, EncoderSettings};
 use shared::{duration, file_error, layout_name, size, Arguments, Screen, Style};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -19,9 +19,10 @@ use std::time::Instant;
 const NAME: &str = "ppm2avif";
 
 /// All options, and whether there is a value behind them.
-const OPTIONS: [(&str, bool); 5] = [
+const OPTIONS: [(&str, bool); 6] = [
     ("--quality", true),
     ("--lossless", false),
+    ("--speed", true),
     ("--420", false),
     ("--bits", true),
     ("--quiet", false),
@@ -35,6 +36,7 @@ ppm2avif [OPTIONS] INPUT OUTPUT
 Picture
   --quality 0-100     100 loses nothing, but needs much more data. Default: 80
   --lossless          The same as --quality 100
+  --speed 0-MAX_SPEED         0 makes the smallest files, MAX_SPEED is the fastest. Default: 2
   --420               Smaller files, but colored edges get blurry
   --bits 8|10         Bits per sample. Default: as the input
 
@@ -46,7 +48,8 @@ Any other image:
   ffmpeg -v error -i in.png image.pam";
 
 fn main() -> ExitCode {
-    shared::run(NAME, HELP, run)
+    let help = HELP.replace("MAX_SPEED", &EncoderSettings::MAX_SPEED.to_string());
+    shared::run(NAME, &help, run)
 }
 
 fn run(screen: &mut Screen) -> Result<(), String> {
@@ -56,6 +59,9 @@ fn run(screen: &mut Screen) -> Result<(), String> {
         options.quality = quality;
     }
     options.lossless = arguments.has("--lossless");
+    if let Some(speed) = arguments.number("--speed", 0..=EncoderSettings::MAX_SPEED)? {
+        options.speed = speed;
+    }
     if arguments.has("--420") {
         options.layout = Some(ChromaLayout::Yuv420);
     }
@@ -69,7 +75,7 @@ fn run(screen: &mut Screen) -> Result<(), String> {
         let (width, height, bits) = (image.width, image.height, image.bit_depth);
         let channels = ["gray", "gray with alpha", "RGB", "RGB with alpha"];
         let channels = channels[(image.channels as usize).clamp(1, 4) - 1];
-        screen.title(NAME);
+        screen.title(NAME, options.threads);
         screen.fact("Input", &format!("{input}, {width}x{height}, {channels}, {bits} bits"));
     }
 
@@ -139,7 +145,7 @@ fn show_facts(
         (false, 100) => "quality 100 (not lossless)".to_string(),
         (false, quality) => format!("quality {quality}"),
     };
-    screen.fact("Settings", &quality);
+    screen.fact("Settings", &format!("{quality}, speed {}", options.speed));
     screen.line("");
     true
 }
