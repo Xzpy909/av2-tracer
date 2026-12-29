@@ -35,6 +35,22 @@ pub(crate) trait Symbols {
             .fold(0, |value, i| value << 1 | u32::from(self.code_bit(known >> i & 1 == 1)))
     }
 
+    /// A number below `limit`, where the smaller numbers may take one bit less.
+    fn code_below(&mut self, limit: u32, known: u32) -> u32 {
+        if limit <= 1 {
+            return 0;
+        }
+        let width = 32 - limit.leading_zeros();
+        let short = (1 << width) - limit;
+        // The numbers from here on have another bit.
+        let long = known + short;
+        let value = self.code_bits(width - 1, if known < short { known } else { long >> 1 });
+        if value < short {
+            return value;
+        }
+        (value << 1) - short + self.code_bits(1, long & 1)
+    }
+
     // The encoder does not decide about these. For it, all of them are zero.
 
     #[inline(always)]
@@ -54,20 +70,6 @@ pub(crate) trait Symbols {
 
     fn bits(&mut self, count: u32) -> u32 {
         self.code_bits(count, 0)
-    }
-
-    /// A number below `limit`, where the smaller numbers may take one bit less.
-    fn below(&mut self, limit: u32) -> u32 {
-        if limit <= 1 {
-            return 0;
-        }
-        let width = 32 - limit.leading_zeros();
-        let short = (1 << width) - limit;
-        let value = self.bits(width - 1);
-        if value < short {
-            return value;
-        }
-        (value << 1) - short + self.bits(1)
     }
 }
 

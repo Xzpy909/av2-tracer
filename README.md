@@ -59,7 +59,8 @@ threads, and all programs.
 ## Speed and size
 
 **Encoder:** Photos are 11 to 13 % smaller than those from AVM, the reference encoder, with the same
-SSIMULACRA2 score, which measures how different pictures look to people. They take 4 to 5 % of its time.
+SSIMULACRA2 score, which measures how different pictures look to people. Screenshots and drawings are
+35 % smaller. Both take 4 to 6 % of its time.
 [All measurements of the encoder](docs/encoder-benchmarks.md)
 
 ## Development

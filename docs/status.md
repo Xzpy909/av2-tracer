@@ -61,12 +61,11 @@ offers:
 - More bits for smooth and dark areas, where people see errors best, and fewer for texture. The same
   goes for coarse structures and fine details, which have different steps between their levels
   (quantizer matrices, only for pictures)
+- Palettes, and copies of letters, icons and other shapes that repeat. The encoder looks for them in
+  images, but not in videos so far. If the color planes are smaller (4:2:0 and 4:2:2), only luma has them.
 - Deblocking, CDEF, and loop restoration with Wiener filters. Videos also have CCSO and the guided
   detail filter, which improve the PSNR, but do not make pictures look better.
 - [Speed levels](encoder-benchmarks.md) and threads
-
-It does not have palettes and intra block copy, which would make screenshots and drawings a lot
-smaller.
 
 The reference decoder gets exactly the frames that the encoder expects from its videos, in all layouts,
 with all speeds and many sizes, and libavif reads its images with everything in them.

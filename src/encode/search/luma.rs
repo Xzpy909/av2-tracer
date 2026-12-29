@@ -4,8 +4,9 @@ use super::comparison::Comparison;
 use super::costs::LUMA_MODES;
 use super::directions::FIRST_DIRECTION;
 use super::estimate::cost_of_visible;
-use super::{lossless, try_block, Search, TOO_MUCH};
-use crate::block::{BlockInfo, TxSize, TxType};
+use super::{chroma, copies, lossless, palettes, try_block, Search, TOO_MUCH};
+use crate::block::{BlockInfo, BlockSize, TxSize, TxType};
+use crate::encode::copies::Offset;
 use crate::encode::plan::Modes;
 use crate::encode::symbol::bits_of;
 use crate::encode::transform::transform;
@@ -14,13 +15,157 @@ use crate::tile::{places_of_joint_modes, split_joint_mode, Block, Tile};
 /// Finds the best modes for a block and encodes it. Gives its cost.
 pub fn search_block(tile: &mut Tile<Search>, block: &Block, limit: f32) -> f32 {
     if tile.header.quantization.all_lossless {
-        return lossless::encode_block(tile, block);
+        return lossless::search_block(tile, block, limit);
     }
+    let mut comparison = Comparison::new(tile, block.area(), limit);
+    let mut choice = Choice { palette: None, tries_modes: true };
+    let found = tile.symbols.draft.find(block.row, block.column, block.size);
+    if let Some(found) = found.filter(|_| tile.header.screen_content) {
+        // The draft does not know about all places, but if it is far off, others are better.
+        let usual = found.cost_of_modes();
+        let copy = found.copy;
+        let palette = found.palette.map(|(cost, way)| (cost + found.chroma, way));
+        let lowest = [copy.map(|copy| copy.0), palette.map(|palette| palette.0)];
+        let lowest = lowest.into_iter().flatten().fold(usual, f32::min);
+        let limit = FACTOR * lowest;
+        let mut best = palette.map_or(TOO_MUCH, |palette| palette.0);
+        if tile.symbols.sources.is_some() && block.size != BlockSize::B64X64 {
+            let offset = copy.map(|copy| copy.1);
+            best = best.min(search_copies(tile, block, offset, &mut comparison));
+        }
+        choice.palette = palette.filter(|palette| palette.0 < limit).map(|palette| palette.1);
+        choice.tries_modes = usual < limit || best >= FACTOR * usual || best >= TOO_MUCH;
+    }
+    if block.chroma.is_none() {
+        search_modes(tile, block, &choice, &mut comparison);
+        return comparison.settle(tile);
+    }
+
+    // The best modes for luma alone, and then the best ones for the color planes that go with them.
+    comparison.start(tile);
+    let mut inner = Comparison::new(tile, block.area(), comparison.best());
+    let mut luma = *block;
+    luma.chroma = None;
+    let best = search_modes(tile, &luma, &choice, &mut inner);
+    if inner.settle(tile) < TOO_MUCH {
+        let ranking = chroma::rank_modes(tile, block, split_joint_mode(best.joint_mode.into()));
+        for (_, color) in ranking.iter().take(tile.symbols.effort.chroma_modes) {
+            let Modes { chroma_mode, from_luma, .. } = *color;
+            comparison.start(tile);
+            let modes = Modes { chroma_mode, from_luma, ..best };
+            let cost = try_modes(tile, block, &choice, modes);
+            comparison.finish(cost);
+        }
+    }
+    comparison.settle(tile)
+}
+
+/// What to try for a block besides copies.
+struct Choice {
+    palette: Option<palettes::Way>,
+    /// Whether to look at modes without a palette.
+    tries_modes: bool,
+}
+
+/// Encodes a block with some modes, which can have the palette of the choice. Gives the cost.
+fn try_modes(tile: &mut Tile<Search>, block: &Block, choice: &Choice, modes: Modes) -> f32 {
+    if modes.palette_size == 0 {
+        return try_block(tile, block, modes);
+    }
+    // Another block can have changed the palette.
+    let palette = choice.palette.and_then(|way| palettes::prepare(tile, block, &way.palette));
+    match palette {
+        Some(Modes { palette_size, colors_by_columns, .. }) => {
+            try_block(tile, block, Modes { palette_size, colors_by_columns, ..modes })
+        }
+        None => TOO_MUCH,
+    }
+}
+
+/// Tries to copy a block from other places. Gives the lowest cost.
+fn search_copies(
+    tile: &mut Tile<Search>,
+    block: &Block,
+    offset: Option<Offset>,
+    comparison: &mut Comparison,
+) -> f32 {
+    let effort = tile.symbols.effort;
+    let ways = copies::find(tile, block, offset.into_iter());
+    let mut best = (TOO_MUCH, Modes::default());
+    for modes in ways.iter().take(effort.copies).flat_map(|way| [way.modes(true), way.modes(false)])
+    {
+        comparison.start(tile);
+        let cost = try_block(tile, block, modes);
+        comparison.finish(cost);
+        if cost < best.0 {
+            best = (cost, modes);
+        }
+    }
+    if best.0 < TOO_MUCH && !best.1.skip {
+        let partitions = tx_partitions(block, tile.sequence.transform.reduced_partitions);
+        for tx_partition in (1..=effort.transforms).filter(|&partition| partitions[partition]) {
+            comparison.start(tile);
+            let cost = try_block(tile, block, Modes { tx_partition, ..best.1 });
+            comparison.finish(cost);
+            best.0 = best.0.min(cost);
+        }
+    }
+    best.0
+}
+
+/// Finds the best modes for luma without copies.
+fn search_modes(
+    tile: &mut Tile<Search>,
+    block: &Block,
+    choice: &Choice,
+    comparison: &mut Comparison,
+) -> Modes {
+    let effort = tile.symbols.effort;
+    let can_skip_coding = tile.sequence.transform.intra_identity
+        && block.size.width() <= 32
+        && block.size.height() <= 32;
+    let mut best = (TOO_MUCH, Modes::default());
+    let mut attempt = |tile: &mut Tile<Search>, best: &mut (f32, Modes), modes: Modes| {
+        comparison.start(tile);
+        let cost = try_modes(tile, block, choice, modes);
+        comparison.finish(cost);
+        if cost < best.0 {
+            *best = (cost, modes);
+        }
+    };
+    if choice.palette.is_some() {
+        // The number of colors follows later.
+        let modes = Modes { palette_size: 2, ..Default::default() };
+        attempt(tile, &mut best, modes);
+        if can_skip_coding {
+            attempt(tile, &mut best, Modes { skip_coding: true, ..modes });
+        }
+    }
+    if choice.tries_modes || best.0 >= TOO_MUCH {
+        for (_, modes) in find_candidates(tile, block).into_iter().take(effort.modes) {
+            attempt(tile, &mut best, modes);
+            if can_skip_coding {
+                attempt(tile, &mut best, Modes { skip_coding: true, ..modes });
+            }
+        }
+    }
+    let partitions = tx_partitions(block, tile.sequence.transform.reduced_partitions);
+    let modes = best.1;
+    for tx_partition in (1..=effort.transforms).filter(|&partition| partitions[partition]) {
+        attempt(tile, &mut best, Modes { tx_partition, ..modes });
+    }
+    best.1
+}
+
+/// Looks for modes that could be the best ones, and sorts them by an estimate of their costs.
+fn find_candidates(tile: &mut Tile<Search>, block: &Block) -> Vec<(f32, Modes)> {
     let effort = tile.symbols.effort;
     let mut ranking = [(TOO_MUCH, 0); LUMA_MODES];
     let mut is_candidate = [true; LUMA_MODES];
-    if let Some(found) = tile.symbols.draft.find(block.row, block.column, block.size) {
+    let found = tile.symbols.draft.find(block.row, block.column, block.size);
+    if let Some(found) = found {
         is_candidate = [false; LUMA_MODES];
+        is_candidate[0] = found.count == 0;
         for &mode in &found.modes[..found.count.min(effort.candidates)] {
             is_candidate[usize::from(mode)] = true;
         }
@@ -58,28 +203,12 @@ pub fn search_block(tile: &mut Tile<Search>, block: &Block, limit: f32) -> f32 {
         }
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut comparison = Comparison::new(tile, block.area(), limit);
-    let mut best = (TOO_MUCH, Modes::default());
-    for &(_, modes) in &candidates[..effort.modes.min(candidates.len())] {
-        comparison.start(tile);
-        let cost = try_block(tile, block, modes);
-        comparison.finish(cost);
-        if cost < best.0 {
-            best = (cost, modes);
-        }
-    }
-    let partitions = tx_partitions(block, tile.sequence.transform.reduced_partitions);
-    for tx_partition in (1..8).filter(|&partition| partitions[partition]) {
-        if tx_partition > effort.transforms {
-            break;
-        }
-        comparison.start(tile);
-        let modes = Modes { tx_partition, ..best.1 };
-        let cost = try_block(tile, block, modes);
-        comparison.finish(cost);
-    }
-    comparison.settle(tile)
+    candidates
 }
+
+/// If the estimate for a way to encode a block is so many times as high as that for another one, it is
+/// not tried.
+const FACTOR: f32 = 1.5;
 
 /// In which ways the transform of a block can be split.
 fn tx_partitions(block: &Block, is_reduced: bool) -> [bool; 8] {

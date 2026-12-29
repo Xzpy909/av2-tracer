@@ -122,7 +122,8 @@ pub struct Blocks {
     numbers: Vec<u16>,
 }
 
-fn z_order(row: usize, column: usize) -> usize {
+/// The place of a unit in the order in which quarters of quarters are decoded.
+pub fn z_order(row: usize, column: usize) -> usize {
     (0..4).map(|i| (column >> i & 1) << (2 * i) | (row >> i & 1) << (2 * i + 1)).sum()
 }
 

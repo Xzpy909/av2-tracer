@@ -220,8 +220,11 @@ fn compare_image(name: &str, image: &Image, options: &EncodeOptions) {
     let file = avif::encode(image, options).unwrap();
     std::fs::write(&path, &file).unwrap();
     let (picture, raw) = (format!("{path}.png"), format!("{path}.raw"));
-    run("avifdec", &["--upsampling", "nearest", "--depth", "16", &path, &picture]);
-    let output = ["-pix_fmt", "rgba64le", "-f", "rawvideo", raw.as_str()];
+    // Some lossless files have two bits more than the pixels, and libavif only gives those.
+    let has_differences = avif::read_info(&file).unwrap().color.unwrap().matrix == 16;
+    let (depth, format) = if has_differences { ("8", "rgba") } else { ("16", "rgba64le") };
+    run("avifdec", &["--upsampling", "nearest", "--depth", depth, &path, &picture]);
+    let output = ["-pix_fmt", format, "-f", "rawvideo", raw.as_str()];
     let input = ["-nostdin", "-v", "error", "-y", "-i", picture.as_str()];
     run("ffmpeg", &[&input[..], &output].concat());
 
@@ -234,10 +237,12 @@ fn compare_image(name: &str, image: &Image, options: &EncodeOptions) {
     };
     let max = f32::from((1u16 << decoded.bit_depth) - 1);
     let raw = std::fs::read(raw).unwrap();
-    let expected: Vec<f32> = raw
-        .chunks_exact(2)
-        .map(|bytes| f32::from(u16::from_le_bytes([bytes[0], bytes[1]])) * max / 65535.0)
-        .collect();
+    let from_16_bits =
+        |bytes: &[u8]| f32::from(u16::from_le_bytes([bytes[0], bytes[1]])) * max / 65535.0;
+    let expected: Vec<f32> = match has_differences {
+        true => raw.into_iter().map(f32::from).collect(),
+        false => raw.chunks_exact(2).map(from_16_bits).collect(),
+    };
     let channels = decoded.channels as usize;
     assert_eq!(samples.len() / channels, expected.len() / 4, "{name}");
     let tolerance = if options.lossless { 0.01 } else { 1.01 };
@@ -249,6 +254,31 @@ fn compare_image(name: &str, image: &Image, options: &EncodeOptions) {
             pixel.iter().zip(expected).all(is_close),
             "{name}: pixel {i} is {pixel:?} instead of {expected:?}"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs libavif with AVM"]
+fn encoded_screenshots() {
+    use ChromaLayout::*;
+    // The last one has two tiles.
+    for (width, height) in [(90, 40), (250, 330), (4100, 70)] {
+        std::thread::scope(|scope| {
+            for channels in 1..=4 {
+                scope.spawn(move || {
+                    let image = image_encoder::text(width, height, channels);
+                    for (i, layout) in [Some(Yuv444), Some(Yuv420), None].into_iter().enumerate() {
+                        let mut options = EncodeOptions::default();
+                        options.quality = [70, 40, 100][i];
+                        options.speed = [2, 5, 1][i];
+                        (options.layout, options.lossless) = (layout, layout.is_none());
+                        options.bit_depth = Some([8, 10, 10][i]);
+                        let name = format!("text-{width}x{height}-{channels}-{i}");
+                        compare_image(&name, &image, &options);
+                    }
+                });
+            }
+        });
     }
 }
 

@@ -21,7 +21,7 @@ impl Conversion {
         let (red, blue) = match color.matrix {
             0 => return Ok(Conversion::Planes),
             8 => return Ok(Conversion::Weights([[-1.0, 1.0], [1.0, 0.0], [-1.0, -1.0]])),
-            16 => return Ok(Conversion::LosslessYCgCo),
+            ColorInfo::EXACT_DIFFERENCES => return Ok(Conversion::LosslessYCgCo),
             _ => luma_weights(color)?,
         };
         let green = 1.0 - red - blue;

@@ -2,12 +2,14 @@
 
 use super::estimate::{cost_of_coefficients, cost_of_visible, energy, visible_energy};
 use super::levels::Task;
-use super::lossless::undo_sums;
-use super::{secondary, Search};
+use super::{lossless, samples, secondary, Search};
 use crate::block::{Mode, TxClass, TxSize, TxType};
 use crate::encode::symbol::bits_of;
 use crate::encode::transform::{transform, transform_lossless};
-use crate::tile::{long_types, Block, Coefficients, Contexts, Order, Tile, TypeChoice};
+use crate::tile::{
+    copy_type_context, diagonal_order, long_types, Block, Coefficients, Contexts, Order, Tile,
+    TypeChoice,
+};
 use crate::transform::{secondary_limit, Secondary};
 
 /// Puts the differences between the source and the prediction in a plane into `whole`.
@@ -40,6 +42,11 @@ pub struct Types {
     pub list: [(TxType, f32); 8],
     pub count: usize,
     secondary: Option<SecondaryTypes>,
+    /// For copies, the bits also depend on the number of coefficients. This has them for each
+    /// context.
+    by_count: Option<[[f32; 3]; 8]>,
+    /// Whether differences that are not transformed have symbols of their own.
+    has_samples: bool,
 }
 
 /// The secondary transforms of a block.
@@ -52,9 +59,53 @@ struct SecondaryTypes {
 }
 
 impl Types {
+    /// The types for a block that is a copy.
+    fn for_copy(tile: &mut Tile<Search>, block: &Block, size: TxSize) -> Self {
+        use TxType::*;
+        const SMALL: [TxType; 5] = [DctDct, Identity, DctIdentity, IdentityDct, AdstAdst];
+        let (short, long) = (size.inner_square(), size.outer_square());
+        let mut kinds: Vec<TxType> = match (short, long) {
+            (3.., 4) => vec![DctDct],
+            (3, 3) => vec![DctDct, Identity],
+            (_, 3 | 4) => long_types(true, size.width() > size.height()).to_vec(),
+            _ => SMALL.to_vec(),
+        };
+        if short < 3 && long == 3 {
+            kinds.extend(long_types(false, size.width() > size.height()));
+        }
+        let mut types = Types {
+            list: [(DctDct, 0.0); 8],
+            count: kinds.len(),
+            secondary: None,
+            by_count: Some([[0.0; 3]; 8]),
+            has_samples: tile.sequence.transform.skip_coding,
+        };
+        let area = size.coded().width() * size.coded().height();
+        // Numbers of coefficients that lead to each of the contexts
+        let counts = [3, 1, area];
+        // What was counted so far still matters afterwards.
+        let counter = std::mem::take(&mut tile.symbols.counter);
+        for (i, &kind) in kinds.iter().enumerate() {
+            let bits = counts.map(|count| {
+                tile.read_copy_type(block, size, count, kind);
+                tile.symbols.counter.take()
+            });
+            types.list[i] = (kind, bits[0]);
+            types.by_count.as_mut().expect("this is a copy")[i] = bits;
+        }
+        tile.symbols.counter = counter;
+        types
+    }
+
     pub fn new(tile: &Tile<Search>, block: &Block, size: TxSize) -> Self {
         let cdfs = &tile.cdfs.modes;
-        let mut types = Types { list: [(TxType::DctDct, 0.0); 8], count: 0, secondary: None };
+        let mut types = Types {
+            list: [(TxType::DctDct, 0.0); 8],
+            count: 0,
+            secondary: None,
+            by_count: None,
+            has_samples: tile.sequence.transform.skip_coding && block.info.skip_coding,
+        };
         let mut add = |kind: TxType, bits: f32| {
             types.list[types.count] = (kind, bits);
             types.count += 1;
@@ -117,12 +168,15 @@ struct Choice {
 pub fn choose_luma(tile: &mut Tile<Search>, block: &Block, place: (usize, usize), size: TxSize) {
     subtract(tile, 0, place, size);
     if block.lossless {
-        set_lossless(tile, block, 0, size);
+        set_lossless(tile, block, 0, place, size);
         return;
     }
     let contexts = tile.contexts(block, 0, place, size);
     let zero_bits = bits_of_zero(tile, 0, &contexts);
-    let types = Types::new(tile, block, size);
+    let types = match block.info.has_motion() {
+        true => Types::for_copy(tile, block, size),
+        false => Types::new(tile, block, size),
+    };
     let has_states = tile.header.quantization.trellis;
     let search = &mut tile.symbols;
     let lost = search.shrink(size, 0);
@@ -354,7 +408,9 @@ fn choose_levels(
                 }
             }
         }
-        if kind == TxType::DctDct {
+        if types.by_count.is_some() {
+            extra[0] = choice.bits;
+        } else if kind == TxType::DctDct {
             extra[0] = 0.0;
         }
         if let Some(secondary) = &types.secondary {
@@ -364,21 +420,40 @@ fn choose_levels(
             }
         }
     }
+    let is_sampled = types.has_samples && kind == TxType::Identity;
     let task = Task {
         coefficients: scaled,
         coded,
         class: kind.class(),
         plane: 0,
-        has_states: has_states && kind.class() == TxClass::TwoD,
+        is_copy: types.by_count.is_some(),
+        has_states: has_states && kind.class() == TxClass::TwoD && !is_sampled,
         weight: scale.step_weight * share,
         size_context: contexts.all_zero.size,
         sign_context: contexts.dc_sign,
         extra,
         limit: count_limit,
     };
-    let costs = search.costs.as_ref().expect("the costs are known");
-    let levels = search.chooser.choose(&task, &costs.0)?;
-    let all = levels.cost + zero_bits[1] + lost;
+    let costs = &search.costs.as_ref().expect("the costs are known").0;
+    let samples = samples::Task {
+        values: scaled,
+        size: coded,
+        size_context: task.size_context,
+        weight: task.weight,
+    };
+    let levels = if is_sampled {
+        let levels = search.samples.choose(&samples, &costs.samples, &task.counts(costs));
+        if levels.count == 0 {
+            return None;
+        }
+        super::levels::Choice { cost: levels.cost + choice.bits, ..levels }
+    } else {
+        search.chooser.choose(&task, costs)?
+    };
+    let more_bits = types.by_count.map_or(0.0, |bits| {
+        bits[choice.number][copy_type_context(size, levels.count)] - choice.bits
+    });
+    let all = levels.cost + zero_bits[1] + lost + more_bits;
     if all >= limit {
         return None;
     }
@@ -387,7 +462,11 @@ fn choose_levels(
         output.count = levels.count;
         output.kind = kind;
         output.secondary = choice.secondary;
-        search.chooser.read(&task, &levels, &mut output.values);
+        if is_sampled {
+            search.samples.read(&samples, &mut output.values);
+        } else {
+            search.chooser.read(&task, &levels, &mut output.values);
+        }
         errors = lost + cost_of_errors(&task, &output.values);
     }
     Some(Costs { all, errors })
@@ -457,6 +536,7 @@ fn choose_plane(
         coded,
         class: facts.kind.class(),
         plane,
+        is_copy: false,
         has_states: false,
         weight,
         size_context: facts.size_context,
@@ -617,7 +697,7 @@ pub fn choose_chroma(
     if block.lossless {
         for &plane in planes {
             subtract(tile, plane, place, size);
-            set_lossless(tile, block, plane, size);
+            set_lossless(tile, block, plane, place, size);
         }
         return;
     }
@@ -650,17 +730,41 @@ pub fn choose_chroma(
     tile.chroma_rotation = rotation;
 }
 
-/// Sets the coefficients of a transform that loses nothing.
-fn set_lossless(tile: &mut Tile<Search>, block: &Block, plane: usize, size: TxSize) {
-    debug_assert_eq!(size, TxSize::T4X4);
-    let mut differences = std::array::from_fn(|i| tile.symbols.whole[i] as i32);
-    undo_sums(&mut differences, if plane > 0 { block.accumulate_chroma } else { block.accumulate });
+/// Sets the coefficients of a transform that loses nothing. The differences are in `whole`.
+fn set_lossless(
+    tile: &mut Tile<Search>,
+    block: &Block,
+    plane: usize,
+    place: (usize, usize),
+    size: TxSize,
+) {
+    let area = size.width() * size.height();
+    let is_copy = block.info.has_motion();
+    let kind = match (is_copy, plane) {
+        (true, 0) if size == TxSize::T4X4 => lossless::choose_type(tile),
+        (true, 0) => TxType::Identity,
+        (true, _) => tile.chroma_transform_type(block, place, size),
+        (false, _) if block.info.skip_coding => TxType::Identity,
+        _ => TxType::DctDct,
+    };
     let output: &mut Coefficients = &mut tile.coefficients[plane];
-    output.values[..16].copy_from_slice(&transform_lossless(&differences));
-    output.kind = TxType::DctDct;
+    let values = &mut output.values[..area];
+    let differences = &tile.symbols.whole[..area];
+    values.iter_mut().zip(differences).for_each(|(value, &difference)| *value = difference as i32);
+    let accumulate = if plane > 0 { block.accumulate_chroma } else { block.accumulate };
+    lossless::undo_sums(values, size.width(), accumulate);
+    if kind == TxType::DctDct {
+        debug_assert_eq!(size, TxSize::T4X4);
+        let differences = std::array::from_fn(|i| values[i]);
+        values.copy_from_slice(&transform_lossless(&differences));
+    }
+    let is_there = |&i: &usize| values[usize::from(diagonal_order(size)[i])] != 0;
+    let is_sampled = kind == TxType::Identity && plane == 0;
+    // Samples go from the first one to the end, and coefficients from the start to the last one.
+    output.count = match is_sampled {
+        true => (0..area).find(is_there).map_or(0, |first| area - first),
+        false => (0..area).rev().find(is_there).map_or(0, |last| last + 1),
+    };
+    output.kind = kind;
     output.secondary = None;
-    debug_assert!(!block.info.skip_coding);
-    let order = Order::new(size, TxClass::TwoD);
-    let count = (0..16).rev().find(|&i| output.values[order.position(i)] != 0);
-    output.count = count.map_or(0, |last| last + 1);
 }

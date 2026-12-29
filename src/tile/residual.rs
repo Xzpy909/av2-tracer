@@ -95,7 +95,9 @@ impl<S: Coder> Tile<'_, S> {
         } else {
             self.predict_luma(block, (inner_row, inner_column), part.size, part.after_first);
         }
-        S::set_coefficients(self, block, &[0], (column, row), part.size);
+        if !block.info.skip {
+            S::set_coefficients(self, block, &[0], (column, row), part.size);
+        }
         self.read_coefficients(block, 0, (column, row), part.size);
         if self.coefficients[0].count > 0 && S::HAS_SAMPLES {
             self.scale_coefficients(block, 0, part.size);
@@ -194,7 +196,9 @@ impl<S: Coder> Tile<'_, S> {
             for &plane in planes.iter().filter(|_| S::HAS_SAMPLES && !block.info.has_motion()) {
                 self.predict_chroma(block, chroma, plane, (x, y), inner, size);
             }
-            S::set_coefficients(self, block, planes, (x, y), size);
+            if !block.info.skip {
+                S::set_coefficients(self, block, planes, (x, y), size);
+            }
         }
         if steps.read && planes.len() > 1 {
             for &plane in planes {

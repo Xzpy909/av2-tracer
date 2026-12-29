@@ -465,7 +465,9 @@ fn write_with_blocks(
     }
     w.flag(header.block_copy.is_some());
     if header.block_copy.is_some() {
-        w.flag(false); // How far vectors can go
+        // Copies can come from everywhere, also from places nearby.
+        w.flag(true);
+        w.flag(true);
         if sequence.motion.block_vector_bits_can_change {
             w.flag(false);
         }

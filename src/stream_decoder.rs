@@ -16,7 +16,7 @@ use crate::motion::{self, MotionField, SavedVectors};
 use crate::obu::{Layer, Obu, ObuKind};
 use crate::predict::Scale;
 use crate::symbol::SymbolDecoder;
-use crate::tile::{Decoded, FrameContext, Tile};
+use crate::tile::{Decoded, FrameContext, Place, Tile};
 use std::sync::Arc;
 
 /// Decodes one of the videos of a stream. Usually there is only one.
@@ -393,6 +393,7 @@ fn frame_context<'a>(
         scales: references.iter().map(scale).collect(),
         motion_field,
         known_segments: known_segments(header, references, blocks),
+        place: Place { first_row: 0, rows: header.size.rows },
     }
 }
 

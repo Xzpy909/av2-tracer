@@ -5,12 +5,14 @@ use crate::cdf::{CoeffCdfs, ModeCdfs};
 use crate::encode::symbol::bits_of;
 use crate::tile::count_class;
 
+use super::samples::SampleCosts;
+
 /// The number of joint luma modes.
 pub const LUMA_MODES: usize = 61;
 
 /// The costs of all values of a symbol, in bits. If there are more numbers than values, the rest
 /// is too expensive to be chosen.
-fn costs<const N: usize, const M: usize>(cdf: &[u16; N]) -> [f32; M] {
+pub fn costs<const N: usize, const M: usize>(cdf: &[u16; N]) -> [f32; M] {
     std::array::from_fn(|value| if value < N - 1 { bits_of(cdf, value) } else { TOO_MUCH })
 }
 
@@ -53,11 +55,13 @@ pub struct CoefficientCosts {
     pub increase_low: [[f32; 4]; 14],
     pub increase_high: [[f32; 4]; 7],
     pub increase_chroma: [[f32; 4]; 4],
-    /// By the kind of plane, the size and the class of the number.
-    counts: [[[f32; 11]; 7]; 2],
+    /// By the kind of block, the size and the class of the number.
+    counts: [[[f32; 11]; 7]; 3],
     count_extra: [f32; 2],
     /// By the kind of plane, the context and the sign.
     pub dc_signs: [[[f32; 2]; 3]; 2],
+    /// For blocks whose differences are written without a transform.
+    pub samples: SampleCosts,
 }
 
 impl CoefficientCosts {
@@ -86,7 +90,7 @@ impl CoefficientCosts {
                 costs_of_last(&cdfs.coeff_base_eob_uv[context])
             }),
         };
-        let counts = [0, 2].map(|kind| {
+        let counts = [0, 1, 2].map(|kind| {
             let mut counts = [
                 costs(&cdfs.eob_pt_16[kind]),
                 costs(&cdfs.eob_pt_32[kind]),
@@ -123,13 +127,15 @@ impl CoefficientCosts {
             dc_signs: [0, 1].map(|plane| {
                 std::array::from_fn(|context| costs(&cdfs.dc_sign[plane][0][context]))
             }),
+            samples: SampleCosts::new(cdfs),
         }
     }
 
-    /// The costs of the number of coefficients in a transform.
-    pub fn for_counts(&self, is_chroma: bool, coded: TxSize) -> CountCosts {
+    /// The costs of the number of coefficients in a transform. The kind is 0 for luma, 1 for luma in
+    /// copied blocks and 2 for chroma.
+    pub fn for_counts(&self, kind: usize, coded: TxSize) -> CountCosts {
         let size = coded.width_log2() + coded.height_log2() - 4;
-        CountCosts { classes: self.counts[usize::from(is_chroma)][size], extra: self.count_extra }
+        CountCosts { classes: self.counts[kind][size], extra: self.count_extra }
     }
 }
 
@@ -220,7 +226,7 @@ mod tests {
         let costs = CoefficientCosts::new(&cdfs.coeffs);
         for (width, height) in [(2, 2), (2, 3), (3, 3), (3, 4), (4, 4), (5, 5)] {
             let size = TxSize::new(width, height);
-            let counts = costs.for_counts(false, size);
+            let counts = costs.for_counts(0, size);
             let sum: f32 =
                 (1..=1 << (width + height)).map(|count| (-counts.get(count)).exp2()).sum();
             assert!((sum - 1.0).abs() < 0.02, "{size:?}: {sum}");

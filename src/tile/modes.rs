@@ -55,7 +55,7 @@ const CHROMA_MODES: [Mode; 13] = [
 ];
 
 /// Contexts for forward skip coding, by block size.
-const SKIP_CODING_CONTEXTS: [u8; 29] =
+pub(crate) const SKIP_CODING_CONTEXTS: [u8; 29] =
     [0, 1, 1, 2, 3, 3, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 3, 3, 4, 4, 6, 6, 4, 4, 6, 6];
 
 /// How chroma samples are predicted from the luma samples of the same block.
@@ -108,6 +108,8 @@ impl Block {
             from_luma: None,
             matrix_mode: 0,
             matrix_transposed: false,
+            colors_by_columns: false,
+            copy_choice: 0,
             tx_partition: 0,
         }
     }
@@ -159,7 +161,8 @@ impl<S: Coder> Tile<'_, S> {
                 let motions = &self.output.motions;
                 let is_copy = |info: &&BlockInfo| motions[info.motion as usize].is_copy();
                 let context = self.neighbors(block).filter(is_copy).count();
-                self.symbols.flag(&mut self.cdfs.modes.intrabc[context])
+                self.symbols
+                    .code_flag(&mut self.cdfs.modes.intrabc[context], block.motion.is_copy())
             };
             if is_copy || is_inter {
                 block.info.skip = self.read_skip(block);
@@ -280,7 +283,7 @@ impl<S: Coder> Tile<'_, S> {
         }
         let context = self.all_neighbors(block).filter(|info| info.skip).count();
         let context = context + 3 * usize::from(block.motion.is_skip_mode);
-        self.symbols.flag(&mut self.cdfs.modes.skip[context])
+        self.symbols.code_flag(&mut self.cdfs.modes.skip[context], block.info.skip)
     }
 
     fn read_quantizer_change(&mut self, block: &Block) {

@@ -1,5 +1,6 @@
 //! Reads the vectors that say where blocks come from.
 
+use super::candidates::MAX_CANDIDATES;
 use super::{Block, Coder, Tile, Tree};
 use crate::block::{reference, BlockSize, InterpolationFilter, Precision, Vector};
 use crate::cdf::VectorCdfs;
@@ -37,7 +38,7 @@ impl Vector {
     }
 
     /// The vector in whole samples.
-    pub(super) fn to_whole(self) -> Self {
+    pub fn to_whole(self) -> Self {
         self.map(|value| (value + 4 - i32::from(value < 0)) >> 3)
     }
 
@@ -53,57 +54,76 @@ impl Vector {
     }
 }
 
-/// Reads the size of a difference between two vectors, without the signs.
-fn read_difference(
+/// Reads the size of a difference between two vectors, without the signs. Encoders know it.
+fn code_difference(
     symbols: &mut impl Symbols,
     cdfs: &mut VectorCdfs,
     precision: Precision,
+    known: Vector,
 ) -> Vector {
+    let known = known.map(|value| value.abs() >> precision.zero_bits());
+    let known_sum = (known.x + known.y) as usize;
+    let known_class = known_sum.max(1).ilog2() as usize;
     // First comes the sum of both distances. Larger classes stand for larger sums.
-    let is_high = symbols.flag(&mut cdfs.joint_shell_set);
+    let first_high = (11 + usize::from(precision.0)) / 2;
+    let is_high = symbols.code_flag(&mut cdfs.joint_shell_set, known_class >= first_high);
+    let known_class = known_class.saturating_sub(if is_high { first_high } else { 0 });
     let class = match (precision.0, is_high) {
-        (0, false) => symbols.symbol(&mut cdfs.joint_shell0_class0),
-        (0, true) => symbols.symbol(&mut cdfs.joint_shell0_class1),
-        (1 | 2, false) => symbols.symbol(&mut cdfs.joint_shell1_class0),
-        (1 | 2, true) => symbols.symbol(&mut cdfs.joint_shell1_class1),
-        (3, false) => symbols.symbol(&mut cdfs.joint_shell3_class0),
-        (3, true) => symbols.symbol(&mut cdfs.joint_shell3_class1),
-        (4, false) => symbols.symbol(&mut cdfs.joint_shell4_class0),
-        (4, true) => symbols.symbol(&mut cdfs.joint_shell4_class1),
-        (5, false) => symbols.symbol(&mut cdfs.joint_shell5_class0),
-        (5, true) => symbols.symbol(&mut cdfs.joint_shell5_class1),
-        (_, false) => symbols.symbol(&mut cdfs.joint_shell6_class0),
-        (_, true) => match symbols.symbol(&mut cdfs.joint_shell6_class1) {
-            7 => 7 + symbols.symbol(&mut cdfs.joint_shell_last_two_classes),
+        (0, false) => symbols.code(&mut cdfs.joint_shell0_class0, known_class),
+        (0, true) => symbols.code(&mut cdfs.joint_shell0_class1, known_class),
+        (1 | 2, false) => symbols.code(&mut cdfs.joint_shell1_class0, known_class),
+        (1 | 2, true) => symbols.code(&mut cdfs.joint_shell1_class1, known_class),
+        (3, false) => symbols.code(&mut cdfs.joint_shell3_class0, known_class),
+        (3, true) => symbols.code(&mut cdfs.joint_shell3_class1, known_class),
+        (4, false) => symbols.code(&mut cdfs.joint_shell4_class0, known_class),
+        (4, true) => symbols.code(&mut cdfs.joint_shell4_class1, known_class),
+        (5, false) => symbols.code(&mut cdfs.joint_shell5_class0, known_class),
+        (5, true) => symbols.code(&mut cdfs.joint_shell5_class1, known_class),
+        (_, false) => symbols.code(&mut cdfs.joint_shell6_class0, known_class),
+        (_, true) => match symbols.code(&mut cdfs.joint_shell6_class1, known_class.min(7)) {
+            7 => {
+                let known = known_class.saturating_sub(7);
+                7 + symbols.code(&mut cdfs.joint_shell_last_two_classes, known)
+            }
             class => class,
         },
     };
-    let class = if is_high { class + (11 + usize::from(precision.0)) / 2 } else { class };
+    let class = if is_high { class + first_high } else { class };
     let sum = match class {
-        0 | 1 => 2 * class + symbols.symbol(&mut cdfs.shell_offset_low_class[class]),
+        0 | 1 => {
+            let known = known_sum.saturating_sub(2 * class);
+            2 * class + symbols.code(&mut cdfs.shell_offset_low_class[class], known)
+        }
         2 => {
-            let mut offset = symbols.symbol(&mut cdfs.shell_offset_class2);
-            while (1..3).contains(&offset) && symbols.bit() {
+            let known = known_sum.saturating_sub(4);
+            let mut offset = symbols.code(&mut cdfs.shell_offset_class2, known.min(1));
+            while (1..3).contains(&offset) && symbols.code_bit(known > offset) {
                 offset += 1;
             }
             4 + offset
         }
         _ => (0..class).fold(1 << class, |sum, i| {
-            sum | symbols.symbol(&mut cdfs.shell_offset_other_class[i]) << i
+            let known = known_sum >> i & 1;
+            sum | symbols.code(&mut cdfs.shell_offset_other_class[i], known) << i
         }),
     };
 
     // Then comes the smaller one of the distances, and which one that is.
     let half = sum / 2;
+    let known_smaller = known.x.min(known.y) as usize;
     let mut smaller = 0;
-    while smaller < half.min(2) && symbols.flag(&mut cdfs.col_mv_greater[smaller]) {
+    while smaller < half.min(2)
+        && symbols.code_flag(&mut cdfs.col_mv_greater[smaller], known_smaller > smaller)
+    {
         smaller += 1;
     }
     if half > 2 && smaller == 2 {
-        smaller += symbols.below(half as u32 - 1) as usize;
+        let known = known_smaller.saturating_sub(2) as u32;
+        smaller += symbols.code_below(half as u32 - 1, known) as usize;
     }
     let is_even = 2 * smaller == sum;
-    let is_y_smaller = !is_even && symbols.flag(&mut cdfs.col_mv_index[class.min(3)]);
+    let is_y_smaller =
+        !is_even && symbols.code_flag(&mut cdfs.col_mv_index[class.min(3)], known.y < known.x);
     let x = if is_y_smaller { sum - smaller } else { smaller };
     Vector { y: (sum - x) as i32, x: x as i32 }.map(|value| value << precision.zero_bits())
 }
@@ -111,34 +131,14 @@ fn read_difference(
 impl<S: Coder> Tile<'_, S> {
     /// Reads from where a block is copied.
     pub(super) fn read_block_copy(&mut self, block: &mut Block, settings: BlockCopy) {
+        let (known, known_choice) = (block.motion.vectors[0], block.copy_choice);
         block.motion.references = [reference::SAME_FRAME, reference::NONE];
         block.motion.filter = InterpolationFilter::Bilinear;
         if let Some(inter) = &self.header.inter {
             block.motion.precision = inter.precision;
         }
-        let choices = self.find_candidates(block, block.motion.references, false);
-        let is_expected = self.symbols.flag(&mut self.cdfs.modes.intrabc_mode);
-        let mut choice = 0;
-        while choice < settings.choice_bits && self.symbols.bit() {
-            choice += 1;
-        }
-        let expected = choices.vectors[choice].vectors[0];
-        block.motion.vectors[0] = if is_expected {
-            expected
-        } else {
-            let is_precise = !settings.whole_samples
-                && self.symbols.flag(&mut self.cdfs.modes.intrabc_precision);
-            let precision = if is_precise { Precision::QUARTER } else { Precision::WHOLE };
-            let cdfs = &mut self.cdfs.block_vectors;
-            let mut difference = read_difference(&mut self.symbols, cdfs, precision);
-            for part in [&mut difference.y, &mut difference.x] {
-                if *part != 0 && self.symbols.bit() {
-                    *part = -*part;
-                }
-            }
-            let expected = if is_precise { expected } else { expected.rounded(precision) };
-            expected.plus(difference)
-        };
+        let expected = self.expected_copies(block);
+        block.motion.vectors[0] = self.code_copy_source(&expected, settings, (known, known_choice));
         let can_be_adapted = self.header.is_intra()
             && self.header.screen_content
             && self.sequence.motion.adapted_brightness;
@@ -146,13 +146,56 @@ impl<S: Coder> Tile<'_, S> {
             let motions = &self.output.motions;
             let near = self.neighbors(block).map(|info| &motions[info.motion as usize]);
             let context = near.filter(|motion| motion.is_adapted).count();
-            block.motion.is_adapted = self.symbols.flag(&mut self.cdfs.modes.morph_pred[context]);
+            let cdf = &mut self.cdfs.modes.morph_pred[context];
+            block.motion.is_adapted = self.symbols.code_flag(cdf, block.motion.is_adapted);
+        }
+    }
+
+    /// The vectors that are likely for a copied block, starting with the best one.
+    pub fn expected_copies(&self, block: &Block) -> [Vector; MAX_CANDIDATES] {
+        let references = [reference::SAME_FRAME, reference::NONE];
+        self.find_candidates(block, references, false).vectors.map(|choice| choice.vectors[0])
+    }
+
+    /// Reads the vector of a copied block, given those that are likely. Encoders know it, and from
+    /// which of the others it should start.
+    pub fn code_copy_source(
+        &mut self,
+        expected: &[Vector; MAX_CANDIDATES],
+        settings: BlockCopy,
+        (known, known_choice): (Vector, usize),
+    ) -> Vector {
+        let is_known = S::IS_ENCODER && expected[known_choice] == known;
+        let is_expected = self.symbols.code_flag(&mut self.cdfs.modes.intrabc_mode, is_known);
+        let mut choice = 0;
+        while choice < settings.choice_bits && self.symbols.code_bit(known_choice > choice) {
+            choice += 1;
+        }
+        let expected = expected[choice];
+        if is_expected {
+            expected
+        } else {
+            // Encoders only use whole samples.
+            let is_precise = !settings.whole_samples
+                && self.symbols.flag(&mut self.cdfs.modes.intrabc_precision);
+            let precision = if is_precise { Precision::QUARTER } else { Precision::WHOLE };
+            let expected = if is_precise { expected } else { expected.rounded(precision) };
+            let known = if S::IS_ENCODER { known + -expected } else { Vector::default() };
+            let cdfs = &mut self.cdfs.block_vectors;
+            let mut difference = code_difference(&mut self.symbols, cdfs, precision, known);
+            for (part, known) in [(&mut difference.y, known.y), (&mut difference.x, known.x)] {
+                if *part != 0 && self.symbols.code_bit(known < 0) {
+                    *part = -*part;
+                }
+            }
+            expected.plus(difference)
         }
     }
 
     /// Reads the size of the difference of a vector to the expected one.
     pub(super) fn read_difference(&mut self, precision: Precision) -> Vector {
-        read_difference(&mut self.symbols, &mut self.cdfs.vectors, precision)
+        let known = Vector::default();
+        code_difference(&mut self.symbols, &mut self.cdfs.vectors, precision, known)
     }
 
     /// Like `read_difference`, but there are only a few choices for each part.

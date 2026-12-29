@@ -6,36 +6,83 @@ use crate::error::{DecodeError, Result};
 /// The side of the largest block with a palette.
 const STRIDE: usize = 64;
 
+/// The colors of a palette that an encoder still has to write, from dark to bright. There are none
+/// in the decoder.
+struct NewColors {
+    colors: [u16; 8],
+    count: usize,
+}
+
+impl NewColors {
+    fn new(palette: &[u16]) -> Self {
+        let mut colors = [0; 8];
+        colors[..palette.len()].copy_from_slice(palette);
+        NewColors { colors, count: palette.len() }
+    }
+
+    /// Takes out a color, if it is there.
+    fn remove(&mut self, color: u16) -> bool {
+        let place = self.colors[..self.count].iter().position(|&other| other == color);
+        if let Some(place) = place {
+            self.colors[place..self.count].rotate_left(1);
+            self.count -= 1;
+        }
+        place.is_some()
+    }
+
+    fn first(&self) -> u32 {
+        self.colors[0].into()
+    }
+
+    /// The bits for the largest step from a color to the next one, minus one.
+    fn bits(&self) -> u32 {
+        let steps = self.colors[..self.count].windows(2).map(|pair| pair[1] - pair[0] - 1);
+        steps.max().map_or(0, |step| u16::BITS - step.leading_zeros())
+    }
+
+    /// Takes out the first color, and gives the step to the next one, minus one.
+    fn step(&mut self) -> u32 {
+        let step = u32::from(self.colors[1]).saturating_sub(self.first() + 1);
+        self.colors.rotate_left(1);
+        step
+    }
+}
+
 impl<S: Coder> Tile<'_, S> {
     /// Reads whether the block has a palette, and its colors.
     pub(super) fn read_palette(&mut self, block: &mut Block) {
         let cdfs = &mut self.cdfs.modes;
-        if !self.symbols.flag(&mut cdfs.palette_y_mode) {
+        let known = usize::from(block.info.palette_size);
+        if !self.symbols.code_flag(&mut cdfs.palette_y_mode, known > 0) {
             return;
         }
-        let size = self.symbols.symbol(&mut cdfs.palette_y_size) + 2;
+        let size = self.symbols.code(&mut cdfs.palette_y_size, known.wrapping_sub(2)) + 2;
         let bit_depth = u32::from(self.sequence.info.bit_depth);
         let mut colors = [0; 8];
         let mut count = 0;
-        let (known, known_count) = self.colors_around(block);
-        for &color in &known[..known_count] {
+        // Encoders know the colors: these are the ones that are not in the stream yet.
+        let mut new = NewColors::new(if S::IS_ENCODER { &self.palette[..size] } else { &[] });
+        let (around, around_count) = self.colors_around(block);
+        for &color in &around[..around_count] {
             if count == size {
                 break;
             }
-            if self.symbols.bit() {
+            if self.symbols.code_bit(new.remove(color)) {
                 colors[count] = color;
                 count += 1;
             }
         }
         if count < size {
-            colors[count] = self.symbols.bits(bit_depth) as u16;
+            colors[count] = self.symbols.code_bits(bit_depth, new.first()) as u16;
             count += 1;
         }
         if count < size {
             let max = (1 << bit_depth) - 1;
-            let mut bits = bit_depth - 3 + self.symbols.bits(2);
+            let min_bits = bit_depth - 3;
+            let mut bits =
+                min_bits + self.symbols.code_bits(2, new.bits().max(min_bits) - min_bits);
             while count < size {
-                let step = self.symbols.bits(bits) + 1;
+                let step = self.symbols.code_bits(bits, new.step()) + 1;
                 let color = (u32::from(colors[count - 1]) + step).min(max);
                 colors[count] = color as u16;
                 count += 1;
@@ -50,7 +97,7 @@ impl<S: Coder> Tile<'_, S> {
     }
 
     /// The colors of the blocks above and to the left, taking turns, and how many there are.
-    fn colors_around(&self, block: &Block) -> ([u16; 16], usize) {
+    pub fn colors_around(&self, block: &Block) -> ([u16; 16], usize) {
         let (row, column) = (block.row, block.column);
         let count = |row, column| usize::from(self.output.blocks[(row, column)].palette_size);
         // Blocks above are left out at multiples of 64 samples.
@@ -76,7 +123,8 @@ impl<S: Coder> Tile<'_, S> {
         let visible_width = width.min(4 * (self.header.size.columns - block.column));
         let visible_height = height.min(4 * (self.header.size.rows - block.row));
         let count = usize::from(block.info.palette_size);
-        let by_columns = width < 64 && height < 64 && self.symbols.bit();
+        let by_columns =
+            width < 64 && height < 64 && self.symbols.code_bit(block.colors_by_columns);
         let (lines, length) = match by_columns {
             true => (visible_width, visible_height),
             false => (visible_height, visible_width),
@@ -85,7 +133,11 @@ impl<S: Coder> Tile<'_, S> {
         let (line_step, step) = if by_columns { (1, STRIDE) } else { (STRIDE, 1) };
         let mut kind = 3;
         for line in 0..lines {
-            kind = self.symbols.symbol(&mut self.cdfs.modes.identity_row_y[kind]);
+            let known = match S::IS_ENCODER {
+                true => kind_of_line(&self.color_map, line, length, (line_step, step)),
+                false => 0,
+            };
+            kind = self.symbols.code(&mut self.cdfs.modes.identity_row_y[kind], known);
             if kind == 2 && line == 0 {
                 return Err(DecodeError::Invalid("the first line of a palette is a copy"));
             }
@@ -96,7 +148,7 @@ impl<S: Coder> Tile<'_, S> {
                 } else if kind == 1 && i > 0 {
                     self.color_map[position - step]
                 } else if position == 0 {
-                    self.symbols.below(count as u32) as u8
+                    self.symbols.code_below(count as u32, self.color_map[0].into()) as u8
                 } else {
                     let (x, y) = (position % STRIDE, position / STRIDE);
                     self.read_color(x, y, count)
@@ -122,17 +174,18 @@ impl<S: Coder> Tile<'_, S> {
         let above = (y > 0).then(|| at(x, y - 1));
         let corner = (x > 0 && y > 0).then(|| at(x - 1, y - 1));
         let (likely, likely_count, context) = rank_colors(left, above, corner);
+        let likely = &likely[..likely_count];
+        let known = if S::IS_ENCODER { place_of_color(at(x, y), likely) } else { 0 };
         let cdfs = &mut self.cdfs.modes;
         let index = match count {
-            2 => self.symbols.symbol(&mut cdfs.palette_color_2[context]),
-            3 => self.symbols.symbol(&mut cdfs.palette_color_3[context]),
-            4 => self.symbols.symbol(&mut cdfs.palette_color_4[context]),
-            5 => self.symbols.symbol(&mut cdfs.palette_color_5[context]),
-            6 => self.symbols.symbol(&mut cdfs.palette_color_6[context]),
-            7 => self.symbols.symbol(&mut cdfs.palette_color_7[context]),
-            _ => self.symbols.symbol(&mut cdfs.palette_color_8[context]),
+            2 => self.symbols.code(&mut cdfs.palette_color_2[context], known),
+            3 => self.symbols.code(&mut cdfs.palette_color_3[context], known),
+            4 => self.symbols.code(&mut cdfs.palette_color_4[context], known),
+            5 => self.symbols.code(&mut cdfs.palette_color_5[context], known),
+            6 => self.symbols.code(&mut cdfs.palette_color_6[context], known),
+            7 => self.symbols.code(&mut cdfs.palette_color_7[context], known),
+            _ => self.symbols.code(&mut cdfs.palette_color_8[context], known),
         };
-        let likely = &likely[..likely_count];
         if index < likely.len() {
             return likely[index];
         }
@@ -142,9 +195,36 @@ impl<S: Coder> Tile<'_, S> {
     }
 }
 
+/// The place of a color in the list that starts with the likely ones.
+pub(crate) fn place_of_color(color: u8, likely: &[u8]) -> usize {
+    likely.iter().position(|&other| other == color).unwrap_or_else(|| {
+        likely.len() + (0..color).filter(|other| !likely.contains(other)).count()
+    })
+}
+
+/// How a line of a color map can be written: 2 if it is the same as the one before, 1 if it has only
+/// one color, or 0. The steps are those to the next line and to the next sample.
+fn kind_of_line(
+    map: &[u8; STRIDE * STRIDE],
+    line: usize,
+    length: usize,
+    (line_step, step): (usize, usize),
+) -> usize {
+    let mut places = (0..length).map(|i| line * line_step + i * step);
+    if line > 0 && places.clone().all(|place| map[place] == map[place - line_step]) {
+        2
+    } else {
+        usize::from(places.all(|place| map[place] == map[line * line_step]))
+    }
+}
+
 /// Sorts the colors around a sample by how likely they are, and gives the number of different
 /// ones and the context. There is always a color to the left or above.
-fn rank_colors(left: Option<u8>, above: Option<u8>, corner: Option<u8>) -> ([u8; 3], usize, usize) {
+pub(crate) fn rank_colors(
+    left: Option<u8>,
+    above: Option<u8>,
+    corner: Option<u8>,
+) -> ([u8; 3], usize, usize) {
     match (left, above, corner) {
         (Some(left), Some(above), Some(corner)) => {
             if left == above && above == corner {

@@ -245,7 +245,7 @@ pub fn draft_chroma(tile: &mut Tile<Search>, root: &Part) {
 }
 
 /// Puts samples that are similar to those of a decoder into a part of the color planes.
-fn copy_rough_samples(tile: &mut Tile<Search>, (row, column): (usize, usize), size: BlockSize) {
+pub fn copy_rough_samples(tile: &mut Tile<Search>, (row, column): (usize, usize), size: BlockSize) {
     let (shift_x, shift_y) = tile.layout.shifts();
     let frame = &tile.header.size;
     let columns =
@@ -298,7 +298,10 @@ fn visit(tile: &mut Tile<Search>, draft: &mut Draft, root: &Part, number: usize)
             bottom_left: (4 * node.bottom_left) >> tile.layout.shifts().1,
             ..Default::default()
         };
-        let result = estimate_block(tile, &part, around);
+        let info = &tile.output.blocks[(part.row, part.column)];
+        let (luma, segment) = ((info.mode, info.angle_delta), info.segment);
+        tile.symbols.start_block((part.row, part.column), part.size, segment);
+        let result = estimate_block(tile, &part, around, luma);
         costs[0][0] = bits + result[0];
         costs[1][0] = bits + result[1];
     }
@@ -316,11 +319,13 @@ fn ends_early(tile: &Tile<Search>, part: &Part) -> bool {
 }
 
 /// Estimates the cost of a block, and what it is without a prediction from luma.
-fn estimate_block(tile: &mut Tile<Search>, part: &Part, corners: Around) -> [f32; 2] {
-    let mut block = tile.new_block(part, Tree::Chroma);
-    block.lossless = tile.header.quantization.all_lossless;
-    let segment = tile.output.blocks[(part.row, part.column)].segment;
-    tile.symbols.start_block((part.row, part.column), part.size, segment);
+pub fn estimate_block(
+    tile: &mut Tile<Search>,
+    part: &Part,
+    corners: Around,
+    luma: (Mode, i8),
+) -> [f32; 2] {
+    let block = tile.new_block(part, Tree::Chroma);
     let Some(chroma) = block.chroma else { return [0.0; 2] };
     let (shift_x, shift_y) = tile.layout.shifts();
     let frame = &tile.header.size;
@@ -337,7 +342,6 @@ fn estimate_block(tile: &mut Tile<Search>, part: &Part, corners: Around) -> [f32
         line_above: 0,
         ..corners
     };
-    let luma = luma_mode(tile, &block);
     let bits = ModeBits::new(tile, &block, &chroma, luma.0);
     let estimator = Estimator { block, chroma, luma, size, around, bits };
 
@@ -373,10 +377,10 @@ fn estimate_block(tile: &mut Tile<Search>, part: &Part, corners: Around) -> [f32
     result
 }
 
-/// Finds the best modes for a block and encodes it. Gives its cost.
-pub fn search_block(tile: &mut Tile<Search>, block: &Block, limit: f32) -> f32 {
-    let Some(chroma) = block.chroma else { return 0.0 };
-    let luma = luma_mode(tile, block);
+/// Sorts the ways to predict the color planes of a block by an estimate of their costs. The luma
+/// samples and the luma mode with the change of its angle are known.
+pub fn rank_modes(tile: &mut Tile<Search>, block: &Block, luma: (Mode, i8)) -> Vec<(f32, Modes)> {
+    let Some(chroma) = block.chroma else { return Vec::new() };
     let (can_scale, can_filter) = tile.can_predict_from_luma(block, &chroma);
     let size = chroma.plane_size.largest_transform();
     let (shift_x, shift_y) = tile.layout.shifts();
@@ -409,6 +413,16 @@ pub fn search_block(tile: &mut Tile<Search>, block: &Block, limit: f32) -> f32 {
         }
     }
     ranking.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ranking
+}
+
+/// Finds the best modes for a block of the color planes and encodes it. Gives its cost.
+pub fn search_block(tile: &mut Tile<Search>, block: &Block, limit: f32) -> f32 {
+    if block.chroma.is_none() {
+        return 0.0;
+    }
+    let luma = luma_mode(tile, block);
+    let ranking = rank_modes(tile, block, luma);
     let count = (tile.symbols.effort.chroma_modes).min(ranking.len());
     let mut comparison = Comparison::new(tile, block.area(), limit);
     for &(_, modes) in &ranking[..count] {

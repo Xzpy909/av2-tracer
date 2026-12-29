@@ -116,6 +116,8 @@ pub struct Task<'a> {
     pub coded: TxSize,
     pub class: TxClass,
     pub plane: usize,
+    /// Whether the block is a copy.
+    pub is_copy: bool,
     /// Whether each level depends on the ones before, see `Quantization::trellis`.
     pub has_states: bool,
     /// How many bits a squared error of one step is worth.
@@ -125,6 +127,14 @@ pub struct Task<'a> {
     /// Bits that depend on the number of coefficients: if there is one, up to a limit, and more.
     pub extra: [f32; 3],
     pub limit: usize,
+}
+
+impl Task<'_> {
+    /// The costs for the number of coefficients.
+    pub fn counts(&self, costs: &CoefficientCosts) -> CountCosts {
+        let kind = if self.plane > 0 { 2 } else { usize::from(self.is_copy) };
+        costs.for_counts(kind, self.coded)
+    }
 }
 
 /// The best levels for a transform.
@@ -538,7 +548,7 @@ impl LevelChooser {
         let sizes = &task.coefficients[..places.len()];
         let last =
             places.iter().rposition(|place| sizes[usize::from(place.position)].abs() >= 0.5)?;
-        let counts = costs.for_counts(task.plane > 0, task.coded);
+        let counts = task.counts(costs);
         match task.has_states {
             true => match task.coded.height() {
                 ..=8 => self.walk_states::<1>(task, costs, &counts, &places[..=last]),
@@ -1051,7 +1061,7 @@ mod tests {
             _ if count <= task.limit => task.extra[1],
             _ => task.extra[2],
         };
-        let mut cost = costs.for_counts(is_chroma, task.coded).get(count) + extra;
+        let mut cost = task.counts(costs).get(count) + extra;
         let mut levels = vec![0; width * height];
         let (mut state, mut average) = (0, 0);
         for (i, place) in places.iter().enumerate().rev() {
@@ -1162,6 +1172,7 @@ mod tests {
                 coded,
                 class,
                 plane,
+                is_copy: plane == 0 && round % 7 == 0,
                 has_states: plane == 0 && class == TxClass::TwoD && round % 4 > 0,
                 weight: [4.0, 10.0][random.below(2)],
                 size_context: random.below(5),
@@ -1197,7 +1208,7 @@ mod tests {
                 random.below(2 * largest / (i / 4 + i % 4 + 1) + 1) as i32
                     - (largest / (i / 4 + i % 4 + 1)) as i32
             });
-            let counts = costs.for_counts(plane > 0, TxSize::T4X4);
+            let counts = costs.for_counts(if plane > 0 { 2 } else { 0 }, TxSize::T4X4);
             let bits = bits_of_square(&values, plane, &costs, &counts, [0.0, 2.0]);
             let places = places(TxSize::T4X4, TxClass::TwoD, plane > 0);
             let last = places.iter().rposition(|place| values[usize::from(place.position)] != 0);
@@ -1207,6 +1218,7 @@ mod tests {
                     coded: TxSize::T4X4,
                     class: TxClass::TwoD,
                     plane,
+                    is_copy: false,
                     has_states: false,
                     weight: 1.0,
                     size_context: 0,

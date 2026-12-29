@@ -5,13 +5,15 @@
 //! alone, and only once for all the ways to split the superblock that contain it.
 
 use super::blocks::{Blocks, DetailCheck, Node, UNITS};
+use super::colors::MAX_COLORS;
 use super::costs::{LUMA_MODES, TOO_MUCH};
 use super::directions::{Directions, FIRST_DIRECTION};
 use super::estimate::{cost_of_coefficients, cost_of_visible, LOG_FACTOR};
 use super::lossless::Squares;
 use super::transforms::{choose_type, Types};
-use super::Search;
+use super::{chroma, copies, lossless, palettes, Search};
 use crate::block::{BlockSize, Partition, TxSize, TxType};
+use crate::encode::copies::Offset;
 use crate::encode::plan::Modes;
 use crate::encode::symbol::bits_of;
 use crate::encode::transform::{invert_square, transform};
@@ -39,6 +41,12 @@ pub struct Found {
     /// What the coefficients cost with the first modes. These are estimates or exact costs.
     mode_costs: [f32; CLOSER],
     is_exact: [bool; CLOSER],
+    /// The best place to copy the block from, and the best palette, with their costs. Those of the
+    /// palette are only for luma.
+    pub copy: Option<(f32, Offset)>,
+    pub palette: Option<(f32, palettes::Way)>,
+    /// The cost of the color planes if the block is not a copy, as far as they belong to it.
+    pub chroma: f32,
 }
 
 /// Up to how many modes of a block are looked at closely.
@@ -59,6 +67,9 @@ impl Default for Found {
             mode_bits: [0.0; CLOSER],
             mode_costs: [TOO_MUCH; CLOSER],
             is_exact: [false; CLOSER],
+            copy: None,
+            palette: None,
+            chroma: 0.0,
         }
     }
 }
@@ -73,6 +84,22 @@ impl Found {
         }
         costs
     }
+
+    /// The lowest cost of the block with one of its first modes.
+    pub fn cost_of_modes(&self) -> f32 {
+        let costs = self.costs_of_modes(1.0);
+        if self.count > 0 {
+            costs[lowest(&costs)] + self.chroma
+        } else {
+            TOO_MUCH
+        }
+    }
+
+    /// The lowest cost of a copy or a palette.
+    fn special(&self) -> f32 {
+        let copy = self.copy.map_or(TOO_MUCH, |copy| copy.0);
+        self.palette.map_or(copy, |palette| (palette.0 + self.chroma).min(copy))
+    }
 }
 
 /// Estimates for all blocks of a superblock.
@@ -85,7 +112,8 @@ pub struct Draft {
     /// The modes of the best blocks so far, with those above and on the left at index 0.
     modes: [[u8; UNITS + 1]; UNITS + 1],
     /// Only for images without any loss.
-    squares: Squares,
+    pub squares: Squares,
+    palettes: palettes::Work,
 }
 
 impl Draft {
@@ -94,10 +122,16 @@ impl Draft {
         self.found.get(self.blocks.find(row, column, size)?)
     }
 
-    /// How to encode a block without any loss.
-    pub fn lossless_modes(&self, block: &Block) -> Modes {
+    /// What is known about a block that loses nothing, and its number.
+    pub fn lossless(&self, block: &Block) -> (usize, &Found) {
         let number = self.blocks.find(block.row, block.column, block.size);
-        self.squares.modes(number.expect("the draft has all blocks that are tried"))
+        let number = number.expect("the draft has all blocks that are tried");
+        (number, &self.found[number])
+    }
+
+    /// The place and size of a block with some number.
+    pub fn node(&self, number: usize) -> &Node {
+        &self.blocks.nodes[number]
     }
 }
 
@@ -117,9 +151,10 @@ pub fn draft_luma(tile: &mut Tile<Search>, root: &Part, tree: Tree) {
         let tools = &tile.sequence.partition;
         let count = if tools.extended { 5 } else { 3 };
         let effort = &tile.symbols.effort;
+        let has_small_color = tile.layout.planes() > 1 && tile.layout.shifts() != (0, 0);
         let (min_side, strictness) = match is_lossless {
             // No blocks that share their color with others
-            true => (if tile.layout.shifts() == (0, 0) { 4 } else { 8 }, 0.0),
+            true => (if has_small_color { 8 } else { 4 }, 0.0),
             false => (effort.min_side, effort.strictness),
         };
         draft.blocks = Blocks::new(&Partition::ALL[1..count], tools.max_aspect_ratio, min_side);
@@ -161,6 +196,9 @@ impl Drafter<'_, '_, '_> {
         }
         let search = &tile.symbols;
         draft.directions.find(&search.source[0], (rows, columns));
+        if tile.header.screen_content {
+            draft.palettes.start(&search.source[0], (root.row, root.column));
+        }
         let details = &search.details[0];
         let (row, column) = (root.row / 2, root.column / 2);
         draft
@@ -208,13 +246,30 @@ impl Drafter<'_, '_, '_> {
             }
         }
         let best_split = found.costs.iter().copied().fold(TOO_MUCH, f32::min);
-        if allowed[Partition::None as usize] && self.draft.details.fits(number, node) {
+        let fits = self.draft.details.fits(number, node);
+        if allowed[Partition::None as usize] && (fits || self.tile.header.screen_content) {
             found.partition_bits[0] = bits_of_partition(self.tile, Partition::None);
             self.tile.symbols.start_draft((part.row, part.column), size);
-            let cost = match self.tile.header.quantization.all_lossless {
-                true => self.choose_lossless(number, &mut found),
-                false => self.estimate_block(number, &mut found),
+            let is_lossless = self.tile.header.quantization.all_lossless;
+            let mut cost = match (fits, is_lossless) {
+                (false, _) => TOO_MUCH,
+                (_, true) => self.choose_lossless(number, &mut found),
+                (_, false) => self.estimate_block(number, &mut found),
             };
+            if self.tile.header.screen_content && is_lossless {
+                self.look_for_repeats(number, &mut found);
+            } else if self.tile.header.screen_content {
+                if size != BlockSize::B64X64 {
+                    found.copy = self.estimate_copy(number);
+                }
+                found.palette = self.estimate_palette(number);
+            }
+            if self.has_color() && (found.palette.is_some() || cost < TOO_MUCH) {
+                // Blocks with a palette have the first mode.
+                let mode = if cost < TOO_MUCH { found.modes[0] } else { 0 };
+                found.chroma = self.estimate_chroma(number, mode.into());
+            }
+            cost = (cost + found.chroma).min(found.special());
             found.costs[0] = found.partition_bits[0] + cost;
             if found.costs[0] < best_split {
                 for modes in &mut self.draft.modes[row + 1..][..size.rows()] {
@@ -241,9 +296,61 @@ impl Drafter<'_, '_, '_> {
         let mut block = self.tile.new_block(&Part::for_draft(place, node.size), self.tree);
         block.lossless = true;
         let cost = self.draft.squares.choose(self.tile, &block, (number, node), around);
-        found.modes[0] = self.draft.squares.modes(number).joint_mode;
+        let [usual, plain] = self.draft.squares.choices(number);
+        let modes = if plain.cost < usual.cost { plain.modes } else { usual.modes };
+        found.modes[0] = modes.joint_mode;
         found.count = 1;
         cost
+    }
+
+    /// Looks for a place to copy a block from and for a palette, if nothing may get lost.
+    fn look_for_repeats(&mut self, number: usize, found: &mut Found) {
+        let node = &self.draft.blocks.nodes[number];
+        let (size, own) = (node.size, (node.row, node.column));
+        let place = (self.root.row + own.0, self.root.column + own.1);
+        let planes = self.planes();
+        if size != BlockSize::B64X64 && self.tile.symbols.sources.is_some() {
+            let places = self.places_to_copy(number);
+            found.copy =
+                lossless::estimate_copy(self.tile, place, size, planes, places.into_iter());
+        }
+        if size.width().min(size.height()) < 8 {
+            return;
+        }
+        let work = &mut self.draft.palettes;
+        let Some(colors) = work.colors(own, size).filter(|colors| colors.count() > 1) else {
+            return;
+        };
+        let mut block = self.tile.new_block(&Part::for_draft(place, size), self.tree);
+        block.lossless = true;
+        let Some(way) = palettes::estimate_exact(self.tile, &block, &colors, &mut work.map) else {
+            return;
+        };
+        let node = &self.draft.blocks.nodes[number];
+        let mut modes = Modes {
+            palette_size: 2,
+            skip_coding: size.width().max(size.height()) <= 32,
+            ..Default::default()
+        };
+        let chroma = self.draft.squares.choose_chroma(self.tile, &block, node, &mut modes);
+        found.palette = Some((way.cost + self.bits_of_first_mode(number) + chroma, way));
+    }
+
+    /// The bits for the first mode.
+    fn bits_of_first_mode(&self, number: usize) -> f32 {
+        let around = self.modes_around(number);
+        let context = around.iter().filter(|&&mode| mode >= FIRST_DIRECTION).count();
+        let places = places_of_joint_modes(self.draft.blocks.nodes[number].size, around);
+        self.tile.symbols.costs().1.luma[context][usize::from(places[0])]
+    }
+
+    /// The number of planes that belong to the blocks.
+    fn planes(&self) -> usize {
+        if self.tree == Tree::Shared {
+            self.tile.layout.planes()
+        } else {
+            1
+        }
     }
 
     /// Finds the best mode for a block, and gives its cost.
@@ -346,7 +453,11 @@ impl Drafter<'_, '_, '_> {
                     continue;
                 }
                 let class = self.draft.blocks.nodes[number].class();
-                let i = lowest(&found.costs_of_modes(scales[class]));
+                let costs = found.costs_of_modes(scales[class]);
+                let i = lowest(&costs);
+                if found.special() < costs[i] + found.chroma {
+                    continue;
+                }
                 if !found.is_exact[i] {
                     let cost = self.cost_of_transform(number, found.modes[i].into());
                     let found = &mut self.draft.found[number];
@@ -382,11 +493,194 @@ impl Drafter<'_, '_, '_> {
         let found = &mut self.draft.found[number];
         if found.count > 0 {
             let costs = found.costs_of_modes(scales[self.draft.blocks.nodes[number].class()]);
-            found.costs[0] = found.partition_bits[0] + costs[lowest(&costs)];
+            let cost = (costs[lowest(&costs)] + found.chroma).min(found.special());
+            found.costs[0] = found.partition_bits[0] + cost;
         }
         if found.count > 0 || found.best > 0.0 {
             found.best = found.costs[lowest(&found.costs)];
         }
+    }
+
+    /// Whether the color planes are encoded together with luma, and belong to the draft.
+    fn has_color(&self) -> bool {
+        let is_lossless = self.tile.header.quantization.all_lossless;
+        self.tree == Tree::Shared && self.tile.layout.planes() > 1 && !is_lossless
+    }
+
+    /// Estimates the cost of the color planes of a block with some luma mode.
+    fn estimate_chroma(&mut self, number: usize, mode: usize) -> f32 {
+        let node = &self.draft.blocks.nodes[number];
+        let place = (self.root.row + node.row, self.root.column + node.column);
+        let part = Part::for_draft(place, node.size);
+        let around = Around {
+            top_right: 4 * node.top_right,
+            bottom_left: 4 * node.bottom_left,
+            ..Default::default()
+        };
+        self.tile.partition.from_luma = true;
+        chroma::estimate_block(self.tile, &part, around, split_joint_mode(mode))[0]
+    }
+
+    /// Estimates the cost of the differences in `shrunk` that a prediction leaves in a plane.
+    fn estimate_differences(&mut self, plane: usize, size: TxSize, lost: f32) -> f32 {
+        let search = &mut self.tile.symbols;
+        let area = size.coded().width() * size.coded().height();
+        let factor = search.scales[plane].log_factor;
+        // Sharp shapes are often better off without a transform.
+        let plain = match size.coded() == size {
+            true => cost_of_coefficients(&search.shrunk[..area], factor),
+            false => TOO_MUCH,
+        };
+        let output = &mut search.coefficients[0];
+        transform(size, TxType::DctDct, &search.shrunk[..], &mut output[..], &mut search.buffers);
+        let matrix = search.matrix(plane, size, TxType::DctDct);
+        let cost = cost_of_visible(&search.coefficients[0][..area], matrix, factor);
+        let cost = cost.min(plain) + lost;
+        if plane == 0 {
+            adjust(cost, size)
+        } else {
+            cost
+        }
+    }
+
+    /// Puts the differences to the samples in `prediction` into `shrunk`. Gives the cost of what is
+    /// lost there.
+    fn subtract(&mut self, plane: usize, number: usize) -> f32 {
+        let node = &self.draft.blocks.nodes[number];
+        let (row, column) = (self.root.row + node.row, self.root.column + node.column);
+        let size = node.size.largest_transform();
+        let tile = &mut *self.tile;
+        let search = &mut tile.symbols;
+        let is_long = size.width().max(size.height()) > 32;
+        let output = if is_long { &mut search.whole[..] } else { &mut search.shrunk[..] };
+        subtract(&search.source[plane], (4 * column, 4 * row), &tile.prediction, size, output);
+        if is_long {
+            search.shrink(size, plane)
+        } else {
+            0.0
+        }
+    }
+
+    /// Places that a block could be copied from, with the bits to say where they are.
+    fn places_to_copy(&self, number: usize) -> Vec<(Offset, f32)> {
+        /// Up to so many places are compared for each block.
+        const MAX_PLACES: usize = 16;
+        let node = &self.draft.blocks.nodes[number];
+        let place = (self.root.row + node.row, self.root.column + node.column);
+        let size = node.size;
+        let tile = &*self.tile;
+        let Some(sources) = &tile.symbols.sources else { return Vec::new() };
+        let (y, x) = (4 * (place.0 + tile.place.first_row), 4 * place.1);
+        let (width, height) = (size.width(), size.height());
+        let mut offsets: Vec<(Offset, usize)> = Vec::new();
+        for offset in sources.repeats.offsets((y, x), (width, height)) {
+            match offsets.iter_mut().find(|other| other.0 == offset) {
+                Some(entry) => entry.1 += 1,
+                None => offsets.push((offset, 1)),
+            }
+        }
+        offsets.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        // The places that the squares next to the block come from.
+        let mut near: [Option<Offset>; 4] = [None; 4];
+        let mut before = Vec::with_capacity(4);
+        if y > 0 {
+            before.extend(sources.repeats.offsets((y - 1, x), (1, 1)));
+        }
+        if x > 0 {
+            before.extend(sources.repeats.offsets((y, x - 1), (1, 1)));
+        }
+        for (near, offset) in near.iter_mut().zip(before) {
+            *near = Some(offset);
+        }
+        let offsets = offsets.into_iter().take(MAX_PLACES).map(|(offset, _)| offset);
+        let offsets =
+            offsets.filter(|&offset| copies::is_likely_allowed(tile, place, size, offset));
+        let bits = |offset: Offset| match near.contains(&Some(offset)) {
+            true => 2.5,
+            false => copies::bits_of_offset(offset),
+        };
+        offsets.map(|offset| (offset, bits(offset))).collect()
+    }
+
+    /// Finds the best place to copy a block from, and estimates what that costs.
+    fn estimate_copy(&mut self, number: usize) -> Option<(f32, Offset)> {
+        let node = &self.draft.blocks.nodes[number];
+        let place = (4 * (self.root.row + node.row), 4 * (self.root.column + node.column));
+        let size = node.size;
+        let (width, height) = (size.width(), size.height());
+        let planes = self.planes();
+        let mut best: Option<(f32, f32, Offset)> = None;
+        for (offset, bits) in self.places_to_copy(number) {
+            let tile = &*self.tile;
+            let limit = best.map_or(TOO_MUCH, |best| best.0);
+            let mut cost = bits;
+            for plane in 0..planes {
+                let weight = tile.symbols.scales[plane].weight;
+                let mut sum = 0;
+                for i in 0..height {
+                    let mut line = [0; 64];
+                    let line = &mut line[..width];
+                    copies::load(tile, plane, (place.0 + i, place.1), offset, line);
+                    let own = tile.symbols.source[plane].row(place.0 + i, place.1..place.1 + width);
+                    sum += copies::squared_error(own, line);
+                    if cost + sum as f32 * weight >= limit {
+                        break;
+                    }
+                }
+                cost += sum as f32 * weight;
+            }
+            if cost < limit {
+                best = Some((cost, bits, offset));
+            }
+        }
+        let (cost, bits, offset) = best?;
+        // It can also be better to encode the differences.
+        let transform = size.largest_transform();
+        let mut with_differences = bits;
+        for plane in 0..planes {
+            let mut lines = [[0; 64]; 64];
+            for (i, line) in lines.iter_mut().enumerate().take(height) {
+                copies::load(self.tile, plane, (place.0 + i, place.1), offset, &mut line[..width]);
+            }
+            let rows = self.tile.prediction.chunks_exact_mut(64).zip(&lines);
+            rows.take(height).for_each(|(row, line)| row[..width].copy_from_slice(&line[..width]));
+            let lost = self.subtract(plane, number);
+            with_differences += self.estimate_differences(plane, transform, lost);
+        }
+        Some((cost.min(with_differences), offset))
+    }
+
+    /// Finds the best palette for a block, and estimates what that costs.
+    fn estimate_palette(&mut self, number: usize) -> Option<(f32, palettes::Way)> {
+        let mode_bits = self.bits_of_first_mode(number);
+        let node = &self.draft.blocks.nodes[number];
+        let size = node.size;
+        if size.width().min(size.height()) < 8 {
+            return None;
+        }
+        let work = &mut self.draft.palettes;
+        let colors = work.colors((node.row, node.column), size)?;
+        if colors.count() < 2 {
+            return None;
+        }
+        let place = (self.root.row + node.row, self.root.column + node.column);
+        let block = self.tile.new_block(&Part::for_draft(place, size), self.tree);
+        let way = palettes::estimate(self.tile, &block, &colors, &mut work.map)?;
+        // It can also be better to encode the differences.
+        for (line, map) in self
+            .tile
+            .prediction
+            .chunks_exact_mut(64)
+            .zip(work.map.chunks_exact(64))
+            .take(size.height())
+        {
+            for (sample, &color) in line.iter_mut().zip(map) {
+                *sample = way.palette.list[usize::from(color) % MAX_COLORS];
+            }
+        }
+        let lost = self.subtract(0, number);
+        let rest = self.estimate_differences(0, size.largest_transform(), lost);
+        Some((mode_bits + way.cost.min(way.bits + rest), way))
     }
 
     /// Where the samples around a block are.

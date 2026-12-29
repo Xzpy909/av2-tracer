@@ -47,6 +47,8 @@ pub(super) struct Effort {
     pub modes: usize,
     /// For how many modes other lines are tried.
     pub lines: usize,
+    /// How many places to copy a block from are tried.
+    pub copies: usize,
     /// How many types of transforms each mode tries.
     pub types: usize,
     /// The highest number of the ways to split the transform that are tried.
@@ -99,6 +101,7 @@ impl Effort {
                 true => 0,
                 false => [2, 2, 2, 1, 1, 1, 1, 0, 0, 0][speed],
             },
+            copies: [3, 2, 2, 1, 1, 1, 1, 1, 1, 1][speed],
             types: [6, 6, 6, 4, 4, 4, 4, 3, 3, 3][speed],
             transforms: if speed == 0 { 7 } else { 0 },
             secondary_sets: [7, 7, 7, 3, 2, 2, 1, 1, 1, 0][speed],
@@ -138,6 +141,7 @@ mod tests {
                         effort.candidates,
                         effort.modes,
                         effort.lines,
+                        effort.copies,
                         effort.types,
                         effort.transforms,
                         effort.secondary_sets,

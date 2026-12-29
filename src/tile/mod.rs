@@ -31,13 +31,15 @@ use compensation::{RefinedBlock, RefinedVectors};
 pub(crate) use filters::{bits_of_coefficient, count_units, FilterBank, FilterChoices, UnitFilter};
 use inter::MotionTools;
 pub(crate) use modes::{
-    choose_chroma_mode, places_of_joint_modes, segment_difference, split_joint_mode, ChromaFromLuma,
+    choose_chroma_mode, places_of_joint_modes, segment_difference, split_joint_mode,
+    ChromaFromLuma, SKIP_CODING_CONTEXTS,
 };
+pub(crate) use palette::{place_of_color, rank_colors};
 pub(crate) use partition::Part;
 use partition::PartitionState;
 pub(crate) use saved::{Area, Border, SavedBlocks, SavedEdges};
 use std::ops::Range;
-pub(crate) use transforms::{long_types, TypeChoice};
+pub(crate) use transforms::{copy_type_context, long_types, TypeChoice};
 
 /// The largest block, in units of four samples.
 const MAX_BLOCK_UNITS: usize = 64;
@@ -57,6 +59,16 @@ pub(crate) struct FrameContext<'a> {
     pub motion_field: &'a MotionField,
     /// The segments of an earlier frame, if they are known.
     pub known_segments: Option<&'a Grid<u8>>,
+    pub place: Place,
+}
+
+/// Where the rows of `Decoded` are in the whole frame, in units of four luma samples. Decoders have
+/// all of them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Place {
+    pub first_row: usize,
+    /// The number of rows of the whole frame.
+    pub rows: usize,
 }
 
 /// The decoded parts of a frame. Positions are in units of four luma samples, except for planes.
@@ -109,6 +121,12 @@ impl Decoded {
             active,
             motion: Grid::new(rows / 2, columns / 2, SavedVectors::default()),
         }
+    }
+
+    /// Forgets all blocks and their motion.
+    pub fn forget_blocks(&mut self) {
+        self.blocks.values_mut().for_each(|info| *info = BlockInfo::default());
+        self.motions.truncate(1);
     }
 
     /// Takes over some rows and columns of another frame without references, whose rows start
@@ -270,6 +288,10 @@ pub(crate) struct Block {
     /// Which matrix predicts the block, and whether to swap rows and columns.
     pub matrix_mode: usize,
     pub matrix_transposed: bool,
+    /// Whether the colors of the samples are stored by columns, if the block has a palette.
+    pub colors_by_columns: bool,
+    /// Which of the expected vectors a copy starts from. Only encoders need this.
+    pub copy_choice: usize,
     /// How the luma coefficients are split into transforms.
     pub tx_partition: usize,
 }
@@ -334,6 +356,12 @@ pub(crate) trait Coder: Symbols + Sized {
     ) {
     }
 
+    /// Predicts a block that is a copy from the same frame. Gives false to leave it to the tile.
+    #[inline(always)]
+    fn predict_copy(_: &mut Tile<Self>, _: &Block) -> bool {
+        false
+    }
+
     /// The filters that the encoder has chosen for the parts of the frame.
     #[inline(always)]
     fn chosen_filters(&self) -> Option<&FilterChoices> {
@@ -358,6 +386,7 @@ pub(crate) struct Tile<'a, S> {
     pub header: &'a FrameHeader,
     pub layout: ChromaLayout,
     pub output: &'a mut Decoded,
+    pub place: Place,
     pub symbols: S,
     pub cdfs: Box<Cdfs>,
     /// The part of the frame, in units of four luma samples.
@@ -373,8 +402,9 @@ pub(crate) struct Tile<'a, S> {
     /// The colors of the blocks above and to the left, if they have some.
     palettes_above: Vec<[u16; 8]>,
     palettes_left: Vec<[u16; 8]>,
-    palette: [u16; 8],
-    color_map: Box<[u8; 64 * 64]>,
+    /// The palette of the current block, and the number of the color of each sample in lines of 64.
+    pub palette: [u16; 8],
+    pub color_map: Box<[u8; 64 * 64]>,
     pub parts: Vec<TxPart>,
     pub coefficients: [Coefficients; 3],
     /// How the two chroma planes are mixed, starting at 1, or 0 if they are not.
@@ -423,6 +453,7 @@ impl<'a, S: Coder> Tile<'a, S> {
             header: frame.header,
             layout: frame.sequence.info.layout,
             output,
+            place: frame.place,
             symbols,
             cdfs: Box::new(frame.cdfs.clone()),
             rows,
@@ -508,6 +539,12 @@ impl<'a, S: Coder> Tile<'a, S> {
             self.output.active[(row / units, column / units)] = self.is_active;
         }
         self.decode_root(row, column)
+    }
+
+    /// Whether luma samples in the current superblock are there. The place is in units of four
+    /// samples, as seen from the start of the superblock.
+    pub fn is_decoded(&self, (row, column): (usize, usize)) -> bool {
+        self.decoded_units[0].rows[row + 1] >> (column + 1) & 1 == 1
     }
 
     /// By how many bits luma positions are shifted for a plane.
@@ -617,7 +654,7 @@ impl<'a, S: Coder> Tile<'a, S> {
         if has_motion && !block.motion.is_copy() {
             self.predict_inter(&block);
         } else {
-            if has_motion {
+            if has_motion && S::HAS_SAMPLES && !S::predict_copy(self, &block) {
                 self.predict_copy(&block);
             }
             if block.tree != Tree::Chroma {

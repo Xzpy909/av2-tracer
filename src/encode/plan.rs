@@ -1,7 +1,7 @@
 //! What the encoder has decided about a tile, and how that is written.
 
 use super::symbol::SymbolEncoder;
-use crate::block::{Mode, Partition, TxSize, TxType};
+use crate::block::{reference, BlockSize, Mode, Partition, TxSize, TxType, Vector};
 use crate::symbol::Symbols;
 use crate::tile::{
     Accumulate, Block, ChromaFromLuma, Coder, Coefficients, FilterChoices, Part, Tile, Tree,
@@ -16,6 +16,18 @@ pub(super) struct Plan {
     pub transforms: Vec<TransformPlan>,
     /// The places and values of all coefficients that are not zero.
     pub values: Vec<(u16, i32)>,
+    /// The palettes of the blocks that have one, and the number of the color of each sample.
+    pub palettes: Vec<[u16; 8]>,
+    pub color_maps: Vec<u8>,
+}
+
+/// Where a block is copied from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CopySource {
+    /// The way to it.
+    pub vector: Vector,
+    /// Which of the expected vectors this starts from.
+    pub choice: usize,
 }
 
 /// How a block is predicted, and how it is split into transforms.
@@ -35,6 +47,12 @@ pub(super) struct Modes {
     pub chroma_mode: Mode,
     pub from_luma: Option<ChromaFromLuma>,
     pub tx_partition: usize,
+    /// The number of colors, or 0 without a palette, and the direction in which they are written.
+    pub palette_size: u8,
+    pub colors_by_columns: bool,
+    pub copy: Option<CopySource>,
+    /// Whether a copy has no coefficients.
+    pub skip: bool,
 }
 
 impl Default for Modes {
@@ -51,6 +69,10 @@ impl Default for Modes {
             chroma_mode: Mode::Dc,
             from_luma: None,
             tx_partition: 0,
+            palette_size: 0,
+            colors_by_columns: false,
+            copy: None,
+            skip: false,
         }
     }
 }
@@ -70,6 +92,14 @@ impl Modes {
         block.chroma_mode = self.chroma_mode;
         block.from_luma = self.from_luma;
         block.tx_partition = self.tx_partition;
+        block.info.palette_size = self.palette_size;
+        block.colors_by_columns = self.colors_by_columns;
+        block.info.skip = self.skip;
+        if let Some(copy) = self.copy {
+            block.motion.references = [reference::SAME_FRAME, reference::NONE];
+            block.motion.vectors[0] = copy.vector;
+            block.copy_choice = copy.choice;
+        }
     }
 }
 
@@ -93,6 +123,8 @@ pub(super) struct PlanPosition {
     modes: usize,
     transforms: usize,
     values: usize,
+    palettes: usize,
+    color_maps: usize,
 }
 
 impl Plan {
@@ -114,6 +146,15 @@ impl Plan {
         });
     }
 
+    /// Remembers the palette of a block. The map has 64 numbers for each line, and those outside of
+    /// the block do not matter.
+    pub fn add_palette(&mut self, palette: [u16; 8], map: &[u8], size: BlockSize) {
+        self.palettes.push(palette);
+        for line in map.chunks(64).take(size.height()) {
+            self.color_maps.extend_from_slice(&line[..size.width()]);
+        }
+    }
+
     /// The end of the plan.
     pub fn position(&self) -> PlanPosition {
         PlanPosition {
@@ -121,6 +162,8 @@ impl Plan {
             modes: self.modes.len(),
             transforms: self.transforms.len(),
             values: self.values.len(),
+            palettes: self.palettes.len(),
+            color_maps: self.color_maps.len(),
         }
     }
 
@@ -130,6 +173,8 @@ impl Plan {
         self.modes.truncate(end.modes);
         self.transforms.truncate(end.transforms);
         self.values.truncate(end.values);
+        self.palettes.truncate(end.palettes);
+        self.color_maps.truncate(end.color_maps);
     }
 
     /// Takes everything after a position from another plan, and nothing else.
@@ -139,6 +184,8 @@ impl Plan {
         self.modes.extend_from_slice(&other.modes[start.modes..]);
         self.transforms.extend_from_slice(&other.transforms[start.transforms..]);
         self.values.extend_from_slice(&other.values[start.values..]);
+        self.palettes.extend_from_slice(&other.palettes[start.palettes..]);
+        self.color_maps.extend_from_slice(&other.color_maps[start.color_maps..]);
     }
 
     /// Adds another plan at the end.
@@ -147,6 +194,8 @@ impl Plan {
         self.modes.extend_from_slice(&other.modes);
         self.transforms.extend_from_slice(&other.transforms);
         self.values.extend_from_slice(&other.values);
+        self.palettes.extend_from_slice(&other.palettes);
+        self.color_maps.extend_from_slice(&other.color_maps);
     }
 }
 
@@ -167,6 +216,17 @@ impl PlanReader {
     pub fn modes(&mut self, plan: &Plan) -> Modes {
         self.next.modes += 1;
         plan.modes[self.next.modes - 1]
+    }
+
+    /// Gives the palette of a block, and fills a map with the numbers of the colors.
+    pub fn palette(&mut self, plan: &Plan, size: BlockSize, map: &mut [u8]) -> [u16; 8] {
+        for line in map.chunks_mut(64).take(size.height()) {
+            let numbers = &plan.color_maps[self.next.color_maps..][..size.width()];
+            line[..size.width()].copy_from_slice(numbers);
+            self.next.color_maps += numbers.len();
+        }
+        self.next.palettes += 1;
+        plan.palettes[self.next.palettes - 1]
     }
 
     /// Sets the coefficients of a transform in one or two planes.
@@ -246,7 +306,12 @@ impl Coder for Writer<'_> {
     }
 
     fn set_modes(tile: &mut Tile<Self>, block: &mut Block) {
-        tile.symbols.reader.modes(tile.symbols.plan).apply(block);
+        let writer = &mut tile.symbols;
+        let modes = writer.reader.modes(writer.plan);
+        modes.apply(block);
+        if modes.palette_size > 0 {
+            tile.palette = writer.reader.palette(writer.plan, block.size, &mut tile.color_map[..]);
+        }
     }
 
     fn set_coefficients(

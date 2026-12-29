@@ -1,7 +1,11 @@
 # Speed and size of the encoder
 
-The encoder only makes key frames so far, so everything here is about photos. None of them were used
-while the encoder was developed: there are 12 scans of film and 14 pictures from digital cameras.
+The encoder only makes key frames so far, so everything here is about single pictures. None of them
+were used while the encoder was developed.
+
+## Photos
+
+There are 12 scans of film and 14 pictures from digital cameras.
 
 At the default speed, encoding takes about 5 seconds per megapixel on one thread, and 7 if the color
 planes have the full size (4:4:4), which is the default for AVIF images. The table compares this with
@@ -73,3 +77,27 @@ megapixels.
 
 Nothing gets lost with a quality of 100. The 12 scans are 7 % smaller then than those from av1-tracer,
 and 20 % smaller than PNG files. Lossless WebP is better at this: its files are 10 % smaller.
+
+## Screenshots and drawings
+
+These are 8 pictures with 1280x700 pixels: an article, code, a dashboard, a drawing, a page with
+photos, pixel art, a table and a terminal. This shows how much smaller our files are with the same
+score, in 4:4:4 and at the default speed. AVM has 10 bits per sample here, and so have our files that
+are compared with it.
+
+| Compared with | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
+| --- | ---: | ---: | ---: | ---: |
+| av1-tracer 0.2.0 | 2.5 times | -20.1 % | -19.0 % | -22.9 % |
+| AVM 1.0.0, speed 6 | 0.06 times | -34.9 % | -40.5 % | -37.4 % |
+
+One thread needs about 7 seconds per megapixel.
+
+If nothing may get lost (`--lossless`), the 8 files together have this size:
+
+| | Kilobytes |
+| --- | ---: |
+| av2-tracer with `--bits 10` | 796 |
+| av2-tracer | 921 |
+| av1-tracer | 1258 |
+| PNG | 2272 |
+| WebP | 758 |
