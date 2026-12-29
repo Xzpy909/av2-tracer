@@ -69,6 +69,7 @@ pub const VIDEOS: &[(&str, &[u8], u64)] = &[
     ("inter-few-modes.ivf", include_bytes!("../data/inter-few-modes.ivf"), 0xe490_cb8e_ae8c_5af4),
     ("inter-lossless.ivf", include_bytes!("../data/inter-lossless.ivf"), 0x39ab_9066_0520_312f),
     ("inter-monochrome.ivf", include_bytes!("../data/inter-monochrome.ivf"), 0x887a_0fc9_30e7_2254),
+    ("inter-narrow.ivf", include_bytes!("../data/inter-narrow.ivf"), 0x5041_b318_548a_3dc3),
     (
         "inter-one-direction.ivf",
         include_bytes!("../data/inter-one-direction.ivf"),

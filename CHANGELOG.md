@@ -15,5 +15,6 @@
   Photos that look the same are smaller now.
 - Screenshots and drawings need about a third of the data, because the encoder has palettes and copies
   letters and other shapes that repeat. Without loss, they are less than half as large.
+- Fixed errors in the decoder with some very narrow or flat videos
 - Faster decoding of videos with the guided detail filter, and a bit faster of all others
 - All programs have `--version`
