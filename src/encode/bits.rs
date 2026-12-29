@@ -1,5 +1,6 @@
 //! Writes the parts of the stream that are not arithmetic coded: headers and sizes.
 
+use crate::bits::distance_to;
 use crate::obu::ObuKind;
 
 /// Writes bits from the highest to the lowest bit of each byte.
@@ -48,6 +49,24 @@ impl BitWriter {
         }
     }
 
+    /// A number below `limit`. Those close to `expected` take the fewest bits.
+    pub fn near(&mut self, value: i32, limit: i32, expected: i32, bits: u32) {
+        let distance = distance_to(value, limit, expected);
+        let (mut start, mut width) = (0, bits);
+        while limit > start + (3 << width) {
+            let is_first = start == 0;
+            let is_farther = distance >= start + (1 << width);
+            self.flag(is_farther);
+            if !is_farther {
+                self.bits((distance - start) as u32, width);
+                return;
+            }
+            start += 1 << width;
+            width += u32::from(!is_first);
+        }
+        self.below((distance - start) as u32, (limit - start) as u32);
+    }
+
     /// A number after as many zero bits as it needs.
     pub fn variable_length(&mut self, value: u32) {
         let zeros = (value + 1).ilog2();
@@ -62,6 +81,11 @@ impl BitWriter {
         }
         self.flag(false);
         self.bits(value & ((1 << count) - 1), count);
+    }
+
+    /// The number of bits so far.
+    pub fn len(&self) -> usize {
+        8 * self.bytes.len() - self.free as usize
     }
 
     /// Fills up the last byte with zeros.
@@ -121,6 +145,9 @@ mod tests {
         for value in 0..5 {
             writer.below(value, 5);
         }
+        for expected in [0, 5, 20, 40, 63] {
+            (0..64).for_each(|value| writer.near(value, 64, expected, 3));
+        }
         let bytes = writer.finish_with_one();
         let mut reader = BitReader::new(&bytes);
         assert_eq!(reader.bits(3), Ok(5));
@@ -134,6 +161,9 @@ mod tests {
         }
         for value in 0..5 {
             assert_eq!(reader.below(5), Ok(value));
+        }
+        for expected in [0, 5, 20, 40, 63] {
+            (0..64).for_each(|value| assert_eq!(reader.near(64, expected, 3), Ok(value)));
         }
         assert_eq!(reader.flag(), Ok(true));
     }

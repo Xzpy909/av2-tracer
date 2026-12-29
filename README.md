@@ -13,7 +13,7 @@ It is still in development.
 
 - **Videos:** decodes IVF and OBU files with 8 or 10 bits, in all chroma layouts, with all coding tools
   of the specification. Every pixel is the same as with the reference software in 650 test videos. The
-  encoder is new: it only makes key frames so far, so its files are large.
+  encoder only makes key frames so far, so its videos are large.
 - **Images:** decodes and encodes AVIF images with transparency, ICC profile, Exif and XMP, also
   without any loss. It decodes animated ones too. This is experimental, because the AVIF specification
   does not say yet how to store AV2.
@@ -50,10 +50,17 @@ Or try the example programs:
 cargo run --release --example av2dec -- input.ivf output.yuv
 cargo run --release --example avif2ppm -- input.avif output.ppm
 cargo run --release --example ppm2avif -- --quality 70 input.ppm output.avif
-cargo run --release --example av2enc -- --quantizer 90 input.y4m output.ivf
+cargo run --release --example av2enc -- --quantizer 90 --speed 4 input.y4m output.ivf
 ```
 
-[How to use it](docs/usage.md) explains the rest: encoding videos, animated images, and all programs.
+[How to use it](docs/usage.md) explains the rest: encoding videos, animated images, speed levels,
+threads, and all programs.
+
+## Speed and size
+
+**Encoder:** Photos with the same PSNR are 3 to 10 % smaller than those from AVM, the reference encoder,
+and take 1 to 4 % of its time. With the same SSIMULACRA2 score, they have about the same size.
+[All measurements of the encoder](docs/encoder-benchmarks.md)
 
 ## Development
 

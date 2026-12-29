@@ -1,11 +1,15 @@
 //! Writes the headers of videos and frames. The parsers in `crate::header` read them again.
 
 use super::bits::BitWriter;
+use super::effort::Effort;
 use crate::error::EncodeError;
 use crate::header::{
-    CandidateOrder, Choice, ChromaLayout, ChromaPosition, ColorInfo, Cropping, FilterTools,
-    Filters, FrameFields, FrameHeader, FrameKind, IntraTools, Layers, MotionTools, PartitionTools,
-    Quantization, SequenceHeader, StreamInfo, TileInfo, TileLimits, TransformTools,
+    coefficient_count, filter_shape, has_coefficient, restoration_kinds, CandidateOrder, Cdef,
+    Choice, ChromaLayout, ChromaPosition, ColorInfo, Cropping, FilterSources, FilterTools, Filters,
+    FrameFields, FrameHeader, FrameKind, GuidedFilter, IntraTools, Layers, MotionTools,
+    PartitionTools, Quantization, Restoration, RestorationKind, SampleOffsets, SequenceHeader,
+    StreamInfo, TileInfo, TileLimits, TransformTools, WienerFilter, FRAME_FILTER_COUNTS,
+    WIENER_RANGES,
 };
 
 /// The width and height of superblocks.
@@ -43,6 +47,7 @@ pub(super) fn sequence_header(
     bit_depth: u8,
     layout: ChromaLayout,
     single_picture: bool,
+    effort: &Effort,
 ) -> SequenceHeader {
     let has_chroma = layout != ChromaLayout::Monochrome;
     let bits = |length: usize| (usize::BITS - (length - 1).leading_zeros()).max(1);
@@ -77,11 +82,11 @@ pub(super) fn sequence_header(
         },
         superblock_size: SUPERBLOCK,
         partition: PartitionTools {
-            separate_chroma: has_chroma,
+            separate_chroma: has_chroma && effort.separate_chroma,
             separate_chroma_inter: false,
-            extended: false,
+            extended: effort.thirds,
             uneven_4way: false,
-            max_aspect_ratio: 8,
+            max_aspect_ratio: effort.max_ratio,
         },
         max_segments: 8,
         segments: None,
@@ -89,10 +94,10 @@ pub(super) fn sequence_header(
         intra: IntraTools {
             matrix: false,
             edge_filter: true,
-            multiple_lines: false,
+            multiple_lines: effort.lines > 0,
             chroma_from_luma: true,
             luma_filter: 0,
-            cross_component: false,
+            cross_component: effort.chroma_filters,
             bidirectional: true,
         },
         motion: MotionTools { vector_bits: 1, block_vector_bits: 1, ..Default::default() }
@@ -102,13 +107,13 @@ pub(super) fn sequence_header(
         transform: TransformTools {
             skip_coding: false,
             intra_identity: false,
-            intra_secondary: false,
+            intra_secondary: effort.secondary_sets > 0,
             inter_secondary: false,
             chroma_dct_only: false,
             inter_sines: false,
             reduced_partitions: false,
-            cross_chroma: false,
-            trellis: Choice::Off,
+            cross_chroma: has_chroma,
+            trellis: if effort.trellis { Choice::On } else { Choice::Off },
             parity_hiding: false,
             average_cdfs: true,
             blend_cdfs: false,
@@ -123,13 +128,14 @@ pub(super) fn sequence_header(
         },
         filters: FilterTools {
             across_tiles: true,
-            cdef: false,
+            cdef: true,
             cdef_skipped: Choice::PerFrame,
-            guided: false,
+            guided: true,
             guided_unit_is_superblock: false,
-            restoration: false,
-            restoration_kinds: [[false; 2]; 2],
-            sample_offset: false,
+            restoration: true,
+            // Only Wiener filters: the kind that classifies the samples helps very little.
+            restoration_kinds: [[false, true]; 2],
+            sample_offset: true,
             offset_unit_is_superblock: false,
             deblocking_bits: 5,
         },
@@ -143,6 +149,15 @@ impl MotionTools {
     fn without_vectors(self, single_picture: bool) -> Self {
         MotionTools { vector_bits: if single_picture { 0 } else { self.vector_bits }, ..self }
     }
+}
+
+/// Turns the filters off that a picture does not use. Single pictures have to use all others.
+pub(super) fn keep_used_filters(sequence: &mut SequenceHeader, filters: &Filters) {
+    let tools = &mut sequence.filters;
+    tools.cdef = filters.cdef.is_some();
+    tools.guided = filters.guided.is_some();
+    tools.restoration = filters.restoration.iter().any(Option::is_some);
+    tools.sample_offset = filters.sample_offsets.iter().any(Option::is_some);
 }
 
 /// The payload of a sequence header.
@@ -482,7 +497,7 @@ fn write_with_blocks(
         if sequence.transform.parity_hiding && !quantization.trellis {
             w.flag(quantization.parity_hiding);
         }
-        write_filters(w, sequence, &header.filters);
+        write_filters(w, sequence, header);
         w.flag(header.select_transform_size);
     }
     w.bits(header.reduced_transforms.into(), 2);
@@ -505,7 +520,50 @@ fn write_quantization(w: &mut BitWriter, sequence: &SequenceHeader, settings: &Q
     }
 }
 
-fn write_filters(w: &mut BitWriter, sequence: &SequenceHeader, filters: &Filters) {
+fn write_filters(w: &mut BitWriter, sequence: &SequenceHeader, header: &FrameHeader) {
+    let filters = &header.filters;
+    write_deblocking(w, sequence, filters);
+    let tools = &sequence.filters;
+    // Single pictures use all of the filters that are turned on.
+    let write_use = |w: &mut BitWriter, is_used: bool| {
+        debug_assert!(is_used || !sequence.single_picture);
+        if !sequence.single_picture {
+            w.flag(is_used);
+        }
+    };
+    if tools.guided {
+        write_use(w, filters.guided.is_some());
+        if let Some(guided) = &filters.guided {
+            if GuidedFilter::units(sequence, header.superblock_size, &header.tiles).1 {
+                w.flag(guided.has_choice);
+            }
+            w.bits(guided.strength as u32, 2);
+            w.bits(guided.scale as u32 - 1, 2);
+        }
+    }
+    if tools.cdef {
+        write_use(w, filters.cdef.is_some());
+        if let Some(cdef) = &filters.cdef {
+            write_cdef(w, sequence, cdef);
+        }
+    }
+    if tools.restoration {
+        write_restoration(w, sequence, header);
+    }
+    if tools.sample_offset {
+        write_use(w, filters.sample_offsets.iter().any(Option::is_some));
+        if sequence.single_picture || filters.sample_offsets.iter().any(Option::is_some) {
+            for offsets in &filters.sample_offsets[..sequence.info.layout.planes()] {
+                w.flag(offsets.is_some());
+                if let Some(offsets) = offsets {
+                    write_sample_offsets(w, offsets);
+                }
+            }
+        }
+    }
+}
+
+fn write_deblocking(w: &mut BitWriter, sequence: &SequenceHeader, filters: &Filters) {
     let has_chroma = sequence.info.layout.planes() > 1;
     let edges = filters.deblocking;
     w.flag(edges[0].is_some());
@@ -521,6 +579,186 @@ fn write_filters(w: &mut BitWriter, sequence: &SequenceHeader, filters: &Filters
         w.flag(change != expected);
         if change != expected {
             w.bits((change + (1 << (bits - 1))) as u32, bits);
+        }
+    }
+}
+
+fn write_cdef(w: &mut BitWriter, sequence: &SequenceHeader, cdef: &Cdef) {
+    w.bits(cdef.damping - 3, 2);
+    w.bits(cdef.strengths.len() as u32 - 1, 3);
+    if sequence.filters.cdef_skipped == Choice::PerFrame {
+        w.flag(cdef.filters_skipped);
+    }
+    let mut write = |(primary, secondary): (i32, i32)| {
+        w.flag(primary == 0);
+        if primary > 0 {
+            w.bits(primary as u32, 4);
+        }
+        w.bits(secondary.min(3) as u32, 2);
+    };
+    for strength in &cdef.strengths {
+        write(strength.luma);
+        if sequence.info.layout.planes() > 1 {
+            write(strength.chroma);
+        }
+    }
+}
+
+fn write_restoration(w: &mut BitWriter, sequence: &SequenceHeader, header: &FrameHeader) {
+    let planes = &header.filters.restoration[..sequence.info.layout.planes()];
+    for (plane, restoration) in planes.iter().enumerate() {
+        let kinds = restoration_kinds(sequence, plane);
+        let kind = restoration.as_ref().map(|restoration| restoration.kind);
+        let number = kinds.iter().position(|&other| kind == Some(other)).map_or(0, |i| i + 1);
+        w.below(number as u32, kinds.len() as u32 + 1);
+        let Some(restoration) = restoration else { continue };
+        if restoration.kind != RestorationKind::Classified {
+            w.flag(restoration.frame_filters.is_some());
+        }
+        if let Some(frame) = restoration.frame_filters.as_ref().filter(|_| plane == 0) {
+            let count = frame.filters.len();
+            let number = FRAME_FILTER_COUNTS.iter().position(|&other| other == count);
+            w.bits(number.unwrap_or(0) as u32, 3);
+        }
+    }
+
+    let (shift_x, shift_y) = sequence.info.layout.shifts();
+    let mut write_size = |size: Option<usize>| {
+        let Some(size) = size else { return };
+        w.flag(size == 256);
+        if size == 256 || header.superblock_size == 256 {
+            return;
+        }
+        w.flag(size == 512);
+        if size == 512 || header.superblock_size == 128 {
+            return;
+        }
+        w.flag(size == 128);
+    };
+    let size_of = |restoration: &Option<Restoration>| restoration.as_ref().map(|r| r.unit_size);
+    write_size(size_of(&planes[0]));
+    let chroma_size = planes.iter().skip(1).find_map(size_of);
+    write_size(chroma_size.map(|size| size << shift_x.max(shift_y)));
+
+    for (plane, restoration) in planes.iter().enumerate() {
+        let frame = restoration.as_ref().and_then(|restoration| restoration.frame_filters.as_ref());
+        if let Some(frame) = frame {
+            let has_known = sequence.filters.restoration_kinds[0][0];
+            write_frame_filters(w, plane > 0, &frame.filters, has_known);
+        }
+    }
+}
+
+/// Writes filters for the whole frame. Each one starts from the filter that makes this shortest.
+fn write_frame_filters(
+    w: &mut BitWriter,
+    is_chroma: bool,
+    filters: &[WienerFilter],
+    has_known: bool,
+) {
+    let mut sources = FilterSources::new(is_chroma, filters.len(), Vec::new(), has_known);
+    let mut references = Vec::new();
+    for (i, filter) in filters.iter().enumerate() {
+        let groups: Vec<usize> = sources.groups().collect();
+        let mut best: Option<(usize, usize, WienerFilter)> = None;
+        for (choice, &group) in groups.iter().enumerate() {
+            let size = sources.sizes()[group] as i32;
+            for number in 0..size {
+                let reference = sources.get(&filters[..i], (group, number as usize));
+                let mut own = BitWriter::default();
+                write_source(&mut own, choice, groups.len(), number, size);
+                write_frame_filter(&mut own, is_chroma, filter, &reference);
+                if best.as_ref().map_or(true, |best| own.len() < best.0) {
+                    best = Some((own.len(), group, reference));
+                    references.truncate(i);
+                    references.push((reference, choice, groups.len(), number, size));
+                }
+            }
+        }
+        sources.advance(best.map_or(0, |best| best.1));
+    }
+    for &(_, choice, count, number, size) in &references {
+        write_source(w, choice, count, number, size);
+    }
+    for (filter, (reference, ..)) in filters.iter().zip(&references) {
+        w.flag(filter == reference);
+    }
+    for (filter, (reference, ..)) in filters.iter().zip(&references) {
+        write_frame_filter(w, is_chroma, filter, reference);
+    }
+}
+
+/// Writes which filter another one starts from: the number of its group and its place in there.
+fn write_source(w: &mut BitWriter, choice: usize, groups: usize, number: i32, size: i32) {
+    if groups > 1 {
+        w.flag(choice > 0);
+        if choice > 0 && groups > 2 {
+            w.flag(choice > 1);
+        }
+    }
+    if size > 1 {
+        w.near(number, size, size / 2, 4);
+    }
+}
+
+/// Writes the coefficients of a filter, unless they are the same as those of its reference.
+fn write_frame_filter(
+    w: &mut BitWriter,
+    is_chroma: bool,
+    filter: &WienerFilter,
+    reference: &WienerFilter,
+) {
+    if filter == reference {
+        return;
+    }
+    let (length, is_symmetric) = filter_shape(filter, is_chroma);
+    let max = if is_chroma { 2 } else { 3 };
+    (0..length).for_each(|_| w.flag(true));
+    if length < max {
+        w.flag(false);
+    }
+    if is_chroma && length > 0 {
+        w.flag(is_symmetric);
+    }
+    for i in 0..coefficient_count(is_chroma) {
+        let is_copy = is_symmetric && i > 6 && i % 2 == 1;
+        if has_coefficient(is_chroma, length, i) && !is_copy {
+            let (min, bits) = WIENER_RANGES[usize::from(is_chroma)][i];
+            let [value, expected] =
+                [filter[i], reference[i]].map(|value| i32::from(value) - i32::from(min));
+            w.near(value, 1 << bits, expected, bits - 3);
+        }
+    }
+}
+
+fn write_sample_offsets(w: &mut BitWriter, offsets: &SampleOffsets) {
+    let thresholds = SampleOffsets::THRESHOLDS.iter().enumerate();
+    let place =
+        thresholds.flat_map(|(scale, row)| row.iter().map(move |value| (scale, row, value)));
+    let scale = place.clone().find(|(.., &value)| value == offsets.threshold);
+    let (scale, row, _) = scale.expect("the threshold is one of those in the table");
+    w.flag(offsets.band_only);
+    w.bits(scale as u32, 2);
+    if !offsets.band_only {
+        let index = row.iter().position(|&value| value == offsets.threshold).unwrap_or(0);
+        w.bits(index as u32, 2);
+        w.bits(offsets.direction as u32, 3);
+        if offsets.threshold != 0 {
+            w.flag(offsets.darker_only);
+        }
+    }
+    w.bits(offsets.bands_log2, 2 + u32::from(offsets.band_only));
+    for first in 0..offsets.kinds() {
+        for second in 0..offsets.kinds() {
+            for band in &offsets.offsets {
+                let offset = band[first][second] / (scale as i8 + 1);
+                let index = SampleOffsets::OFFSETS.iter().position(|&other| other == offset);
+                let index = index.expect("the offset is one of those in the table");
+                (0..index).for_each(|_| w.flag(true));
+                if index < SampleOffsets::OFFSETS.len() - 1 {
+                    w.flag(false);
+                }
+            }
         }
     }
 }
@@ -573,7 +811,11 @@ pub(super) fn write_colors(color: &ColorInfo) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::bits::BitReader;
-    use crate::header::{max_index, KnownHeaders, Slots};
+    use crate::encode::effort::DEFAULT_SPEED;
+    use crate::encode::tests::Random;
+    use crate::header::{
+        max_index, offset_unit_log2, CdefStrength, FilterContext, FrameFilters, KnownHeaders, Slots,
+    };
     use crate::obu::ObuKind;
 
     /// Headers with their settings in many combinations can be read again.
@@ -587,9 +829,13 @@ mod tests {
         {
             for layout in [Monochrome, Yuv420, Yuv422, Yuv444] {
                 for (bit_depth, single) in [(8, false), (10, false), (8, true), (10, true)] {
-                    let sequence = sequence_header(size, bit_depth, layout, single);
+                    let effort = Effort::new(DEFAULT_SPEED, false);
+                    let mut sequence = sequence_header(size, bit_depth, layout, single, &effort);
                     let parsed = SequenceHeader::parse(&write_sequence(&sequence)).unwrap();
                     assert_eq!(parsed, sequence);
+                    if single {
+                        keep_used_filters(&mut sequence, &Filters::default());
+                    }
 
                     let has_chroma = layout != Monochrome;
                     let change = if has_chroma { [0, -3, 5, 40, -64, 0, 1][i] } else { 0 };
@@ -616,7 +862,7 @@ mod tests {
                     let data = write_key_frame(&sequence, &header, &tiles).unwrap();
 
                     let mut known = KnownHeaders::default();
-                    known.add_sequence(parsed);
+                    known.add_sequence(sequence);
                     let mut r = BitReader::new(&data);
                     assert!(r.flag().unwrap());
                     let kind = ObuKind::ClosedLoopKey;
@@ -637,6 +883,170 @@ mod tests {
                     assert_eq!(r.remaining_bytes().len(), 5 * tiles.len() - 4);
                 }
             }
+        }
+    }
+
+    /// Settings for all filters that a sequence has, as far as they fit together.
+    fn random_filters(random: &mut Random, sequence: &SequenceHeader, tiles: &TileInfo) -> Filters {
+        let planes = sequence.info.layout.planes();
+        let is_used = |random: &mut Random| sequence.single_picture || random.below(4) > 0;
+        let filter = |random: &mut Random, is_chroma: bool| -> WienerFilter {
+            let length = random.below(if is_chroma { 3 } else { 4 });
+            let is_symmetric = random.below(2) > 0;
+            let mut filter = [0; 18];
+            for i in 0..coefficient_count(is_chroma) {
+                if has_coefficient(is_chroma, length, i) {
+                    let (min, bits) = WIENER_RANGES[usize::from(is_chroma)][i];
+                    filter[i] = min + random.below(1 << bits) as i8;
+                    if is_chroma && is_symmetric && i > 6 && i % 2 == 1 {
+                        filter[i] = filter[i - 1];
+                    }
+                }
+            }
+            filter
+        };
+        let (guided_size, can_choose) = GuidedFilter::units(sequence, 64, tiles);
+        let guided = is_used(random).then(|| GuidedFilter {
+            unit_size: guided_size,
+            has_choice: can_choose && random.below(2) > 0,
+            strength: random.below(4),
+            scale: 1 + random.below(4) as i32,
+        });
+        let strength =
+            |random: &mut Random| (random.below(16) as i32, [0, 1, 2, 4][random.below(4)]);
+        let cdef = is_used(random).then(|| Cdef {
+            damping: 3 + random.below(4) as u32,
+            strengths: (0..1 + random.below(8))
+                .map(|_| CdefStrength {
+                    luma: strength(random),
+                    chroma: if planes > 1 { strength(random) } else { (0, 0) },
+                })
+                .collect(),
+            filters_skipped: random.below(2) > 0,
+        });
+        let sizes = [64 << random.below(4), 128 << random.below(3)];
+        let restoration = std::array::from_fn(|plane| {
+            let kinds = restoration_kinds(sequence, plane);
+            if plane >= planes || kinds.is_empty() || random.below(4) == 0 {
+                return None;
+            }
+            let kind = kinds[random.below(kinds.len())];
+            let count = if plane == 0 { FRAME_FILTER_COUNTS[random.below(8)] } else { 1 };
+            let mut filters: Vec<_> = (0..count).map(|_| filter(random, plane > 0)).collect();
+            if count > 2 {
+                filters[2] = filters[random.below(2)];
+            }
+            let has_frame_filters = kind != RestorationKind::Classified && random.below(2) > 0;
+            let (shift_x, shift_y) = sequence.info.layout.shifts();
+            Some(Restoration {
+                kind,
+                unit_size: if plane == 0 { sizes[0] } else { sizes[1] >> shift_x.max(shift_y) },
+                frame_filters: has_frame_filters.then(|| FrameFilters::new(filters, 100)),
+            })
+        });
+        let sample_offsets = std::array::from_fn(|plane| {
+            if plane >= planes || random.below(3) == 0 {
+                return None;
+            }
+            let scale = random.below(4);
+            let band_only = random.below(3) == 0;
+            let index = if band_only { 0 } else { random.below(4) };
+            let threshold = SampleOffsets::THRESHOLDS[scale][index];
+            let bands_log2 = random.below(if band_only { 7 } else { 4 }) as u32;
+            let mut offsets = SampleOffsets {
+                band_only,
+                threshold,
+                direction: if band_only { 0 } else { random.below(7) },
+                darker_only: !band_only && threshold != 0 && random.below(2) > 0,
+                bands_log2,
+                offsets: vec![[[0; 3]; 3]; 1 << bands_log2],
+                units_from: None,
+            };
+            let kinds = offsets.kinds();
+            for band in &mut offsets.offsets {
+                for offset in band[..kinds].iter_mut().flat_map(|row| &mut row[..kinds]) {
+                    *offset = SampleOffsets::OFFSETS[random.below(8)] * (scale as i8 + 1);
+                }
+            }
+            Some(offsets)
+        });
+        let deblocks = random.below(4) > 0;
+        Filters {
+            deblocking: std::array::from_fn(|i| {
+                let is_there = i < 2 || planes > 1 && deblocks;
+                (is_there && deblocks).then(|| random.below(32) as i32 - 16)
+            }),
+            deblocks_parts: false,
+            guided,
+            cdef,
+            restoration,
+            sample_offsets,
+            offset_unit_log2: offset_unit_log2(sequence, 64, tiles),
+        }
+    }
+
+    #[test]
+    fn filters_can_be_read_again() {
+        let mut random = Random::new(3);
+        for i in 0..2000 {
+            let layout = {
+                use ChromaLayout::*;
+                [Monochrome, Yuv420, Yuv422, Yuv444][i % 4]
+            };
+            let size = (16 + random.below(400), 16 + random.below(400));
+            let effort = Effort::new(DEFAULT_SPEED, false);
+            let mut sequence = sequence_header(size, 10, layout, random.below(2) > 0, &effort);
+            let mut flag = || random.below(3) > 0;
+            let has_kinds = [[flag(), flag()], [false, flag()]];
+            sequence.filters = FilterTools {
+                cdef: flag(),
+                cdef_skipped: match sequence.single_picture {
+                    true => Choice::PerFrame,
+                    false => [Choice::PerFrame, Choice::On][usize::from(flag())],
+                },
+                guided: flag(),
+                guided_unit_is_superblock: flag(),
+                restoration: true,
+                restoration_kinds: has_kinds,
+                sample_offset: flag(),
+                offset_unit_is_superblock: flag(),
+                ..sequence.filters
+            };
+            let tools = &mut sequence.filters;
+            tools.guided_unit_is_superblock &= tools.guided;
+            tools.offset_unit_is_superblock &= tools.sample_offset;
+            let quantization = Quantization { base_index: 100, ..Default::default() };
+            let mut header = key_frame_header(&sequence, 0, size, quantization).unwrap();
+            let mut filters = random_filters(&mut random, &sequence, &header.tiles);
+            let tools = &sequence.filters;
+            filters.guided = filters.guided.filter(|_| tools.guided);
+            filters.cdef = filters.cdef.filter(|_| tools.cdef);
+            if let Some(cdef) = &mut filters.cdef {
+                cdef.filters_skipped |= tools.cdef_skipped == Choice::On;
+            }
+            if !tools.sample_offset {
+                (filters.offset_unit_log2, filters.sample_offsets) = (0, [None, None, None]);
+            } else if filters.sample_offsets.iter().all(Option::is_none) && sequence.single_picture
+            {
+                continue;
+            }
+            header.filters = filters;
+            let mut w = BitWriter::default();
+            write_filters(&mut w, &sequence, &header);
+            let count = w.len();
+            let data = w.finish();
+            let mut r = BitReader::new(&data);
+            let context = FilterContext {
+                sequence: &sequence,
+                multi: None,
+                superblock_size: 64,
+                tiles: &header.tiles,
+                base_index: 100,
+                is_inter: false,
+                references: &[],
+            };
+            assert_eq!(Filters::parse(&mut r, &context).unwrap(), header.filters, "{i}");
+            assert_eq!(r.remaining_bytes().len(), 0, "{count} bits");
         }
     }
 

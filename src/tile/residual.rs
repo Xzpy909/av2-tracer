@@ -5,6 +5,7 @@ use super::modes::ChromaFromLuma;
 use super::transforms::LINE_ANGLES;
 use super::{Accumulate, Block, ChromaBlock, Coder, Tile, Tree, TxPart};
 use crate::block::{wide_angle, BlockSize, Mode, TxClass, TxEdge, TxInfo, TxSize, TxType};
+use crate::grid::Grid;
 use crate::header::{max_index, MATRIX_NONE};
 use crate::predict::{self, Around, Direction, FromLuma, LumaReference, Method};
 use crate::transform::{self, Scale, Secondary};
@@ -106,13 +107,34 @@ impl<S: Coder> Tile<'_, S> {
 
     /// Predicts the samples of a luma transform from those around it. The place is relative to the
     /// start of the block, in units of four samples.
-    pub fn predict_luma(
+    fn predict_luma(
         &mut self,
         block: &Block,
         inner: (usize, usize),
         size: TxSize,
         after_first: bool,
     ) {
+        let (around, method) = self.luma_prediction(block, inner, size, after_first);
+        let bit_depth = self.sequence.info.bit_depth;
+        let plane = &mut self.output.planes[0];
+        predict::predict(
+            plane,
+            &around,
+            method,
+            bit_depth,
+            &mut self.predictor,
+            &mut self.prediction,
+        );
+    }
+
+    /// How to predict the samples of a luma transform.
+    pub fn luma_prediction(
+        &self,
+        block: &Block,
+        inner: (usize, usize),
+        size: TxSize,
+        after_first: bool,
+    ) -> (Around, Method) {
         let (row, column) = (block.row + inner.0, block.column + inner.1);
         let has_above = block.has_above || inner.0 > 0;
         let has_left = block.has_left || inner.1 > 0;
@@ -123,10 +145,7 @@ impl<S: Coder> Tile<'_, S> {
             line_above: if is_first_row { 0 } else { line },
             ..self.around(0, (column, row), size, has_above, has_left, !after_first)
         };
-        let method = self.luma_method(block, size);
-        let bit_depth = self.sequence.info.bit_depth;
-        let plane = &mut self.output.planes[0];
-        predict::predict(plane, &around, method, bit_depth, &mut self.prediction);
+        (around, self.luma_method(block, size))
     }
 
     /// Decodes the color planes of a part of a block. The place and size are in units of four
@@ -249,14 +268,18 @@ impl<S: Coder> Tile<'_, S> {
         }
     }
 
-    fn place_in_superblock(&self, plane: usize, (x, y): (usize, usize)) -> (usize, usize) {
+    pub(super) fn place_in_superblock(
+        &self,
+        plane: usize,
+        (x, y): (usize, usize),
+    ) -> (usize, usize) {
         let (shift_x, shift_y) = self.shifts(plane);
         let units = self.header.superblock_size / 4;
         (x % (units >> shift_x), y % (units >> shift_y))
     }
 
     /// Finds out which samples around a transform there are.
-    pub(super) fn around(
+    pub fn around(
         &self,
         plane: usize,
         (x, y): (usize, usize),
@@ -291,7 +314,7 @@ impl<S: Coder> Tile<'_, S> {
         }
     }
 
-    fn luma_method(&self, block: &Block, size: TxSize) -> Method {
+    pub fn luma_method(&self, block: &Block, size: TxSize) -> Method {
         let info = &block.info;
         if info.matrix {
             return Method::Matrix {
@@ -362,40 +385,70 @@ impl<S: Coder> Tile<'_, S> {
         let has_above = chroma.has_above || inner.0 > 0;
         let has_left = chroma.has_left || inner.1 > 0;
         let around = self.around(plane, place, size, has_above, has_left, true);
+        self.predict_chroma_from(block, chroma, plane, &around, size);
+    }
+
+    /// Predicts the samples of a transform in a color plane, if the place of the samples around it
+    /// is known.
+    pub fn predict_chroma_from(
+        &mut self,
+        block: &Block,
+        chroma: &ChromaBlock,
+        plane: usize,
+        around: &Around,
+        size: TxSize,
+    ) {
         let bit_depth = self.sequence.info.bit_depth;
-        let method = if block.from_luma.is_some() {
-            Method::Dc { skip_samples: true, blend: false }
-        } else {
-            let (row, column) = (chroma.row, chroma.column);
-            let info = &self.output.chroma;
-            let is_smooth = |row, column| info[(row, column)].is_smooth;
-            let direction = Direction {
-                is_smooth_above: chroma.has_above && is_smooth(row.wrapping_sub(1), column),
-                is_smooth_left: chroma.has_left && is_smooth(row, column.wrapping_sub(1)),
-                ..self.direction()
-            };
-            self.method(block.chroma_mode, block.chroma_angle_delta, size, direction)
-        };
-        let (luma, others) = self.output.planes.split_at_mut(1);
-        let output = &mut others[plane - 1];
-        predict::predict(output, &around, method, bit_depth, &mut self.prediction);
+        let method = self.chroma_method(block, chroma, size);
+        let output = &mut self.output.planes[plane];
+        predict::predict(
+            output,
+            around,
+            method,
+            bit_depth,
+            &mut self.predictor,
+            &mut self.prediction,
+        );
         let Some(from_luma) = block.from_luma else { return };
-        let superblock = self.header.superblock_size;
-        let luma = LumaReference {
-            plane: &luma[0],
-            shifts: self.layout.shifts(),
-            // The last number is not in use, and means the first filter.
-            filter: usize::from(self.sequence.intra.luma_filter) % 3,
-            first_row: 4 * block.row / superblock * superblock,
-            end: (4 * self.columns.end, 4 * self.rows.end),
-        };
         let method = match from_luma {
             ChromaFromLuma::Scaled(factors) => FromLuma::Scaled(factors[plane - 1]),
             ChromaFromLuma::Derived => FromLuma::Derived,
             ChromaFromLuma::Filtered(neighbor) => FromLuma::Filtered(neighbor),
         };
+        let mut planes = std::mem::take(&mut self.output.planes);
+        let (luma, others) = planes.split_at_mut(1);
+        let (luma, output) = (self.luma_reference(block, &luma[0]), &mut others[plane - 1]);
         let buffer = &mut self.prediction;
-        predict::predict_from_luma(output, &luma, &around, method, bit_depth, buffer);
+        predict::predict_from_luma(output, &luma, around, method, bit_depth, buffer);
+        self.output.planes = planes;
+    }
+
+    /// How to predict the samples of a transform in a color plane, before they get details from luma.
+    pub fn chroma_method(&self, block: &Block, chroma: &ChromaBlock, size: TxSize) -> Method {
+        if block.from_luma.is_some() {
+            return Method::Dc { skip_samples: true, blend: false };
+        }
+        let (row, column) = (chroma.row, chroma.column);
+        let is_smooth = |row, column| self.output.chroma[(row, column)].is_smooth;
+        let direction = Direction {
+            is_smooth_above: chroma.has_above && is_smooth(row.wrapping_sub(1), column),
+            is_smooth_left: chroma.has_left && is_smooth(row, column.wrapping_sub(1)),
+            ..self.direction()
+        };
+        self.method(block.chroma_mode, block.chroma_angle_delta, size, direction)
+    }
+
+    /// The luma samples that predict chroma.
+    pub fn luma_reference<'b>(&self, block: &Block, plane: &'b Grid<u16>) -> LumaReference<'b> {
+        let superblock = self.header.superblock_size;
+        LumaReference {
+            plane,
+            shifts: self.layout.shifts(),
+            // The last number is not in use, and means the first filter.
+            filter: usize::from(self.sequence.intra.luma_filter) % 3,
+            first_row: 4 * block.row / superblock * superblock,
+            end: (4 * self.columns.end, 4 * self.rows.end),
+        }
     }
 
     fn predict_palette(&mut self, size: TxSize, place: (usize, usize), inner: (usize, usize)) {
@@ -484,25 +537,15 @@ impl<S: Coder> Tile<'_, S> {
     fn add_residual(&mut self, block: &Block, plane: usize, (x, y): (usize, usize), size: TxSize) {
         let bit_depth = self.sequence.info.bit_depth;
         let coded = size.coded();
-        let coefficients = &mut self.coefficients[plane];
-        if let Some((set, number)) = coefficients.secondary.filter(|_| plane == 0) {
-            let info = &block.info;
-            let mut mode = info.mode;
-            if mode.is_directional() {
-                let angle = mode.angle()
-                    + ANGLE_STEP * i32::from(info.angle_delta)
-                    + LINE_ANGLES[block.line];
-                (mode, _) = wide_angle(mode, size, angle);
-            }
-            let secondary = Secondary {
-                mode,
-                set,
-                number,
-                kind: coefficients.kind,
-                scan: diagonal_order(coded),
-            };
-            transform::invert_secondary(size, &secondary, bit_depth, &mut coefficients.values);
+        if let Some((set, number)) = self.coefficients[plane].secondary.filter(|_| plane == 0) {
+            let mode = self.mode_for_transforms(block, size);
+            let coefficients = &mut self.coefficients[plane];
+            let kind = coefficients.kind;
+            let secondary = Secondary { mode, set, number, kind };
+            let (scan, values) = (diagonal_order(coded), &mut coefficients.values);
+            transform::invert_secondary(size, &secondary, scan, bit_depth, values);
         }
+        let coefficients = &mut self.coefficients[plane];
         let residual = &mut self.residual[..];
         let values = &coefficients.values;
         let has_motion_sines = self.sequence.transform.inter_sines

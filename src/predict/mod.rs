@@ -43,41 +43,68 @@ pub(crate) enum Method {
     Matrix { number: usize, transposed: bool },
 }
 
+/// Predicts blocks from the samples around them. It remembers these samples, to predict the same
+/// block in several ways.
+#[derive(Default)]
+pub(crate) struct Predictor {
+    around: Around,
+    bit_depth: u8,
+    edges: Edges,
+    work: directional::Work,
+}
+
+impl Predictor {
+    /// Collects the samples around a block that the method needs.
+    pub fn collect(&mut self, plane: &Grid<u16>, around: &Around, method: Method, bit_depth: u8) {
+        let length = match method {
+            Method::Matrix { .. } => around.width.max(around.height) * 5 / 4,
+            _ => around.width + around.height + 2 * around.line,
+        };
+        (self.around, self.bit_depth) = (*around, bit_depth);
+        self.edges.collect(plane, around, length, bit_depth);
+    }
+
+    /// Predicts the samples of the block.
+    pub fn predict(&mut self, plane: &Grid<u16>, method: Method, buffer: &mut Prediction) {
+        let Predictor { around, bit_depth, edges, work } = self;
+        let (width, height) = (around.width, around.height);
+        match method {
+            Method::Dc { skip_samples, blend } => {
+                let value = average(edges, around, skip_samples, *bit_depth);
+                for row in buffer.chunks_exact_mut(STRIDE).take(height) {
+                    row[..width].fill(value);
+                }
+                if blend {
+                    blend_average(edges, around, buffer);
+                }
+            }
+            Method::Directional(direction) => {
+                directional::predict(edges, plane, around, &direction, *bit_depth, work, buffer);
+            }
+            Method::Plain(Mode::Paeth) => predict_paeth(edges, width, height, buffer),
+            Method::Plain(mode) => predict_smooth(edges, mode, width, height, buffer),
+            Method::Matrix { number, transposed } => {
+                matrix::predict(edges, (width, height), number, transposed, *bit_depth, buffer);
+            }
+        }
+    }
+}
+
 /// Predicts the samples of a block and writes them into the plane.
 pub(crate) fn predict(
     plane: &mut Grid<u16>,
     around: &Around,
     method: Method,
     bit_depth: u8,
+    predictor: &mut Predictor,
     buffer: &mut Prediction,
 ) {
-    let (width, height) = (around.width, around.height);
-    let length = match method {
-        Method::Matrix { .. } => width.max(height) * 5 / 4,
-        _ => width + height + 2 * around.line,
-    };
-    let edges = Edges::new(plane, around, length, bit_depth);
-    match method {
-        Method::Dc { skip_samples, blend } => {
-            let value = average(&edges, around, skip_samples, bit_depth);
-            for row in buffer.chunks_exact_mut(STRIDE).take(height) {
-                row[..width].fill(value);
-            }
-            if blend {
-                blend_average(&edges, around, buffer);
-            }
-        }
-        Method::Directional(direction) => {
-            directional::predict(plane, around, edges, &direction, bit_depth, buffer);
-        }
-        Method::Plain(Mode::Paeth) => predict_paeth(&edges, width, height, buffer),
-        Method::Plain(mode) => predict_smooth(&edges, mode, width, height, buffer),
-        Method::Matrix { number, transposed } => {
-            matrix::predict(&edges, (width, height), number, transposed, bit_depth, buffer);
-        }
-    }
-    for (i, row) in buffer.chunks_exact(STRIDE).enumerate().take(height) {
-        plane.row_mut(around.y + i, around.x..around.x + width).copy_from_slice(&row[..width]);
+    predictor.collect(plane, around, method, bit_depth);
+    predictor.predict(plane, method, buffer);
+    for (i, row) in buffer.chunks_exact(STRIDE).enumerate().take(around.height) {
+        plane
+            .row_mut(around.y + i, around.x..around.x + around.width)
+            .copy_from_slice(&row[..around.width]);
     }
 }
 
@@ -258,7 +285,14 @@ mod tests {
     fn paeth_continues_a_gradient() {
         let (mut plane, around) = gradient();
         plane.fill(16..24, 16..32, 0);
-        predict(&mut plane, &around, Method::Plain(Mode::Paeth), 8, &mut [0; 4096]);
+        predict(
+            &mut plane,
+            &around,
+            Method::Plain(Mode::Paeth),
+            8,
+            &mut Predictor::default(),
+            &mut [0; 4096],
+        );
         assert_eq!(plane.row(20, 14..34), gradient().0.row(20, 14..34));
     }
 
@@ -268,7 +302,7 @@ mod tests {
         around.has_above = false;
         around.has_left = false;
         let method = Method::Dc { skip_samples: false, blend: true };
-        predict(&mut plane, &around, method, 8, &mut [0; 4096]);
+        predict(&mut plane, &around, method, 8, &mut Predictor::default(), &mut [0; 4096]);
         assert_eq!(plane.row(16, 16..32), [128; 16]);
     }
 }

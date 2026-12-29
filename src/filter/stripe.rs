@@ -7,10 +7,10 @@ use super::Area;
 use crate::grid::Grid;
 
 /// How far filters can look over the edges of a stripe.
-pub(super) const BORDER: usize = 8;
+pub(crate) const BORDER: usize = 8;
 
 /// A stripe and the samples around it.
-pub(super) struct Stripe {
+pub(crate) struct Stripe {
     samples: Grid<u16>,
     /// The place of the stripe in the plane.
     pub area: Area,
@@ -26,7 +26,9 @@ impl Stripe {
         rows: std::ops::Range<usize>,
     ) -> Self {
         let width = region.x.len();
-        let mut samples = Grid::new(rows.len() + 2 * BORDER, width + 2 * BORDER, 0);
+        // Each part of 64 columns is complete, so that filters can work with rows of a fixed size.
+        let stride = width.next_multiple_of(64) + 2 * BORDER;
+        let mut samples = Grid::new(rows.len() + 2 * BORDER, stride, 0);
         for i in 0..rows.len() + 2 * BORDER {
             let y = (rows.start + i).saturating_sub(BORDER).clamp(region.y.start, region.y.end - 1);
             let source = if rows.contains(&y) {
@@ -35,7 +37,7 @@ impl Stripe {
                 let y = y.max(rows.start.saturating_sub(2)).min(rows.end + 1);
                 deblocked.row(y, region.x.clone())
             };
-            let row = samples.row_mut(i, 0..width + 2 * BORDER);
+            let row = samples.row_mut(i, 0..stride);
             row[..BORDER].fill(source[0]);
             row[BORDER..][..width].copy_from_slice(source);
             row[BORDER + width..].fill(source[width - 1]);

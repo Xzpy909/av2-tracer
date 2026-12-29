@@ -5,6 +5,7 @@ use crate::block::{wide_angle, Mode, TxClass, TxSize, TxType};
 use crate::error::{DecodeError, Result};
 use crate::tables::sizes::{SIZE_GROUPS, TX_PARTITION_GROUPS, TX_PARTITION_TYPE_GROUPS};
 use crate::tables::transforms::INTRA_TX_TYPES;
+use crate::transform::secondary_limit;
 
 /// How much the distance of the reference samples changes the direction, in degrees.
 pub(super) const LINE_ANGLES: [i32; 4] = [0, 1, -1, 0];
@@ -79,8 +80,26 @@ impl TxSet {
     }
 }
 
+/// The types that a luma transform can have.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TypeChoice {
+    OnlyDct,
+    /// One of the types from `long_types`. The long side can lack a cosine transform.
+    Long {
+        square: usize,
+        is_wide: bool,
+        can_lack_dct: bool,
+    },
+    /// One of the types with these numbers. In the reduced set, there are only the first two.
+    Listed {
+        square: usize,
+        kinds: &'static [u8; 7],
+        is_reduced: bool,
+    },
+}
+
 /// The types of transforms with one side that is much longer than the other one.
-fn long_types(has_long_dct: bool, is_wide: bool) -> [TxType; 4] {
+pub(crate) fn long_types(has_long_dct: bool, is_wide: bool) -> [TxType; 4] {
     use TxType::*;
     match (has_long_dct, is_wide) {
         (false, true) => [DctIdentity, AdstIdentity, FlipIdentity, Identity],
@@ -209,14 +228,9 @@ impl<S: Coder> Tile<'_, S> {
         }
         let is_large = size.width().min(size.height()) >= 8;
         let is_sine = coefficients.kind == TxType::AdstAdst;
-        let max_count = match is_large {
-            false => 8,
-            true if is_sine || size.width() * size.height() == 64 => 20,
-            true => 32,
-        };
         if !(is_sine || coefficients.kind == TxType::DctDct)
             || block.info.mode == Mode::Paeth
-            || !(2..=max_count).contains(&count)
+            || !(2..=secondary_limit(size, coefficients.kind)).contains(&count)
         {
             return;
         }
@@ -241,46 +255,64 @@ impl<S: Coder> Tile<'_, S> {
         count: usize,
         known: TxType,
     ) -> TxType {
-        use TxType::*;
         if block.info.skip_coding {
-            return Identity;
+            return TxType::Identity;
         }
-        let reduced = self.header.reduced_transforms;
-        if count == 1 || block.lossless || reduced == 2 {
-            return DctDct;
+        if count == 1 {
+            return TxType::DctDct;
         }
+        let choice = self.type_choice(block, size);
         let cdfs = &mut self.cdfs.modes;
-        let square = size.inner_square();
-        let (is_wide, has_long_dct) = match TxSet::new(size, reduced != 0) {
-            TxSet::OnlyDct => return DctDct,
-            TxSet::Long64 { is_wide } => (is_wide, true),
-            TxSet::Long32 { is_wide } => {
-                let has_long_dct = long_types(true, is_wide).contains(&known);
-                (is_wide, self.symbols.code_flag(&mut cdfs.is_long_side_dct[0], has_long_dct))
+        match choice {
+            TypeChoice::OnlyDct => TxType::DctDct,
+            TypeChoice::Long { square, is_wide, can_lack_dct } => {
+                let has_dct = long_types(true, is_wide).contains(&known);
+                let cdf = &mut cdfs.is_long_side_dct[0];
+                let has_dct = !can_lack_dct || self.symbols.code_flag(cdf, has_dct);
+                let kinds = long_types(has_dct, is_wide);
+                let known = S::index_of(kinds.len(), |number| kinds[number] == known);
+                kinds[self.symbols.code(&mut cdfs.intra_tx_type_long[square], known)]
             }
-            set => {
-                let info = &block.info;
-                let mut mode = info.mode;
-                if mode.is_directional() {
-                    let angle =
-                        mode.angle() + 3 * i32::from(info.angle_delta) + LINE_ANGLES[block.line];
-                    (mode, _) = wide_angle(mode, size, angle);
-                }
-                let class = (size.width_log2() + size.height_log2()) / 2 - 2;
-                let kinds = &INTRA_TX_TYPES[class][mode as usize];
+            TypeChoice::Listed { square, kinds, is_reduced } => {
                 let kind = |number: usize| TxType::ALL[usize::from(kinds[number])];
                 let known = S::index_of(kinds.len(), |number| kind(number) == known);
-                let number = if set == TxSet::Full {
-                    self.symbols.code(&mut cdfs.intra_tx_type_set1[square], known)
-                } else {
-                    self.symbols.code(&mut cdfs.intra_tx_type_set2[square], known)
-                };
-                return kind(number);
+                kind(match is_reduced {
+                    false => self.symbols.code(&mut cdfs.intra_tx_type_set1[square], known),
+                    true => self.symbols.code(&mut cdfs.intra_tx_type_set2[square], known),
+                })
             }
-        };
-        let kinds = long_types(has_long_dct, is_wide);
-        let known = S::index_of(kinds.len(), |number| kinds[number] == known);
-        kinds[self.symbols.code(&mut cdfs.intra_tx_type_long[square], known)]
+        }
+    }
+
+    /// Which types a luma transform with more than one coefficient can have, if the block has no
+    /// motion.
+    pub fn type_choice(&self, block: &Block, size: TxSize) -> TypeChoice {
+        let reduced = self.header.reduced_transforms;
+        if block.lossless || reduced == 2 {
+            return TypeChoice::OnlyDct;
+        }
+        let square = size.inner_square();
+        let set = TxSet::new(size, reduced != 0);
+        match set {
+            TxSet::OnlyDct => TypeChoice::OnlyDct,
+            TxSet::Long64 { is_wide } => TypeChoice::Long { square, is_wide, can_lack_dct: false },
+            TxSet::Long32 { is_wide } => TypeChoice::Long { square, is_wide, can_lack_dct: true },
+            _ => {
+                let class = (size.width_log2() + size.height_log2()) / 2 - 2;
+                let kinds = &INTRA_TX_TYPES[class][self.mode_for_transforms(block, size) as usize];
+                TypeChoice::Listed { square, kinds, is_reduced: set == TxSet::Reduced }
+            }
+        }
+    }
+
+    /// The luma mode that decides about transforms. It depends on the angle of the prediction.
+    pub fn mode_for_transforms(&self, block: &Block, size: TxSize) -> Mode {
+        let info = &block.info;
+        if !info.mode.is_directional() {
+            return info.mode;
+        }
+        let angle = info.mode.angle() + 3 * i32::from(info.angle_delta) + LINE_ANGLES[block.line];
+        wide_angle(info.mode, size, angle).0
     }
 
     /// Reads the type of a transform in a copied block.

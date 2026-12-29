@@ -192,9 +192,9 @@ impl Screen {
     }
 
     /// The first line of all.
-    pub fn title(&mut self, program: &str) {
+    pub fn title(&mut self, program: &str, threads: usize) {
         let name = self.paint(Style::Strong, &format!("{program} {}", version::version()));
-        self.line(&format!("{name}{}", version::commit()));
+        self.line(&format!("{name}{}, {}", version::commit(), count(threads, "thread")));
         if self.is_terminal {
             self.line("");
         }
@@ -279,7 +279,6 @@ pub fn file_error(what: &str, path: &str, error: &std::io::Error) -> String {
 }
 
 /// For example `1 frame` and `2 frames`.
-#[allow(dead_code)] // Images have nothing to count.
 pub fn count(number: usize, name: &str) -> String {
     format!("{number} {name}{}", if number == 1 { "" } else { "s" })
 }

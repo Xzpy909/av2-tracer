@@ -209,7 +209,7 @@ fn encoder_with_many_sizes() {
 #[ignore = "needs the reference software"]
 fn encoder_with_tiles() {
     for (name, width, height) in [("intra.ivf", 4097, 70), ("filters-10-bits.ivf", 4096, 2310)] {
-        compare_encoder(name, &cut(&decode(video(name)).unwrap()[0], width, height), &[120]);
+        compare_encoder(name, &cut(&decode(video(name)).unwrap()[0], width, height), &[124]);
     }
 }
 

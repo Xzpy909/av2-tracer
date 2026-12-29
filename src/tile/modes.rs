@@ -320,9 +320,13 @@ impl<S: Coder> Tile<'_, S> {
         const FIRST_MODES: usize = 13;
         let (left, above) = self.joint_modes_around(block);
         let context = usize::from(left >= NON_DIRECTIONAL) + usize::from(above >= NON_DIRECTIONAL);
-        let known = S::index_of(JOINT_MODES_COUNT, |index| {
-            choose_joint_mode(size, index, [left, above]) == usize::from(block.info.joint_mode)
-        });
+        let known = match S::IS_ENCODER {
+            true => {
+                let places = places_of_joint_modes(size, [left, above]);
+                usize::from(places[usize::from(block.info.joint_mode)])
+            }
+            false => 0,
+        };
         let cdfs = &mut self.cdfs.modes;
         let known_set = (known + 16 - FIRST_MODES) / 16;
         let index = match self.symbols.code(&mut cdfs.y_mode_set, known_set) {
@@ -342,12 +346,7 @@ impl<S: Coder> Tile<'_, S> {
         };
         let joint = choose_joint_mode(size, index, [left, above]);
         block.info.joint_mode = joint as u8;
-        (block.info.mode, block.info.angle_delta) = match joint.checked_sub(NON_DIRECTIONAL) {
-            None => (JOINT_MODES[joint], 0),
-            Some(direction) => {
-                (JOINT_MODES[NON_DIRECTIONAL + direction / ANGLES], (direction % ANGLES) as i8 - 3)
-            }
-        };
+        (block.info.mode, block.info.angle_delta) = split_joint_mode(joint);
         if can_skip_coding {
             self.read_skip_coding(block);
         }
@@ -376,7 +375,7 @@ impl<S: Coder> Tile<'_, S> {
     }
 
     /// The joint modes at the bottom left and at the top right of a block.
-    fn joint_modes_around(&self, block: &Block) -> (usize, usize) {
+    pub fn joint_modes_around(&self, block: &Block) -> (usize, usize) {
         let mode = |row, column| usize::from(self.output.blocks[(row, column)].joint_mode);
         let last_row = block.row + block.size.rows() - 1;
         let last_column = block.column + block.size.columns() - 1;
@@ -408,17 +407,7 @@ impl<S: Coder> Tile<'_, S> {
             }
             return;
         }
-        let tools = &self.sequence.intra;
-        let (width, height) = (chroma.plane_size.width(), chroma.plane_size.height());
-        let is_possible = block.tree != Tree::Chroma || self.partition.from_luma;
-        let (can_scale, can_filter) = if block.lossless {
-            let is_smallest = chroma.plane_size == BlockSize::B4X4;
-            (is_smallest, is_smallest)
-        } else {
-            (width <= 64 && height <= 64, width.max(height) > 4 && width.max(height) <= 32)
-        };
-        let can_scale = can_scale && is_possible && tools.chroma_from_luma;
-        let can_filter = can_filter && is_possible && tools.cross_component;
+        let (can_scale, can_filter) = self.can_predict_from_luma(block, chroma);
         if can_scale || can_filter {
             let info = &self.output.chroma;
             let above = chroma.has_above && info[(chroma.row - 1, chroma.column)].from_luma;
@@ -442,6 +431,23 @@ impl<S: Coder> Tile<'_, S> {
         if block.chroma_mode == luma_mode {
             block.chroma_angle_delta = block.info.angle_delta;
         }
+    }
+
+    /// Whether chroma can be predicted by scaling luma, and with a filter.
+    pub fn can_predict_from_luma(&self, block: &Block, chroma: &ChromaBlock) -> (bool, bool) {
+        let tools = &self.sequence.intra;
+        let (width, height) = (chroma.plane_size.width(), chroma.plane_size.height());
+        let is_possible = block.tree != Tree::Chroma || self.partition.from_luma;
+        let (can_scale, can_filter) = if block.lossless {
+            let is_smallest = chroma.plane_size == BlockSize::B4X4;
+            (is_smallest, is_smallest)
+        } else {
+            (width <= 64 && height <= 64, width.max(height) > 4 && width.max(height) <= 32)
+        };
+        (
+            can_scale && is_possible && tools.chroma_from_luma,
+            can_filter && is_possible && tools.cross_component,
+        )
     }
 
     fn read_chroma_from_luma(&mut self, block: &Block, can_filter: bool) -> ChromaFromLuma {
@@ -490,41 +496,79 @@ impl<S: Coder> Tile<'_, S> {
     }
 }
 
+/// The mode and the change of its angle that a joint mode stands for.
+pub(crate) fn split_joint_mode(joint: usize) -> (Mode, i8) {
+    match joint.checked_sub(NON_DIRECTIONAL) {
+        None => (JOINT_MODES[joint], 0),
+        Some(direction) => {
+            (JOINT_MODES[NON_DIRECTIONAL + direction / ANGLES], (direction % ANGLES) as i8 - 3)
+        }
+    }
+}
+
 /// Finds a joint mode by its place in a list that starts with the modes around the block.
 fn choose_joint_mode(size: BlockSize, index: usize, around: [usize; 2]) -> usize {
     let Some(mut index) = index.checked_sub(NON_DIRECTIONAL) else { return index };
+    let mut found = 0;
+    list_directions(size, around, |direction| {
+        found = direction;
+        index = index.wrapping_sub(1);
+        index != usize::MAX
+    });
+    NON_DIRECTIONAL + found
+}
+
+/// The place of each joint mode in the list.
+pub(crate) fn places_of_joint_modes(
+    size: BlockSize,
+    around: [usize; 2],
+) -> [u8; JOINT_MODES_COUNT] {
+    let mut places = std::array::from_fn(|mode| mode as u8);
+    let mut next = NON_DIRECTIONAL as u8;
+    list_directions(size, around, |direction| {
+        places[NON_DIRECTIONAL + direction] = next;
+        next += 1;
+        true
+    });
+    places
+}
+
+/// Goes through the directional modes, starting with those around the block, until `visit` has
+/// seen enough.
+fn list_directions(size: BlockSize, around: [usize; 2], mut visit: impl FnMut(usize) -> bool) {
     let mut is_listed = [false; DIRECTIONAL];
-    let mut found = None;
-    let mut list = |direction: usize| {
-        if !is_listed[direction] && found.is_none() {
-            is_listed[direction] = true;
-            if index == 0 {
-                found = Some(direction);
-            } else {
-                index -= 1;
-            }
-        }
-    };
+    let mut list =
+        |direction: usize| !std::mem::replace(&mut is_listed[direction], true) && !visit(direction);
     if size >= BlockSize::B8X8 {
         let directions = around.map(|mode| mode.checked_sub(NON_DIRECTIONAL));
-        directions.into_iter().flatten().for_each(&mut list);
+        for direction in directions.into_iter().flatten() {
+            if list(direction) {
+                return;
+            }
+        }
         if size.width() * size.height() > 64 {
             let second = directions[1].filter(|_| directions[0] != directions[1]);
             for distance in 1..=4 {
                 for direction in [directions[0], second].into_iter().flatten() {
-                    list((direction + DIRECTIONAL - distance) % DIRECTIONAL);
-                    list((direction + distance) % DIRECTIONAL);
+                    if list((direction + DIRECTIONAL - distance) % DIRECTIONAL)
+                        || list((direction + distance) % DIRECTIONAL)
+                    {
+                        return;
+                    }
                 }
             }
         }
     }
-    COMMON_DIRECTIONS.into_iter().for_each(|direction| list(usize::from(direction)));
-    NON_DIRECTIONAL + found.unwrap_or(0)
+    for direction in COMMON_DIRECTIONS {
+        if list(usize::from(direction)) {
+            return;
+        }
+    }
 }
 
 /// Finds a chroma mode by its place in a list that starts with the luma mode, if that one has a
 /// direction.
-fn choose_chroma_mode(luma: Mode, index: usize) -> Mode {
+pub(crate) fn choose_chroma_mode(luma: Mode, index: usize) -> Mode {
     if !luma.is_directional() {
         return CHROMA_MODES[index.min(CHROMA_MODES.len() - 1)];
     }
@@ -576,6 +620,8 @@ mod tests {
         assert_eq!(modes(BlockSize::B4X4, [30, 31])[..8], [0, 1, 2, 3, 4, 22, 50, 8]);
         let list = modes(BlockSize::B8X16, [5, 30]);
         assert_eq!(list[5..11], [5, 30, 60, 6, 29, 31]);
+        let places = places_of_joint_modes(BlockSize::B8X16, [5, 30]);
+        assert!((0..61).all(|i| usize::from(places[list[i]]) == i));
         let mut sorted = list.clone();
         sorted.sort();
         assert!(sorted.into_iter().eq(0..61));

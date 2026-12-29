@@ -16,30 +16,69 @@ pub(crate) struct Part {
     shares_chroma: bool,
     /// Whether the chroma block belongs to this part. If it is shared, that is the last part.
     has_chroma: bool,
+    /// The place and size of the shared chroma block.
+    chroma: (usize, usize, BlockSize),
     /// Whether luma and chroma of the part can be split in different ways, without references to
     /// other frames.
     can_be_intra_region: bool,
 }
 
+/// Up to four parts of a block.
+pub(crate) struct Parts {
+    list: [Part; 4],
+    count: usize,
+}
+
+impl Part {
+    /// A part of a tree for luma alone, or for chroma alone.
+    pub fn for_draft((row, column): (usize, usize), size: BlockSize) -> Self {
+        Part {
+            row,
+            column,
+            size,
+            parent: None,
+            shares_chroma: false,
+            has_chroma: true,
+            chroma: (row, column, size),
+            can_be_intra_region: false,
+        }
+    }
+
+    /// Whether this is not a part of something larger.
+    pub fn is_root(&self) -> bool {
+        self.parent.is_none()
+    }
+}
+
+impl Parts {
+    pub fn iter(&self) -> std::slice::Iter<'_, Part> {
+        self.list[..self.count].iter()
+    }
+}
+
 /// What is known about the partitions around the current block.
-pub(super) struct PartitionState {
+pub(crate) struct PartitionState {
     /// How the luma part of a 64x64 block is split.
     luma: Partition,
     /// Whether the chroma part of the block is split in the same way.
     chroma_follows: bool,
     /// Whether chroma can be predicted from luma if they are split in different ways.
     pub from_luma: bool,
-    chroma: (usize, usize, BlockSize),
 }
 
 impl Default for PartitionState {
     fn default() -> Self {
-        PartitionState {
-            luma: Partition::None,
-            chroma_follows: false,
-            from_luma: false,
-            chroma: (0, 0, BlockSize::B4X4),
-        }
+        PartitionState { luma: Partition::None, chroma_follows: false, from_luma: false }
+    }
+}
+
+impl PartitionState {
+    /// Whether chroma can be predicted from luma if its part of a 64x64 block is split in some way.
+    pub fn allows_from_luma(&self, partition: Partition) -> bool {
+        self.chroma_follows
+            || partition == Partition::None
+            || self.luma.is_horizontal() && partition.is_horizontal()
+            || self.luma.is_vertical() && partition.is_vertical()
     }
 }
 
@@ -57,12 +96,13 @@ enum Direction {
 }
 
 impl<S: Coder> Tile<'_, S> {
-    pub(super) fn decode_superblock(
-        &mut self,
-        row: usize,
-        column: usize,
-        size: BlockSize,
-    ) -> Result<()> {
+    /// Decodes the blocks of a superblock.
+    pub(super) fn decode_root(&mut self, row: usize, column: usize) -> Result<()> {
+        let size = match self.header.superblock_size {
+            64 => BlockSize::B64X64,
+            128 => BlockSize::B128X128,
+            _ => BlockSize::B256X256,
+        };
         let part = Part {
             row,
             column,
@@ -70,15 +110,21 @@ impl<S: Coder> Tile<'_, S> {
             parent: None,
             shares_chroma: false,
             has_chroma: true,
+            chroma: (row, column, size),
             can_be_intra_region: self.sequence.partition.separate_chroma_inter
                 && !self.header.is_intra(),
         };
         self.decode_partition(part, Tree::Shared)
     }
 
+    /// Whether any of a part is inside the frame.
+    pub fn is_visible(&self, part: &Part) -> bool {
+        self.has_rows_from(part.row) && self.has_columns_from(part.column)
+    }
+
     fn decode_partition(&mut self, part: Part, tree: Tree) -> Result<()> {
-        let Part { row, column, size, has_chroma, .. } = part;
-        if !self.has_rows_from(row) || !self.has_columns_from(column) {
+        let Part { row, column, size, .. } = part;
+        if !self.is_visible(&part) {
             return Ok(());
         }
         let is_separate = self.sequence.partition.separate_chroma && self.header.is_intra();
@@ -99,128 +145,119 @@ impl<S: Coder> Tile<'_, S> {
             self.update_partition_state(&part, tree, partition);
         }
 
-        let mut shares = part.shares_chroma;
-        if !shares && has_chroma {
-            shares = self.is_chroma_shared(partition, size);
-            self.partition.chroma = (row, column, size);
-        }
-        let invalid = DecodeError::Invalid("a block cannot be split like that");
-        let part_size = size.split(partition).ok_or(invalid)?;
-        let (rows, columns) = (size.rows(), size.columns());
-        let is_large = |size: BlockSize| size.width() > 4 && size.height() > 4;
-        let has_middle = matches!(partition, Partition::Horizontal3 | Partition::Vertical3);
-        // The first parts have no chroma if they share it with the last one.
-        let first = Part {
-            size: part_size,
-            parent: Some(size),
-            shares_chroma: shares,
-            has_chroma: has_chroma && !shares,
-            can_be_intra_region: part.can_be_intra_region
-                && is_large(part_size)
-                && (!has_middle || size.split_middle().is_some_and(is_large)),
-            ..part
-        };
-        let last = Part { has_chroma, ..first };
-        match partition {
-            Partition::None => {
-                let block = self.new_block(&part, tree);
-                self.decode_block(block)?;
-            }
-            Partition::Horizontal => {
-                self.decode_partition(first, tree)?;
-                self.decode_partition(Part { row: row + rows / 2, ..last }, tree)?;
-            }
-            Partition::Vertical => {
-                self.decode_partition(first, tree)?;
-                self.decode_partition(Part { column: column + columns / 2, ..last }, tree)?;
-            }
-            Partition::Horizontal3 | Partition::Vertical3 => {
-                let is_horizontal = partition == Partition::Horizontal3;
-                let at = |down: usize, right: usize| {
-                    // In quarters of the long side, and in halves of the short one.
-                    if is_horizontal {
-                        (row + down * rows / 4, column + right * columns / 2)
-                    } else {
-                        (row + right * rows / 2, column + down * columns / 4)
-                    }
-                };
-                self.decode_partition(first, tree)?;
-                let middle_size = size.split_middle().ok_or(invalid)?;
-                // The middle parts can be small enough to share a chroma block of their own.
-                let shifts = self.layout.shifts();
-                let shares_middle = has_chroma
-                    && if is_horizontal {
-                        size == BlockSize::B8X32 && shifts.0 == 1
-                    } else {
-                        size == BlockSize::B32X8 && shifts.1 == 1
-                    };
-                let (middle_row, middle_column) = at(1, 0);
-                if shares_middle {
-                    let half =
-                        if is_horizontal { Partition::Horizontal } else { Partition::Vertical };
-                    let size = size.split(half).ok_or(invalid)?;
-                    self.partition.chroma = (middle_row, middle_column, size);
-                }
-                let middle =
-                    Part { size: middle_size, shares_chroma: shares || shares_middle, ..first };
-                self.decode_partition(
-                    Part {
-                        row: middle_row,
-                        column: middle_column,
-                        has_chroma: middle.has_chroma && !shares_middle,
-                        ..middle
-                    },
-                    tree,
-                )?;
-                let (row, column) = at(1, 1);
-                self.decode_partition(Part { row, column, ..middle }, tree)?;
-                let (row, column) = at(3, 0);
-                self.decode_partition(Part { row, column, ..last }, tree)?;
-            }
-            Partition::Horizontal4A | Partition::Horizontal4B => {
-                let large = size.split(Partition::Horizontal).ok_or(invalid)?;
-                let medium = large.split(Partition::Horizontal).ok_or(invalid)?;
-                let (second, third, middle) = match partition {
-                    Partition::Horizontal4A => (medium, large, 3),
-                    _ => (large, medium, 5),
-                };
-                let at = |eighths| row + eighths * rows / 8;
-                self.decode_partition(first, tree)?;
-                self.decode_partition(Part { row: at(1), size: second, ..first }, tree)?;
-                self.decode_partition(Part { row: at(middle), size: third, ..first }, tree)?;
-                self.decode_partition(Part { row: at(7), ..last }, tree)?;
-            }
-            Partition::Vertical4A | Partition::Vertical4B => {
-                let large = size.split(Partition::Vertical).ok_or(invalid)?;
-                let medium = large.split(Partition::Vertical).ok_or(invalid)?;
-                let (second, third, middle) = match partition {
-                    Partition::Vertical4A => (medium, large, 3),
-                    _ => (large, medium, 5),
-                };
-                let at = |eighths| column + eighths * columns / 8;
-                self.decode_partition(first, tree)?;
-                self.decode_partition(Part { column: at(1), size: second, ..first }, tree)?;
-                self.decode_partition(Part { column: at(middle), size: third, ..first }, tree)?;
-                self.decode_partition(Part { column: at(7), ..last }, tree)?;
-            }
-            Partition::Split => {
-                let part = Part { shares_chroma: false, ..last };
-                let (lower, right) = (row + rows / 2, column + columns / 2);
-                self.decode_partition(part, tree)?;
-                self.decode_partition(Part { column: right, ..part }, tree)?;
-                self.decode_partition(Part { row: lower, ..part }, tree)?;
-                self.decode_partition(Part { row: lower, column: right, ..part }, tree)?;
+        if partition == Partition::None {
+            let block = self.new_block(&part, tree);
+            self.decode_block(block)?;
+        } else {
+            for part in self.split_part(&part, partition)?.iter() {
+                self.decode_partition(*part, tree)?;
             }
         }
         if is_region {
             // All parts have one chroma block together.
-            self.partition.chroma = (row, column, size);
             self.partition.from_luma = true;
             let block = self.new_block(&Part { has_chroma: true, ..part }, Tree::Chroma);
             self.decode_block(block)?;
             self.is_intra_region = false;
         }
         Ok(())
+    }
+
+    /// Splits a part into smaller ones, in their order in the stream.
+    pub fn split_part(&self, part: &Part, partition: Partition) -> Result<Parts> {
+        use Partition::*;
+        let &Part { row, column, size, has_chroma, .. } = part;
+        let invalid = DecodeError::Invalid("a block cannot be split like that");
+        let part_size = size.split(partition).ok_or(invalid)?;
+        let (rows, columns) = (size.rows(), size.columns());
+        let is_large = |size: BlockSize| size.width() > 4 && size.height() > 4;
+        let has_middle = matches!(partition, Horizontal3 | Vertical3);
+        let (mut shares, mut chroma) = (part.shares_chroma, part.chroma);
+        if !shares && has_chroma {
+            shares = self.is_chroma_shared(partition, size);
+            chroma = (row, column, size);
+        }
+        // The first parts have no chroma if they share it with the last one.
+        let first = Part {
+            size: part_size,
+            parent: Some(size),
+            shares_chroma: shares,
+            has_chroma: has_chroma && !shares,
+            chroma,
+            can_be_intra_region: part.can_be_intra_region
+                && is_large(part_size)
+                && (!has_middle || size.split_middle().is_some_and(is_large)),
+            ..*part
+        };
+        let last = Part { has_chroma, ..first };
+        let mut parts = Parts { list: [first; 4], count: 4 };
+        match partition {
+            None | Horizontal => {
+                parts.list[1] = Part { row: row + rows / 2, ..last };
+                parts.count = 2;
+            }
+            Vertical => {
+                parts.list[1] = Part { column: column + columns / 2, ..last };
+                parts.count = 2;
+            }
+            Horizontal3 | Vertical3 => {
+                let is_horizontal = partition == Horizontal3;
+                // In quarters of the long side, and in halves of the short one.
+                let at = |down: usize, right: usize| match is_horizontal {
+                    true => (row + down * rows / 4, column + right * columns / 2),
+                    false => (row + right * rows / 2, column + down * columns / 4),
+                };
+                let middle_size = size.split_middle().ok_or(invalid)?;
+                // The middle parts can be small enough to share a chroma block of their own.
+                let shifts = self.layout.shifts();
+                let shares_middle = has_chroma
+                    && match is_horizontal {
+                        true => size == BlockSize::B8X32 && shifts.0 == 1,
+                        false => size == BlockSize::B32X8 && shifts.1 == 1,
+                    };
+                let mut middle =
+                    Part { size: middle_size, shares_chroma: shares || shares_middle, ..first };
+                if shares_middle {
+                    let half = if is_horizontal { Horizontal } else { Vertical };
+                    let (row, column) = at(1, 0);
+                    middle.chroma = (row, column, size.split(half).ok_or(invalid)?);
+                }
+                for (i, (row, column)) in [at(1, 0), at(1, 1)].into_iter().enumerate() {
+                    let has_chroma = middle.has_chroma && !(shares_middle && i == 0);
+                    parts.list[1 + i] = Part { row, column, has_chroma, ..middle };
+                }
+                let (row, column) = at(3, 0);
+                parts.list[3] = Part { row, column, ..last };
+            }
+            Horizontal4A | Horizontal4B | Vertical4A | Vertical4B => {
+                let is_horizontal = partition.is_horizontal();
+                let half = if is_horizontal { Horizontal } else { Vertical };
+                let large = size.split(half).ok_or(invalid)?;
+                let medium = large.split(half).ok_or(invalid)?;
+                let (second, third, middle) = match partition {
+                    Horizontal4A | Vertical4A => (medium, large, 3),
+                    _ => (large, medium, 5),
+                };
+                let at = |eighths: usize, part: Part| match is_horizontal {
+                    true => Part { row: row + eighths * rows / 8, ..part },
+                    false => Part { column: column + eighths * columns / 8, ..part },
+                };
+                parts.list[1] = at(1, Part { size: second, ..first });
+                parts.list[2] = at(middle, Part { size: third, ..first });
+                parts.list[3] = at(7, last);
+            }
+            Split => {
+                let part = Part { shares_chroma: false, ..last };
+                let (lower, right) = (row + rows / 2, column + columns / 2);
+                parts.list = [
+                    part,
+                    Part { column: right, ..part },
+                    Part { row: lower, ..part },
+                    Part { row: lower, column: right, ..part },
+                ];
+            }
+        }
+        Ok(parts)
     }
 
     /// Reads whether a part has no references to other frames.
@@ -246,11 +283,13 @@ impl<S: Coder> Tile<'_, S> {
         !self.symbols.flag(&mut self.cdfs.modes.region_type[context])
     }
 
-    fn new_block(&self, part: &Part, tree: Tree) -> Block {
+    /// The block that covers all of a part.
+    pub fn new_block(&self, part: &Part, tree: Tree) -> Block {
         let &Part { row, column, size, has_chroma, .. } = part;
         let mut chroma = None;
         if has_chroma && self.layout.planes() > 1 && tree != Tree::Luma {
-            let (row, column, size) = self.partition.chroma;
+            let own = (row, column, size);
+            let (row, column, size) = if part.shares_chroma { part.chroma } else { own };
             chroma = size.subsampled(self.layout.shifts()).map(|plane_size| ChromaBlock {
                 row,
                 column,
@@ -267,7 +306,7 @@ impl<S: Coder> Tile<'_, S> {
     }
 
     /// Keeps track of whether chroma has to be split like luma.
-    fn update_partition_state(&mut self, part: &Part, tree: Tree, partition: Partition) {
+    pub fn update_partition_state(&mut self, part: &Part, tree: Tree, partition: Partition) {
         use Partition::*;
         let state = &mut self.partition;
         let is_whole = part.size == BlockSize::B64X64;
@@ -278,11 +317,7 @@ impl<S: Coder> Tile<'_, S> {
                 state.chroma_follows = simple.contains(&partition);
                 state.luma = partition;
             }
-            Tree::Chroma if is_whole => {
-                let same_direction = top.is_horizontal() && partition.is_horizontal()
-                    || top.is_vertical() && partition.is_vertical();
-                state.from_luma = state.chroma_follows || partition == None || same_direction;
-            }
+            Tree::Chroma if is_whole => state.from_luma = state.allows_from_luma(partition),
             Tree::Luma if part.parent == Some(BlockSize::B64X64) => {
                 let again = matches!(top, Horizontal | Horizontal3) && partition.is_horizontal()
                     || matches!(top, Vertical | Vertical3) && partition.is_vertical();
@@ -310,25 +345,26 @@ impl<S: Coder> Tile<'_, S> {
         partition == Partition::Horizontal3 && !shares_middle && is_small(size.split_middle())
     }
 
-    fn read_partition(&mut self, part: &Part, tree: Tree, known: Partition) -> Partition {
+    /// Which partitions a part can have, by their numbers.
+    pub fn allowed_partitions(&self, part: &Part, tree: Tree) -> [bool; 10] {
+        let mut allowed = Partition::ALL.map(|partition| self.is_allowed(part, tree, partition));
+        if !allowed.contains(&true) {
+            allowed[Partition::None as usize] = true;
+        }
+        match self.implied_partition(part, tree) {
+            Some(partition) if allowed[partition as usize] => {
+                Partition::ALL.map(|other| other == partition)
+            }
+            _ => allowed,
+        }
+    }
+
+    pub fn read_partition(&mut self, part: &Part, tree: Tree, known: Partition) -> Partition {
         use Partition::*;
         let size = part.size;
-        let mut allowed = [false; 10];
-        for partition in Partition::ALL {
-            allowed[partition as usize] = self.is_allowed(part, tree, partition);
-        }
-        let mut choices = allowed.iter().filter(|&&allowed| allowed).count();
-        if choices == 0 {
-            allowed[None as usize] = true;
-            choices = 1;
-        }
-        if let Some(partition) = self.implied_partition(part, tree) {
-            if allowed[partition as usize] {
-                return partition;
-            }
-        }
+        let allowed = self.allowed_partitions(part, tree);
         let is_allowed = |partition: Partition| allowed[partition as usize];
-        if choices == 1 {
+        if allowed.iter().filter(|&&allowed| allowed).count() == 1 {
             return Partition::ALL.into_iter().find(|&p| is_allowed(p)).unwrap_or(None);
         }
 

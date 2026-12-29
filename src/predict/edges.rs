@@ -3,12 +3,15 @@
 use crate::grid::Grid;
 
 /// The place of the first sample next to the block. There is room for some before it.
-const ORIGIN: usize = 8;
+pub(super) const ORIGIN: usize = 16;
+
+/// The samples next to a block and after its corner, and room to continue after the end.
+pub(super) const LENGTH: usize = ORIGIN + 3 * 64 + 16;
 
 /// The samples along one edge of a block, from before the corner to the end. Index 0 is the
 /// sample next to the first one of the block, and -1 is the corner.
 #[derive(Clone)]
-pub(super) struct Edge([u16; ORIGIN + 2 * 64 + 16]);
+pub(super) struct Edge(pub [u16; LENGTH]);
 
 impl Edge {
     #[inline(always)]
@@ -30,35 +33,43 @@ impl Edge {
         &self.0[ORIGIN..]
     }
 
-    /// Some samples in a row, starting at an index.
-    #[inline(always)]
-    pub fn window<const N: usize>(&self, index: isize) -> [u16; N] {
-        let start = (ORIGIN as isize + index) as usize;
-        let mut window = [0; N];
-        window.copy_from_slice(&self.0[start..start + N]);
-        window
+    /// Copies samples from another edge, up to `length` after the corner.
+    #[inline]
+    pub fn copy_from(&mut self, other: &Edge, length: usize) {
+        self.0[..ORIGIN].copy_from_slice(&other.0[..ORIGIN]);
+        self.0[ORIGIN..][..length].copy_from_slice(&other.0[ORIGIN..][..length]);
+    }
+
+    /// Repeats the first and the last sample, because filters need more of them: one before the
+    /// first one, and after the last one enough for a row that starts there.
+    #[inline]
+    pub fn extend(&mut self, first: isize, last: isize, length: usize) {
+        self.set(first - 1, self.get(first));
+        let end = (ORIGIN as isize + last) as usize;
+        let value = self.0[end];
+        self.0[end + 1..][..length + 3].fill(value);
     }
 
     /// Smooths the first samples after the corner. `count` includes the corner.
     pub fn smooth(&mut self, count: usize, strength: usize) {
-        const KERNELS: [[u32; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
+        // From the outside to the middle. They are symmetrical.
+        const KERNELS: [[u16; 3]; 3] = [[0, 4, 8], [0, 5, 6], [2, 4, 4]];
         let Some(kernel) = strength.checked_sub(1).map(|i| KERNELS[i]) else { return };
-        let old = self.0;
-        let old = &old[ORIGIN - 1..][..count];
-        for i in 1..count {
-            let taps = kernel.iter().enumerate();
-            let sum: u32 = taps
-                .map(|(j, factor)| {
-                    factor * u32::from(old[(i + j).saturating_sub(2).min(count - 1)])
-                })
-                .sum();
-            self.0[ORIGIN - 1 + i] = ((sum + 8) >> 4) as u16;
+        // The first and the last sample continue.
+        let mut old = [0; LENGTH];
+        old[2..2 + count].copy_from_slice(&self.0[ORIGIN - 1..][..count]);
+        (old[0], old[1]) = (old[2], old[2]);
+        (old[2 + count], old[3 + count]) = (old[1 + count], old[1 + count]);
+        let output = &mut self.0[ORIGIN..][..count - 1];
+        for (sample, old) in output.iter_mut().zip(old[1..].windows(5)) {
+            let sum = kernel[0] * (old[0] + old[4]) + kernel[1] * (old[1] + old[3]);
+            *sample = (sum + kernel[2] * old[2] + 8) >> 4;
         }
     }
 }
 
 /// Where the samples of the edges come from.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Around {
     pub x: usize,
     pub y: usize,
@@ -82,13 +93,20 @@ pub(super) struct Edges {
     pub left: Edge,
 }
 
+impl Default for Edges {
+    fn default() -> Self {
+        Edges { above: Edge([0; LENGTH]), left: Edge([0; LENGTH]) }
+    }
+}
+
 impl Edges {
     /// Collects the samples. Each edge has `length` of them.
-    pub fn new(plane: &Grid<u16>, around: &Around, length: usize, bit_depth: u8) -> Self {
+    pub fn collect(&mut self, plane: &Grid<u16>, around: &Around, length: usize, bit_depth: u8) {
         let &Around { x, y, width, height, has_above, has_left, line, line_above, .. } = around;
         let middle = 1u16 << (bit_depth - 1);
-        let mut above = Edge([middle - 1; ORIGIN + 2 * 64 + 16]);
-        let mut left = Edge([middle + 1; ORIGIN + 2 * 64 + 16]);
+        let Edges { above, left } = self;
+        above.0[..ORIGIN].fill(middle - 1);
+        left.0[..ORIGIN].fill(middle + 1);
         let end = ORIGIN + length;
         if has_above {
             let row = y - 1 - line_above;
@@ -96,8 +114,9 @@ impl Edges {
             let count = length.min(last + 1 - x);
             above.0[ORIGIN..][..count].copy_from_slice(plane.row(row, x..x + count));
             above.0[ORIGIN + count..end].fill(plane[(row, last)]);
-        } else if has_left {
-            above.0[ORIGIN..end].fill(plane[(y, x - 1 - line)]);
+        } else {
+            let value = if has_left { plane[(y, x - 1 - line)] } else { middle - 1 };
+            above.0[ORIGIN..end].fill(value);
         }
         if has_left {
             let last = (y + height + around.bottom_left).min(around.plane_size.1) - 1;
@@ -106,8 +125,9 @@ impl Edges {
             let samples = plane.tail(y, column).iter().step_by(plane.stride());
             left.0[ORIGIN..][..count].iter_mut().zip(samples).for_each(|(to, &from)| *to = from);
             left.0[ORIGIN + count..end].fill(plane[(last, column)]);
-        } else if has_above {
-            left.0[ORIGIN..end].fill(plane[(y - 1 - line_above, x)]);
+        } else {
+            let value = if has_above { plane[(y - 1 - line_above, x)] } else { middle + 1 };
+            left.0[ORIGIN..end].fill(value);
         }
         for i in 1..=1 + line {
             let (corner_above, corner_left) = match (has_above, has_left) {
@@ -122,15 +142,12 @@ impl Edges {
             above.set(-(i as isize), corner_above);
             left.set(-(i as isize), corner_left);
         }
-        Edges { above, left }
     }
 
-    /// Smooths the corner.
-    pub fn smooth_corner(&mut self) {
+    /// The corner after smoothing.
+    pub fn smooth_corner(&self) -> u16 {
         let around = [self.left.get(0), self.above.corner(), self.above.get(0)];
         let [left, corner, above] = around.map(u32::from);
-        let value = ((left * 5 + corner * 6 + above * 5 + 8) >> 4) as u16;
-        self.above.set(-1, value);
-        self.left.set(-1, value);
+        ((left * 5 + corner * 6 + above * 5 + 8) >> 4) as u16
     }
 }

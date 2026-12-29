@@ -36,13 +36,24 @@ impl Strength {
     }
 }
 
-pub(super) fn filter(context: &Context, planes: &mut [Grid<u16>]) {
+pub(crate) fn filter(context: &Context, planes: &mut [Grid<u16>]) {
     let changes = &context.header.filters.deblocking;
     for (plane, samples) in planes.iter_mut().enumerate() {
-        for (i, edges) in [Edges::Vertical, Edges::Horizontal].into_iter().enumerate() {
-            if let Some(change) = changes[if plane == 0 { i } else { plane + 1 }] {
-                filter_plane(context, samples, plane, edges, &strengths(context, plane, change));
-            }
+        let changes = if plane == 0 { [changes[0], changes[1]] } else { [changes[plane + 1]; 2] };
+        filter_plane(context, samples, plane, changes);
+    }
+}
+
+/// Filters a plane, with a change of the strength for vertical and one for horizontal edges.
+pub(crate) fn filter_plane(
+    context: &Context,
+    samples: &mut Grid<u16>,
+    plane: usize,
+    changes: [Option<i32>; 2],
+) {
+    for (edges, change) in [Edges::Vertical, Edges::Horizontal].into_iter().zip(changes) {
+        if let Some(change) = change {
+            filter_edges(context, samples, plane, edges, &strengths(context, plane, change));
         }
     }
 }
@@ -82,7 +93,7 @@ fn length_with_part(length: u8, inner: u8, is_transform_edge: bool) -> u8 {
     }
 }
 
-fn filter_plane(
+fn filter_edges(
     context: &Context,
     samples: &mut Grid<u16>,
     plane: usize,

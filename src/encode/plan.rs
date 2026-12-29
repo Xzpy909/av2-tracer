@@ -3,7 +3,9 @@
 use super::symbol::SymbolEncoder;
 use crate::block::{Mode, Partition, TxSize, TxType};
 use crate::symbol::Symbols;
-use crate::tile::{Accumulate, Block, ChromaFromLuma, Coder, Coefficients, Part, Tile, Tree};
+use crate::tile::{
+    Accumulate, Block, ChromaFromLuma, Coder, Coefficients, FilterChoices, Part, Tile, Tree,
+};
 
 /// The choices for a tile, in the order of the stream.
 #[derive(Default)]
@@ -80,6 +82,15 @@ pub(super) struct TransformPlan {
     values: u16,
 }
 
+/// A place in a plan: how many entries of each kind come before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PlanPosition {
+    partitions: usize,
+    modes: usize,
+    transforms: usize,
+    values: usize,
+}
+
 impl Plan {
     /// Remembers the coefficients of a transform.
     pub fn add(&mut self, coefficients: &Coefficients, rotation: usize, size: TxSize) {
@@ -98,31 +109,115 @@ impl Plan {
             values: (self.values.len() - first) as u16,
         });
     }
+
+    /// The end of the plan.
+    pub fn position(&self) -> PlanPosition {
+        PlanPosition {
+            partitions: self.partitions.len(),
+            modes: self.modes.len(),
+            transforms: self.transforms.len(),
+            values: self.values.len(),
+        }
+    }
+
+    /// Forgets everything after a position.
+    pub fn truncate(&mut self, end: &PlanPosition) {
+        self.partitions.truncate(end.partitions);
+        self.modes.truncate(end.modes);
+        self.transforms.truncate(end.transforms);
+        self.values.truncate(end.values);
+    }
+
+    /// Takes everything after a position from another plan, and nothing else.
+    pub fn copy_from(&mut self, other: &Plan, start: &PlanPosition) {
+        self.truncate(&PlanPosition::default());
+        self.partitions.extend_from_slice(&other.partitions[start.partitions..]);
+        self.modes.extend_from_slice(&other.modes[start.modes..]);
+        self.transforms.extend_from_slice(&other.transforms[start.transforms..]);
+        self.values.extend_from_slice(&other.values[start.values..]);
+    }
+
+    /// Adds another plan at the end.
+    pub fn append(&mut self, other: &Plan) {
+        self.partitions.extend_from_slice(&other.partitions);
+        self.modes.extend_from_slice(&other.modes);
+        self.transforms.extend_from_slice(&other.transforms);
+        self.values.extend_from_slice(&other.values);
+    }
+}
+
+/// Goes through a plan again.
+#[derive(Default)]
+pub(super) struct PlanReader {
+    next: PlanPosition,
+    /// How the color planes of the last transform are mixed.
+    pub rotation: usize,
+}
+
+impl PlanReader {
+    pub fn partition(&mut self, plan: &Plan) -> Partition {
+        self.next.partitions += 1;
+        plan.partitions[self.next.partitions - 1]
+    }
+
+    pub fn modes(&mut self, plan: &Plan) -> Modes {
+        self.next.modes += 1;
+        plan.modes[self.next.modes - 1]
+    }
+
+    /// Sets the coefficients of a transform in one or two planes.
+    pub fn transforms(
+        &mut self,
+        plan: &Plan,
+        planes: &[usize],
+        size: TxSize,
+        output: &mut [Coefficients; 3],
+    ) {
+        let area = size.coded().width() * size.coded().height();
+        for (i, &plane) in planes.iter().enumerate() {
+            let transform = plan.transforms[self.next.transforms];
+            self.next.transforms += 1;
+            if i == 0 {
+                self.rotation = transform.rotation.into();
+            }
+            let coefficients = &mut output[plane];
+            coefficients.count = transform.count.into();
+            coefficients.kind = transform.kind;
+            coefficients.secondary =
+                transform.secondary.map(|(set, number)| (set.into(), number.into()));
+            if transform.count > 0 {
+                coefficients.values[..area].fill(0);
+                let values = &plan.values[self.next.values..][..transform.values.into()];
+                for &(position, value) in values {
+                    coefficients.values[usize::from(position)] = value;
+                }
+                self.next.values += values.len();
+            }
+        }
+    }
+
+    /// Whether this is the end of the plan.
+    pub fn is_finished(&self, plan: &Plan) -> bool {
+        self.next == plan.position()
+    }
 }
 
 /// Goes through a tile and writes what was planned for it.
 pub(super) struct Writer<'a> {
     pub encoder: SymbolEncoder,
-    partitions: std::slice::Iter<'a, Partition>,
-    modes: std::slice::Iter<'a, Modes>,
-    transforms: std::slice::Iter<'a, TransformPlan>,
-    values: &'a [(u16, i32)],
+    plan: &'a Plan,
+    reader: PlanReader,
+    filters: &'a FilterChoices,
 }
 
 impl<'a> Writer<'a> {
-    pub fn new(plan: &'a Plan) -> Self {
-        Writer {
-            encoder: SymbolEncoder::new(),
-            partitions: plan.partitions.iter(),
-            modes: plan.modes.iter(),
-            transforms: plan.transforms.iter(),
-            values: &plan.values,
-        }
+    pub fn new(plan: &'a Plan, filters: &'a FilterChoices) -> Self {
+        Writer { encoder: SymbolEncoder::new(), plan, reader: PlanReader::default(), filters }
     }
 
     /// Whether everything was written.
     pub fn is_finished(&self) -> bool {
-        self.partitions.len() + self.modes.len() + self.transforms.len() + self.values.len() == 0
+        self.reader.is_finished(self.plan)
     }
 }
 
@@ -143,11 +238,11 @@ impl Coder for Writer<'_> {
     const HAS_SAMPLES: bool = false;
 
     fn partition(tile: &mut Tile<Self>, _: &Part, _: Tree) -> Partition {
-        *tile.symbols.partitions.next().expect("there is a plan for each part")
+        tile.symbols.reader.partition(tile.symbols.plan)
     }
 
     fn set_modes(tile: &mut Tile<Self>, block: &mut Block) {
-        tile.symbols.modes.next().expect("there is a plan for each block").apply(block);
+        tile.symbols.reader.modes(tile.symbols.plan).apply(block);
     }
 
     fn set_coefficients(
@@ -157,26 +252,12 @@ impl Coder for Writer<'_> {
         _: (usize, usize),
         size: TxSize,
     ) {
-        let area = size.coded().width() * size.coded().height();
-        for (i, &plane) in planes.iter().enumerate() {
-            let transform = tile.symbols.transforms.next();
-            let transform = transform.expect("there is a plan for each transform");
-            let coefficients = &mut tile.coefficients[plane];
-            coefficients.count = transform.count.into();
-            coefficients.kind = transform.kind;
-            coefficients.secondary =
-                transform.secondary.map(|(set, number)| (set.into(), number.into()));
-            if i == 0 {
-                tile.chroma_rotation = transform.rotation.into();
-            }
-            if transform.count > 0 {
-                coefficients.values[..area].fill(0);
-                let (values, others) = tile.symbols.values.split_at(transform.values.into());
-                for &(position, value) in values {
-                    coefficients.values[usize::from(position)] = value;
-                }
-                tile.symbols.values = others;
-            }
-        }
+        let writer = &mut tile.symbols;
+        writer.reader.transforms(writer.plan, planes, size, &mut tile.coefficients);
+        tile.chroma_rotation = writer.reader.rotation;
+    }
+
+    fn chosen_filters(&self) -> Option<&FilterChoices> {
+        Some(self.filters)
     }
 }

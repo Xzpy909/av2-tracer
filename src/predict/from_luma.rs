@@ -32,6 +32,39 @@ pub(crate) struct LumaReference<'a> {
 }
 
 impl LumaReference<'_> {
+    /// Finds eight times the luma samples at the places of the chroma samples in a row of a block.
+    pub fn reduce_row(&self, around: &Around, row: usize, output: &mut [i16; STRIDE]) {
+        let &Around { x, y, width, .. } = around;
+        let output = &mut output[..width];
+        match (self.filter, self.shifts) {
+            // These are common, and do not need samples of other blocks.
+            (_, (0, 0)) => {
+                let samples = self.plane.row(y + row, x..x + width);
+                for (output, &sample) in output.iter_mut().zip(samples) {
+                    *output = 8 * sample as i16;
+                }
+            }
+            (0, (1, 1)) => {
+                let columns = 2 * x..2 * (x + width);
+                let above = self.plane.row(2 * (y + row), columns.clone()).chunks_exact(2);
+                let below = self.plane.row(2 * (y + row) + 1, columns).chunks_exact(2);
+                for ((output, a), b) in output.iter_mut().zip(above).zip(below) {
+                    *output = (2 * (a[0] + a[1] + b[0] + b[1])) as i16;
+                }
+            }
+            (_, (shift_x, shift_y)) => {
+                let is_first = |place: usize, start: usize, shift: usize| {
+                    place == start || place % (PIPELINE_SIZE >> shift) == 0
+                };
+                let clamp_y = is_first(y + row, y, shift_y);
+                for (i, output) in output.iter_mut().enumerate() {
+                    let clamp_x = is_first(x + i, x, shift_x);
+                    *output = self.sample(x + i, y + row, clamp_x, clamp_y) as i16;
+                }
+            }
+        }
+    }
+
     /// Eight times the luma sample at a chroma position. Clamping leaves out the luma samples to
     /// the left or above.
     #[inline]
@@ -130,17 +163,16 @@ fn scale(
         .unwrap_or_else(|| derive_factor(plane, around, &above[..width], &left[..height], middle));
 
     let max = (1 << bit_depth) - 1;
-    let (mask_x, mask_y) =
-        ((PIPELINE_SIZE >> luma.shifts.0) - 1, (PIPELINE_SIZE >> luma.shifts.1) - 1);
+    let (average, factor) = (average as i16, factor as i16);
+    let mut reduced = [0; STRIDE];
     for i in 0..height {
-        let clamp_y = i == 0 || (y + i) & mask_y == 0;
+        luma.reduce_row(around, i, &mut reduced);
         let row = plane.row_mut(y + i, x..x + width);
-        for (j, sample) in row.iter_mut().enumerate() {
-            let clamp_x = j == 0 || (x + j) & mask_x == 0;
-            let product = factor * (luma.sample(x + j, y + i, clamp_x, clamp_y) - average);
-            let change = (product.abs() + (1 << 10)) >> 11;
-            let change = if product < 0 { -change } else { change };
-            *sample = (i32::from(*sample) + change).clamp(0, max) as u16;
+        for (sample, &luma) in row.iter_mut().zip(&reduced) {
+            let product = i32::from(factor) * i32::from(luma - average);
+            // This rounds numbers below zero like those above.
+            let change = (product + (1 << 10) + (product >> 31)) >> 11;
+            *sample = (*sample as i16 + change as i16).clamp(0, max) as u16;
         }
     }
 }
@@ -222,14 +254,15 @@ pub(super) fn divide_signed(value: i64, by: i64) -> i32 {
     }
 }
 
-/// The largest part of the planes that a filter looks at, in chroma samples.
-const FILTER_STRIDE: usize = 128;
+/// The most columns and rows of luma samples that a filter looks at.
+const FILTER_LIMIT: usize = 128;
 
 /// Three factors for each luma sample, its square and a constant.
 struct Filter {
     factors: [i64; 3],
     /// Luma samples, with up to two rows above the block and two columns to its left.
     luma: Vec<u16>,
+    stride: usize,
     neighbor: usize,
     bit_depth: u8,
 }
@@ -256,21 +289,25 @@ impl Filter {
         // The size of everything, in luma samples.
         let right = luma.end.0.min(right << shift_x);
         let bottom = luma.end.1.min(bottom << shift_y);
-        let columns = ((left << shift_x) + right - (x << shift_x)).min(FILTER_STRIDE);
-        let rows = ((above << shift_y) + bottom - (y << shift_y)).min(FILTER_STRIDE);
+        let columns = ((left << shift_x) + right - (x << shift_x)).min(FILTER_LIMIT);
+        let rows = ((above << shift_y) + bottom - (y << shift_y)).min(FILTER_LIMIT);
+        let (known_columns, known_rows) =
+            ((columns + shift_x) >> shift_x, (rows + shift_y) >> shift_y);
 
+        let stride = known_columns.max(left + width);
         let mut filter = Filter {
             factors: [0, 0, 1 << FILTER_BITS],
-            luma: vec![0; FILTER_STRIDE * FILTER_STRIDE],
+            luma: vec![0; stride * known_rows.max(above + height)],
+            stride,
             neighbor,
             bit_depth,
         };
-        for i in 0..(rows + shift_y) >> shift_y {
-            for j in 0..(columns + shift_x) >> shift_x {
+        for i in 0..known_rows {
+            for j in 0..known_columns {
                 let is_known = (i < above || j < left + width) && (i < above + height || j < left);
                 if is_known {
                     let sample = luma.sample(x + j - left, y + i - above, j == 0, i == 0);
-                    filter.luma[i * FILTER_STRIDE + j] = (sample >> 3) as u16;
+                    filter.luma[i * stride + j] = (sample >> 3) as u16;
                 }
             }
         }
@@ -312,7 +349,7 @@ impl Filter {
     /// The numbers that are multiplied with the factors.
     #[inline]
     fn inputs(&self, row: usize, column: usize) -> [i64; 3] {
-        let get = |row, column| i64::from(self.luma[row * FILTER_STRIDE + column]);
+        let get = |row, column| i64::from(self.luma[row * self.stride + column]);
         let sample = get(row, column);
         let first = match self.neighbor {
             0 => sample,
