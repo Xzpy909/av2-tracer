@@ -5,11 +5,11 @@ use super::Context;
 use crate::grid::Grid;
 
 /// Where the two neighbors are, as a row and a column. The other one is on the opposite side.
-const NEIGHBORS: [(isize, isize); 7] =
+pub(crate) const NEIGHBORS: [(isize, isize); 7] =
     [(-1, 0), (0, -1), (-1, -1), (-1, 1), (-1, -2), (1, -2), (0, 2)];
 
 /// `luma` are the samples before CDEF.
-pub(super) fn filter(context: &Context, luma: &Grid<u16>, planes: &mut [Grid<u16>]) {
+pub(crate) fn filter(context: &Context, luma: &Grid<u16>, planes: &mut [Grid<u16>]) {
     let filters = &context.header.filters;
     let unit_log2 = filters.offset_unit_log2;
     let max = (1 << context.bit_depth) - 1;
@@ -18,15 +18,6 @@ pub(super) fn filter(context: &Context, luma: &Grid<u16>, planes: &mut [Grid<u16
         let choices = &context.decoded.filters.offsets[plane];
         let (shift_x, shift_y) = context.shifts(plane);
         let band_shift = u32::from(context.bit_depth) - offsets.bands_log2;
-        let kind = |difference: i32| {
-            if difference < -offsets.threshold {
-                0
-            } else if difference > offsets.threshold && !offsets.darker_only {
-                2
-            } else {
-                1
-            }
-        };
         let (down, right) = NEIGHBORS[offsets.direction];
         for region in &context.regions {
             for y in region.y.clone().step_by(1 << shift_y) {
@@ -47,16 +38,11 @@ pub(super) fn filter(context: &Context, luma: &Grid<u16>, planes: &mut [Grid<u16
                     for (i, sample) in samples.iter_mut().enumerate() {
                         let x = x + (i << shift_x) - region.x.start;
                         let value = i32::from(middle[x]);
-                        let band = &offsets.offsets[(value >> band_shift) as usize];
-                        let offset = if offsets.band_only {
-                            band[0][0]
-                        } else {
-                            let last = middle.len() - 1;
-                            let at = |right: isize| x.saturating_add_signed(right).min(last);
-                            let first = i32::from(first[at(right)]);
-                            let second = i32::from(second[at(-right)]);
-                            band[kind(first - value)][kind(second - value)]
-                        };
+                        let last = middle.len() - 1;
+                        let at = |right: isize| x.saturating_add_signed(right).min(last);
+                        let neighbors = [first[at(right)], second[at(-right)]];
+                        let differences = neighbors.map(|sample| i32::from(sample) - value);
+                        let offset = offsets.offset((value >> band_shift) as usize, differences);
                         *sample = (i32::from(*sample) + i32::from(offset)).clamp(0, max) as u16;
                     }
                 }

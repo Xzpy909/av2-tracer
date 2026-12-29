@@ -1,12 +1,12 @@
 //! The filters that run on a whole frame after its tiles are decoded.
 
-mod cdef;
-mod deblocking;
-mod guided;
-mod offset;
-mod restoration;
-mod stripe;
-mod wiener;
+pub(crate) mod cdef;
+pub(crate) mod deblocking;
+pub(crate) mod guided;
+pub(crate) mod offset;
+pub(crate) mod restoration;
+pub(crate) mod stripe;
+pub(crate) mod wiener;
 
 use crate::grid::Grid;
 use crate::header::{FrameHeader, InterHeader, SequenceHeader};
@@ -15,30 +15,43 @@ use std::ops::Range;
 
 /// A part of a plane or frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Area {
-    x: Range<usize>,
-    y: Range<usize>,
+pub(crate) struct Area {
+    pub x: Range<usize>,
+    pub y: Range<usize>,
 }
 
 impl Area {
     /// The same part in a plane with fewer samples.
-    fn shifted(&self, (x, y): (usize, usize)) -> Self {
+    pub fn shifted(&self, (x, y): (usize, usize)) -> Self {
         Area { x: self.x.start >> x..self.x.end >> x, y: self.y.start >> y..self.y.end >> y }
     }
 }
 
 /// What the filters need to know about a frame.
-struct Context<'a> {
-    sequence: &'a SequenceHeader,
-    header: &'a FrameHeader,
-    decoded: &'a Decoded,
-    bit_depth: u8,
+pub(crate) struct Context<'a> {
+    pub sequence: &'a SequenceHeader,
+    pub header: &'a FrameHeader,
+    pub decoded: &'a Decoded,
+    pub bit_depth: u8,
     /// The areas whose filters only use their own samples: the tiles, or the whole frame.
-    regions: Vec<Area>,
+    pub regions: Vec<Area>,
 }
 
-impl Context<'_> {
-    fn shifts(&self, plane: usize) -> (usize, usize) {
+impl<'a> Context<'a> {
+    pub fn new(
+        sequence: &'a SequenceHeader,
+        header: &'a FrameHeader,
+        decoded: &'a Decoded,
+    ) -> Self {
+        let regions = if sequence.filters.across_tiles {
+            vec![Area { x: 0..4 * header.size.columns, y: 0..4 * header.size.rows }]
+        } else {
+            tiles(header)
+        };
+        Context { sequence, header, decoded, bit_depth: sequence.info.bit_depth, regions }
+    }
+
+    pub fn shifts(&self, plane: usize) -> (usize, usize) {
         if plane > 0 {
             self.sequence.info.layout.shifts()
         } else {
@@ -57,7 +70,7 @@ impl Context<'_> {
 }
 
 /// All tiles, in samples of the first plane.
-fn tiles(header: &FrameHeader) -> Vec<Area> {
+pub(crate) fn tiles(header: &FrameHeader) -> Vec<Area> {
     let starts = &header.tiles;
     let samples = |ends: &[usize]| 4 * ends[0]..4 * ends[1];
     starts
@@ -74,13 +87,7 @@ fn tiles(header: &FrameHeader) -> Vec<Area> {
 pub(crate) fn filter_frame(sequence: &SequenceHeader, header: &FrameHeader, decoded: &mut Decoded) {
     let filters = &header.filters;
     let mut planes = std::mem::take(&mut decoded.planes);
-    let regions = if sequence.filters.across_tiles {
-        vec![Area { x: 0..4 * header.size.columns, y: 0..4 * header.size.rows }]
-    } else {
-        tiles(header)
-    };
-    let bit_depth = sequence.info.bit_depth;
-    let context = Context { sequence, header, decoded, bit_depth, regions };
+    let context = Context::new(sequence, header, decoded);
     if header.inter.as_ref().is_some_and(InterHeader::is_interpolated) {
         if header.deblocks_interpolation {
             deblocking::filter_interpolated(&context, &mut planes);

@@ -8,11 +8,11 @@ use crate::tables::filters::CLASSES;
 use crate::transform::{quantizer_step, round_shift, round_shift_even};
 
 /// The number of bits after the point in coefficients.
-const PRECISION: u32 = 7;
+pub(crate) const PRECISION: u32 = 7;
 
 /// Which samples the coefficients are for, as rows and columns. Each one is for the sample on the
 /// opposite side too.
-const LUMA_PLACES: [(isize, isize); 16] = [
+pub(crate) const LUMA_PLACES: [(isize, isize); 16] = [
     (1, 0),
     (0, 1),
     (2, 0),
@@ -30,13 +30,14 @@ const LUMA_PLACES: [(isize, isize); 16] = [
     (3, 3),
     (3, -3),
 ];
-const CHROMA_PLACES: [(isize, isize); 6] = [(1, 0), (0, 1), (1, 1), (-1, 1), (2, 0), (0, 2)];
+pub(crate) const CHROMA_PLACES: [(isize, isize); 6] =
+    [(1, 0), (0, 1), (1, 1), (-1, 1), (2, 0), (0, 2)];
 
 /// The number of blocks of four samples in a part of 64 samples.
-pub(super) const BLOCKS: usize = 16;
+pub(crate) const BLOCKS: usize = 16;
 
 /// A filter that is ready to use.
-pub(super) struct Kernel {
+pub(crate) struct Kernel {
     /// Pairs of neighbors and the coefficient for both.
     pairs: Vec<((isize, isize), i32)>,
     /// The coefficient of the sample itself.
@@ -115,7 +116,7 @@ impl Kernel {
 }
 
 /// Puts blocks of 4x4 samples into classes by how much they change in some directions.
-pub(super) struct Classifier {
+pub(crate) struct Classifier {
     /// What to add to the features, by the number of samples whose transform is empty.
     changes: [[i32; 4]; WINDOW * WINDOW + 1],
     bit_depth: u8,

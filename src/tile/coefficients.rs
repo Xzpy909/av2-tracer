@@ -95,7 +95,8 @@ fn diagonal_scan(width: usize, height: usize) -> Vec<u16> {
 
 /// The state that chooses one of two quantizers for each coefficient, by the last state and the
 /// parity of the coefficient.
-const NEXT_STATE: [[u8; 2]; 8] = [[0, 4], [4, 0], [1, 5], [5, 1], [6, 2], [2, 6], [7, 3], [3, 7]];
+pub(crate) const NEXT_STATE: [[u8; 2]; 8] =
+    [[0, 4], [4, 0], [1, 5], [5, 1], [6, 2], [2, 6], [7, 3], [3, 7]];
 
 /// Bits that follow large levels adapt to the last ones.
 struct LargeLevels {
@@ -118,47 +119,15 @@ impl<S: Coder> Tile<'_, S> {
         }
         let is_copy = block.info.has_motion();
         let is_skip_coded = block.info.skip_coding && block.tree != Tree::Chroma;
-        let (shift_x, shift_y) = self.shifts(plane);
-        // Contexts ignore what is outside the frame.
-        let visible_columns = size.columns().min((self.header.size.columns >> shift_x) - x);
-        let visible_rows = size.rows().min((self.header.size.rows >> shift_y) - y);
-        let collect = |values: &[u8]| values.iter().fold(0, |all, value| all | value);
-        let above_levels = collect(&self.above.levels[plane][x..][..visible_columns]);
-        let left_levels = collect(&self.left.levels[plane][y..][..visible_rows]);
-        let above_signs = &self.above.dc_signs[plane][x..][..visible_columns];
-        let left_signs = &self.left.dc_signs[plane][y..][..visible_rows];
-        let size_context = (size.inner_square() + size.outer_square() + 1) >> 1;
-
+        let contexts = self.contexts(block, plane, (x, y), size);
+        let ZeroContext { kind, size: size_context, context } = contexts.all_zero;
         let known = self.coefficients[plane].count;
         let cdfs = &mut self.cdfs.coeffs;
-        let all_zero = if plane == 0 {
-            let block_size = (block.size.width(), block.size.height());
-            let context = if is_skip_coded && self.sequence.transform.skip_coding {
-                9
-            } else if block_size == (size.width(), size.height()) {
-                0
-            } else {
-                usize::from(above_levels.min(4) + left_levels.min(4) + 3) >> 1
-            };
-            let kind = usize::from(is_skip_coded || is_copy);
-            self.symbols.code_flag(&mut cdfs.txb_skip[kind][size_context][context], known == 0)
-        } else {
-            let mut context = usize::from(above_levels | collect(above_signs) != 0)
-                + usize::from(left_levels | collect(left_signs) != 0);
-            if plane == 1 {
-                let kind = usize::from(is_skip_coded || is_copy);
-                let cdf = &mut cdfs.txb_skip[kind][size_context][context + 6];
-                self.symbols.code_flag(cdf, known == 0)
-            } else {
-                let area = 1 << (size.width_log2() + size.height_log2());
-                let is_split = block
-                    .chroma
-                    .is_some_and(|c| c.plane_size.width() * c.plane_size.height() > area);
-                context += 3 * usize::from(is_split);
-                context += 6 * usize::from(self.coefficients[1].count != 0);
-                self.symbols.code_flag(&mut cdfs.v_txb_skip[context], known == 0)
-            }
+        let cdf = match plane {
+            2 => &mut cdfs.v_txb_skip[context],
+            _ => &mut cdfs.txb_skip[kind][size_context][context],
         };
+        let all_zero = self.symbols.code_flag(cdf, known == 0);
 
         let mut level_sum = 0;
         let mut dc_sign = 0;
@@ -168,16 +137,6 @@ impl<S: Coder> Tile<'_, S> {
                 self.chroma_rotation = 0;
             }
         } else {
-            let signs = above_signs.iter().chain(left_signs).fold(0, |sum, &sign| match sign {
-                1 => sum - 1,
-                2 => sum + 1,
-                _ => sum,
-            });
-            let dc_context = match signs {
-                ..=-1 => 1,
-                0 => 0,
-                _ => 2,
-            };
             let kind = if plane > 0 { 2 } else { usize::from(is_copy) };
             let count = self.read_count(kind, size, known);
             let mut coefficients = std::mem::take(&mut self.coefficients[plane]);
@@ -201,6 +160,7 @@ impl<S: Coder> Tile<'_, S> {
                 coefficients.values[..area].fill(0);
             }
             self.levels.levels[..(coded.height() + 5) * STRIDE].fill(0);
+            let dc_context = contexts.dc_sign;
             let reader = Reader { coded, plane, size_context, dc_context };
             let is_identity = coefficients.kind == TxType::Identity;
             (level_sum, dc_sign) = if is_identity
@@ -223,6 +183,66 @@ impl<S: Coder> Tile<'_, S> {
         self.above.dc_signs[plane][x..][..size.columns()].fill(dc_sign);
         self.left.levels[plane][y..][..size.rows()].fill(level_sum);
         self.left.dc_signs[plane][y..][..size.rows()].fill(dc_sign);
+    }
+
+    /// Finds the contexts for a transform from those around it.
+    pub fn contexts(
+        &self,
+        block: &Block,
+        plane: usize,
+        (x, y): (usize, usize),
+        size: TxSize,
+    ) -> Contexts {
+        let is_skip_coded = block.info.skip_coding && block.tree != Tree::Chroma;
+        let (shift_x, shift_y) = self.shifts(plane);
+        // Contexts ignore what is outside the frame.
+        let visible_columns = size.columns().min((self.header.size.columns >> shift_x) - x);
+        let visible_rows = size.rows().min((self.header.size.rows >> shift_y) - y);
+        let collect = |values: &[u8]| values.iter().fold(0, |all, value| all | value);
+        let above_levels = collect(&self.above.levels[plane][x..][..visible_columns]);
+        let left_levels = collect(&self.left.levels[plane][y..][..visible_rows]);
+        let above_signs = &self.above.dc_signs[plane][x..][..visible_columns];
+        let left_signs = &self.left.dc_signs[plane][y..][..visible_rows];
+        let context = if plane == 0 {
+            let block_size = (block.size.width(), block.size.height());
+            if is_skip_coded && self.sequence.transform.skip_coding {
+                9
+            } else if block_size == (size.width(), size.height()) {
+                0
+            } else {
+                usize::from(above_levels.min(4) + left_levels.min(4) + 3) >> 1
+            }
+        } else {
+            let context = usize::from(above_levels | collect(above_signs) != 0)
+                + usize::from(left_levels | collect(left_signs) != 0);
+            if plane == 1 {
+                context + 6
+            } else {
+                let area = 1 << (size.width_log2() + size.height_log2());
+                let is_split = block
+                    .chroma
+                    .is_some_and(|c| c.plane_size.width() * c.plane_size.height() > area);
+                context
+                    + 3 * usize::from(is_split)
+                    + 6 * usize::from(self.coefficients[1].count != 0)
+            }
+        };
+        let all_zero = ZeroContext {
+            kind: usize::from(is_skip_coded || block.info.has_motion()),
+            size: (size.inner_square() + size.outer_square() + 1) >> 1,
+            context,
+        };
+        let signs = above_signs.iter().chain(left_signs).fold(0, |sum, &sign| match sign {
+            1 => sum - 1,
+            2 => sum + 1,
+            _ => sum,
+        });
+        let dc_sign = match signs {
+            ..=-1 => 1,
+            0 => 0,
+            _ => 2,
+        };
+        Contexts { all_zero, dc_sign }
     }
 
     /// Goes on without coefficients for a transform.
@@ -386,6 +406,14 @@ impl<S: Coder> Tile<'_, S> {
                 false => value >> usize::from(is_hidden),
             }
         };
+        // What the symbols say about a level. The next state needs to know whether it is even.
+        let symbols_of = |level: usize, is_low: bool| {
+            let max = if is_low { BASE_LEVELS_LOW } else { BASE_LEVELS } + LEVEL_RANGE;
+            match has_states && level > max {
+                true => max + (level - max) % 2,
+                false => level,
+            }
+        };
 
         let mut state = 0;
         let mut parity = 0;
@@ -396,7 +424,7 @@ impl<S: Coder> Tile<'_, S> {
             let is_low = is_low_frequency(row, column, class, plane);
             let is_hidden = i == 0 && hides_parity && nonzero >= HIDING_THRESHOLD;
             let coefficient = Coefficient { row, column, class, is_low, is_hidden };
-            let known = level_of(values[position], state, is_hidden);
+            let known = symbols_of(level_of(values[position], state, is_hidden), is_low);
             let mut level = if i == count - 1 {
                 1 + self.read_last_level(reader, &coefficient, i, known.wrapping_sub(1))
             } else {
@@ -602,6 +630,19 @@ pub(crate) fn count_class(count: usize) -> usize {
         ..=1 => 0,
         _ => (count - 1).ilog2() as usize + 1,
     }
+}
+
+/// Which probabilities the symbols of a transform have.
+pub(crate) struct Contexts {
+    pub all_zero: ZeroContext,
+    pub dc_sign: usize,
+}
+
+/// The context for whether a transform has no coefficients.
+pub(crate) struct ZeroContext {
+    pub kind: usize,
+    pub size: usize,
+    pub context: usize,
 }
 
 /// What stays the same for all coefficients of a transform.

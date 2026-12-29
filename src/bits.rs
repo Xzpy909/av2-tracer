@@ -139,6 +139,20 @@ pub(crate) fn undo_distance(distance: i32, limit: i32, expected: i32) -> i32 {
     }
 }
 
+/// The other way around: how far a number below `limit` is from the expected one.
+pub(crate) fn distance_to(value: i32, limit: i32, expected: i32) -> i32 {
+    let distance = |value: i32, expected: i32| match value - expected {
+        _ if value > 2 * expected => value,
+        difference if difference < 0 => -2 * difference - 1,
+        difference => 2 * difference,
+    };
+    if 2 * expected <= limit {
+        distance(value, expected)
+    } else {
+        distance(limit - 1 - value, limit - 1 - expected)
+    }
+}
+
 /// Reads a number stored in groups of seven bits. Gives the number and the bytes after it.
 pub(crate) fn leb128(data: &[u8]) -> Result<(usize, &[u8])> {
     let mut value = 0u64;
@@ -165,6 +179,10 @@ mod tests {
         };
         assert_eq!(numbers(8, 2), [2, 1, 3, 0, 4, 5, 6, 7]);
         assert_eq!(numbers(8, 6), [6, 7, 5, 4, 3, 2, 1, 0]);
+        for expected in 0..16 {
+            let numbers = numbers(16, expected).into_iter();
+            assert!(numbers.map(|value| distance_to(value, 16, expected)).eq(0..16));
+        }
         // Two steps of 8, and then five or six bits for the rest.
         assert_eq!(BitReader::new(&[0b1100_0110]).near(64, 0, 3), Ok(19));
     }

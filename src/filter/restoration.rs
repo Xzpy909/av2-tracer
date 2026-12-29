@@ -12,7 +12,7 @@ use crate::tile::{count_units, UnitFilter};
 use std::ops::Range;
 
 /// The size of the parts that are filtered at once, in luma samples.
-const PART: usize = 64;
+pub(crate) const PART: usize = 64;
 
 /// Stripes start this many rows above those of superblocks.
 const STRIPE_OFFSET: usize = 8;
@@ -36,40 +36,116 @@ struct Restorer<'a> {
 }
 
 /// The samples of a stripe in all planes.
-struct Source {
-    luma: Stripe,
-    chroma: Vec<Stripe>,
+pub(crate) struct Source {
+    pub luma: Stripe,
+    pub chroma: Vec<Stripe>,
     /// Luma samples at the places of those in the chroma planes.
-    luma_for_chroma: Option<Stripe>,
+    pub luma_for_chroma: Option<Stripe>,
 }
 
-pub(super) fn filter(context: &Context, deblocked: &[Grid<u16>], planes: &mut [Grid<u16>]) {
+/// The rows of all stripes in a region.
+pub(crate) fn stripes(region: &Area) -> impl Iterator<Item = Range<usize>> {
+    let end = region.y.end;
+    let next = move |start: usize| {
+        let next = ((start + STRIPE_OFFSET) / PART + 1) * PART - STRIPE_OFFSET;
+        start..next.min(end)
+    };
+    let first = Some(next(region.y.start)).filter(|rows| !rows.is_empty());
+    std::iter::successors(first, move |rows| (rows.end < end).then(|| next(rows.end)))
+}
+
+/// The parts of a stripe that are filtered at once, each with the number of its tile.
+pub(crate) fn parts_of_stripe<'a>(
+    tiles: &'a [Area],
+    region: &'a Area,
+    rows: &'a Range<usize>,
+) -> impl Iterator<Item = (usize, Area)> + 'a {
+    let is_inside = |tile: &Area| tile.x.start >= region.x.start && tile.x.end <= region.x.end;
+    tiles.iter().enumerate().filter(move |(_, tile)| is_inside(tile)).flat_map(|(i, tile)| {
+        let y = rows.start.max(tile.y.start)..rows.end.min(tile.y.end);
+        let columns = if y.is_empty() { 0..0 } else { tile.x.clone() };
+        columns
+            .step_by(PART)
+            .map(move |x| (i, Area { x: x..(x + PART).min(tile.x.end), y: y.clone() }))
+    })
+}
+
+/// The row that decides which unit a part of a stripe belongs to. The rows above a unit that are in
+/// its first stripe count as part of it.
+fn main_row(part: &Area) -> usize {
+    (part.y.start + STRIPE_OFFSET) / PART * PART
+}
+
+/// The restoration unit that a part of a tile belongs to, as a row and a column.
+pub(crate) fn unit_of(
+    part: &Area,
+    tile: &Area,
+    unit_size: usize,
+    (shift_x, shift_y): (usize, usize),
+) -> (usize, usize) {
+    let unit = |start: usize, tile: &Range<usize>, shift: usize| {
+        let last = count_units(tile.len() >> shift, unit_size) - 1;
+        (tile.start >> shift) / unit_size + (((start - tile.start) >> shift) / unit_size).min(last)
+    };
+    (unit(part.y.start + STRIPE_OFFSET, &tile.y, shift_y), unit(part.x.start, &tile.x, shift_x))
+}
+
+/// The same for the guided detail filter.
+pub(crate) fn guided_unit_of(part: &Area, tile: &Area, unit_size: usize) -> (usize, usize) {
+    (main_row(part).min(tile.y.end - 1) / unit_size, part.x.start / unit_size)
+}
+
+pub(crate) fn filter(context: &Context, deblocked: &[Grid<u16>], planes: &mut [Grid<u16>]) {
     let restorer = Restorer::new(context, planes.len());
+    let has_chroma = context.header.filters.restoration[1..].iter().any(Option::is_some);
     let tiles = tiles(context.header);
     for region in &context.regions {
-        let mut start = region.y.start;
-        while start < region.y.end {
-            let end = ((start + STRIPE_OFFSET) / PART + 1) * PART - STRIPE_OFFSET;
-            let rows = start..end.min(region.y.end);
-            start = rows.end;
+        for rows in stripes(region) {
             // The planes change while the stripe is filtered, so it needs its own samples.
-            let source = restorer.source(deblocked, planes, region, &rows);
-            for tile in &tiles {
-                let y = rows.start.max(tile.y.start)..rows.end.min(tile.y.end);
-                if y.is_empty() || tile.x.start < region.x.start || tile.x.end > region.x.end {
-                    continue;
-                }
-                for x in tile.x.clone().step_by(PART) {
-                    let row = (y.start + STRIPE_OFFSET) / PART * PART;
-                    let place = (row.min(tile.y.end - 1) / 4, x / 4);
-                    if !context.decoded.is_active(context.header, place) {
-                        continue;
-                    }
-                    let part = Area { x: x..(x + PART).min(tile.x.end), y: y.clone() };
+            let source = Source::new(context, deblocked, planes, region, &rows, has_chroma);
+            for (tile, part) in parts_of_stripe(&tiles, region, &rows) {
+                let tile = &tiles[tile];
+                let place = (main_row(&part).min(tile.y.end - 1) / 4, part.x.start / 4);
+                if context.decoded.is_active(context.header, place) {
                     restorer.filter_part(&source, planes, tile, &part);
                 }
             }
         }
+    }
+}
+
+impl Source {
+    /// Takes the samples of a stripe with these rows.
+    pub fn new(
+        context: &Context,
+        deblocked: &[Grid<u16>],
+        planes: &[Grid<u16>],
+        region: &Area,
+        rows: &Range<usize>,
+        has_chroma: bool,
+    ) -> Self {
+        let luma = Stripe::new(&deblocked[0], &planes[0], region, rows.clone());
+        let mut source = Source { luma, chroma: Vec::new(), luma_for_chroma: None };
+        if !has_chroma {
+            return source;
+        }
+        let shifts = context.shifts(1);
+        let region = region.shifted(shifts);
+        let rows = rows.start >> shifts.1..rows.end >> shifts.1;
+        for (deblocked, current) in deblocked.iter().zip(planes).skip(1) {
+            source.chroma.push(Stripe::new(deblocked, current, &region, rows.clone()));
+        }
+        // The same choice as when chroma is predicted from luma.
+        let places = match context.sequence.intra.luma_filter {
+            _ if shifts != (1, 1) => [(0, 0); 4],
+            0 | 3 => [(0, 0), (0, 1), (1, 0), (1, 1)],
+            1 => [(0, 0), (0, 0), (1, 0), (1, 0)],
+            _ => [(0, 0); 4],
+        };
+        let height = 4 * context.header.size.rows;
+        let area = Area { x: region.x, y: rows };
+        source.luma_for_chroma = Some(source.luma.subsampled(&area, shifts, places, height));
+        source
     }
 }
 
@@ -100,37 +176,6 @@ impl<'a> Restorer<'a> {
         }
     }
 
-    fn source(
-        &self,
-        deblocked: &[Grid<u16>],
-        planes: &[Grid<u16>],
-        region: &Area,
-        rows: &Range<usize>,
-    ) -> Source {
-        let luma = Stripe::new(&deblocked[0], &planes[0], region, rows.clone());
-        let mut source = Source { luma, chroma: Vec::new(), luma_for_chroma: None };
-        if self.planes.iter().skip(1).all(Option::is_none) {
-            return source;
-        }
-        let shifts = self.context.shifts(1);
-        let region = region.shifted(shifts);
-        let rows = rows.start >> shifts.1..rows.end >> shifts.1;
-        for (deblocked, current) in deblocked.iter().zip(planes).skip(1) {
-            source.chroma.push(Stripe::new(deblocked, current, &region, rows.clone()));
-        }
-        // The same choice as when chroma is predicted from luma.
-        let places = match self.context.sequence.intra.luma_filter {
-            _ if shifts != (1, 1) => [(0, 0); 4],
-            0 | 3 => [(0, 0), (0, 1), (1, 0), (1, 1)],
-            1 => [(0, 0), (0, 0), (1, 0), (1, 0)],
-            _ => [(0, 0); 4],
-        };
-        let height = 4 * self.context.header.size.rows;
-        let area = Area { x: region.x, y: rows };
-        source.luma_for_chroma = Some(source.luma.subsampled(&area, shifts, places, height));
-        source
-    }
-
     /// Filters a part of a stripe that belongs to one restoration unit in each plane.
     fn filter_part(&self, source: &Source, planes: &mut [Grid<u16>], tile: &Area, part: &Area) {
         for (plane, output) in planes.iter_mut().enumerate() {
@@ -150,10 +195,8 @@ impl<'a> Restorer<'a> {
         }
 
         let Some(guided) = &self.guided else { return };
-        // The rows above a unit that belong to its first stripe count as part of it.
-        let row = (part.y.start + STRIPE_OFFSET) / PART * PART;
-        let row = row.min(tile.y.end - 1) / guided.unit_size;
-        if self.context.decoded.filters.guided[(row, part.x.start / guided.unit_size)] {
+        let unit = guided_unit_of(part, tile, guided.unit_size);
+        if self.context.decoded.filters.guided[unit] {
             guided.filter(&source.luma, &mut planes[0], part, &self.blocks(0, part));
         }
     }
@@ -205,15 +248,8 @@ impl<'a> Restorer<'a> {
         tile: &Area,
         part: &Area,
     ) -> UnitFilter {
-        let size = restoration.unit_size;
-        let (shift_x, shift_y) = self.context.shifts(plane);
-        let unit = |start: usize, tile: &Range<usize>, shift: usize| {
-            let last = count_units(tile.len() >> shift, size) - 1;
-            (tile.start >> shift) / size + (((start - tile.start) >> shift) / size).min(last)
-        };
-        let row = unit(part.y.start + STRIPE_OFFSET, &tile.y, shift_y);
-        let column = unit(part.x.start, &tile.x, shift_x);
-        self.context.decoded.filters.restoration[plane][(row, column)]
+        let unit = unit_of(part, tile, restoration.unit_size, self.context.shifts(plane));
+        self.context.decoded.filters.restoration[plane][unit]
     }
 
     /// The blocks of a part that can change. Those without loss have to stay as they are.

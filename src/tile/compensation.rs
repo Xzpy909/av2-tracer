@@ -901,7 +901,14 @@ impl<'a, S: Coder> Tile<'a, S> {
         let method = self.plain_method(inter_intra.mode, size, part.plane == 0);
         let bit_depth = self.sequence.info.bit_depth;
         let plane = &mut self.output.planes[part.plane];
-        predict::predict(plane, &around, method, bit_depth, &mut self.prediction);
+        predict::predict(
+            plane,
+            &around,
+            method,
+            bit_depth,
+            &mut self.predictor,
+            &mut self.prediction,
+        );
         samples.copy_from_slice(&self.prediction[..]);
     }
 

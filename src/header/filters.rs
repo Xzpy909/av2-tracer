@@ -177,24 +177,34 @@ fn start_bits(tiles: &TileInfo) -> usize {
 }
 
 impl GuidedFilter {
+    /// The size of its units, and whether some of them can go without the filter.
+    pub fn units(
+        sequence: &SequenceHeader,
+        superblock_size: usize,
+        tiles: &TileInfo,
+    ) -> (usize, bool) {
+        let tools = &sequence.filters;
+        let is_small =
+            tools.guided_unit_is_superblock || superblock_size == 64 && start_bits(tiles) & 16 != 0;
+        let unit_size = if is_small { superblock_size } else { superblock_size.max(128) };
+        let end = |starts: &[usize]| starts.last().map_or(0, |end| 4 * end);
+        let can_choose = end(&tiles.column_starts) > unit_size
+            || end(&tiles.row_starts) > unit_size
+            || !tools.across_tiles && tiles.count() > 1;
+        (unit_size, can_choose)
+    }
+
     fn parse(
         r: &mut BitReader,
         sequence: &SequenceHeader,
         superblock_size: usize,
         tiles: &TileInfo,
     ) -> Result<Option<Self>> {
-        let tools = &sequence.filters;
-        if !tools.guided || !sequence.single_picture && !r.flag()? {
+        if !sequence.filters.guided || !sequence.single_picture && !r.flag()? {
             return Ok(None);
         }
-        let is_small =
-            tools.guided_unit_is_superblock || superblock_size == 64 && start_bits(tiles) & 16 != 0;
-        let unit_size = if is_small { superblock_size } else { superblock_size.max(128) };
-        let end = |starts: &[usize]| starts.last().map_or(0, |end| 4 * end);
-        let has_choice = (end(&tiles.column_starts) > unit_size
-            || end(&tiles.row_starts) > unit_size
-            || !tools.across_tiles && tiles.count() > 1)
-            && r.flag()?;
+        let (unit_size, can_choose) = Self::units(sequence, superblock_size, tiles);
+        let has_choice = can_choose && r.flag()?;
         let strength = r.bits(2)? as usize;
         let scale = r.bits(2)? as i32 + 1;
         Ok(Some(GuidedFilter { unit_size, has_choice, strength, scale }))
@@ -230,11 +240,33 @@ impl Cdef {
     }
 }
 
+/// The kinds of restoration that a plane can have, in the order of their numbers.
+pub(crate) fn restoration_kinds(sequence: &SequenceHeader, plane: usize) -> Vec<RestorationKind> {
+    let allowed = sequence.filters.restoration_kinds[usize::from(plane > 0)];
+    let kinds = [
+        (RestorationKind::Classified, allowed[0]),
+        (RestorationKind::Wiener, allowed[1]),
+        (RestorationKind::Switchable, allowed[0] && allowed[1]),
+    ];
+    kinds.iter().filter(|kind| kind.1).map(|kind| kind.0).collect()
+}
+
+/// How many filters for the whole frame there can be.
+pub(crate) const FRAME_FILTER_COUNTS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+
+impl FrameFilters {
+    /// Lets each class of blocks use one of the filters.
+    pub fn new(filters: Vec<WienerFilter>, base_index: usize) -> Self {
+        let number = FRAME_FILTER_COUNTS.iter().position(|&count| count == filters.len());
+        let choices = &MERGED_CLASSES[filter_set(base_index)][number.unwrap_or(0)];
+        FrameFilters { filters, choices }
+    }
+}
+
 fn parse_restoration(
     r: &mut BitReader,
     context: &FilterContext,
 ) -> Result<[Option<Restoration>; 3]> {
-    const COUNTS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
     let FilterContext { sequence, superblock_size, references, .. } = *context;
     let mut planes = [None, None, None];
     if !sequence.filters.restoration {
@@ -245,13 +277,7 @@ fn parse_restoration(
     let mut classes = 0;
     let mut known_filters = [const { None }; 3];
     for plane in 0..layout.planes() {
-        let allowed = sequence.filters.restoration_kinds[usize::from(plane > 0)];
-        let kinds = [
-            (RestorationKind::Classified, allowed[0]),
-            (RestorationKind::Wiener, allowed[1]),
-            (RestorationKind::Switchable, allowed[0] && allowed[1]),
-        ];
-        let kinds: Vec<_> = kinds.iter().filter(|kind| kind.1).map(|kind| kind.0).collect();
+        let kinds = restoration_kinds(sequence, plane);
         let Some(choice) = (r.below(kinds.len() as u32 + 1)? as usize).checked_sub(1) else {
             continue;
         };
@@ -291,7 +317,6 @@ fn parse_restoration(
     let chroma_size = read_size(planes[1].is_some() || planes[2].is_some())?;
     let sizes = [luma_size, chroma_size >> shift_x.max(shift_y)];
 
-    let set = filter_set(context.base_index);
     for (plane, restoration) in planes.iter_mut().enumerate() {
         let Some(restoration) = restoration else { continue };
         restoration.unit_size = sizes[usize::from(plane > 0)];
@@ -299,7 +324,7 @@ fn parse_restoration(
             let filters = match known_filters[plane].take() {
                 Some(filters) => filters,
                 None => {
-                    let count = if plane == 0 { COUNTS[classes] } else { 1 };
+                    let count = if plane == 0 { FRAME_FILTER_COUNTS[classes] } else { 1 };
                     let has_known = sequence.filters.restoration_kinds[0][0];
                     let with_order = references.iter().filter(|slot| slot.order.is_some());
                     let earlier = with_order.flat_map(|slot| frame_filters(slot, plane));
@@ -307,9 +332,7 @@ fn parse_restoration(
                     parse_frame_filters(r, plane > 0, count, earlier, has_known)?
                 }
             };
-            let choice = COUNTS.iter().position(|&count| count == filters.len()).unwrap_or(0);
-            restoration.frame_filters =
-                Some(FrameFilters { filters, choices: &MERGED_CLASSES[set][choice] });
+            restoration.frame_filters = Some(FrameFilters::new(filters, context.base_index));
         }
     }
     Ok(planes)
@@ -331,6 +354,12 @@ fn frame_filters(slot: &Slot, plane: usize) -> impl Iterator<Item = &Vec<WienerF
     planes.into_iter().flatten().filter_map(filters)
 }
 
+/// Whether units of loop restoration with this size in luma samples never reach over the end of a
+/// tile.
+pub(crate) fn unit_fits(size: usize, tiles: &TileInfo) -> bool {
+    4 * start_bits(tiles) % size == 0
+}
+
 /// Checks that units do not reach over the end of a tile, and are not lower than the rows that
 /// are filtered together.
 fn check_units(
@@ -343,7 +372,7 @@ fn check_units(
         let Some(Restoration { unit_size, .. }) = restoration else { continue };
         let shift = if plane > 0 { shift_x.max(shift_y) } else { 0 };
         let is_too_low = plane > 0 && 64 >> shift_y > *unit_size;
-        if is_too_low || 4 * start_bits(tiles) % (unit_size << shift) != 0 {
+        if is_too_low || !unit_fits(unit_size << shift, tiles) {
             return Err(DecodeError::Invalid("the units of loop restoration do not fit"));
         }
     }
@@ -402,44 +431,108 @@ pub(crate) fn coefficient_count(is_chroma: bool) -> usize {
     }
 }
 
-/// Reads the filters of a frame. Each one starts from an earlier one, or from one of the filters
-/// for classes if there are some.
+/// The shortest way to write the coefficients of a filter: how many there are for
+/// `has_coefficient`, and whether pairs of luma coefficients in a chroma filter are the same.
+pub(crate) fn filter_shape(filter: &WienerFilter, is_chroma: bool) -> (usize, bool) {
+    let is_possible = |length: usize| {
+        let mut others =
+            (0..coefficient_count(is_chroma)).filter(|&i| !has_coefficient(is_chroma, length, i));
+        others.all(|i| filter[i] == 0)
+    };
+    let max = if is_chroma { 2 } else { 3 };
+    let length = (0..max).find(|&length| is_possible(length)).unwrap_or(max);
+    let is_symmetric =
+        is_chroma && length > 0 && filter[6..].chunks(2).all(|pair| pair[0] == pair[1]);
+    (length, is_symmetric)
+}
+
+/// The filters that those of a frame can start from. There are three groups: the filters of the
+/// same frame that come before, starting with one that is zero, those of earlier frames, and the
+/// filters for classes.
+pub(crate) struct FilterSources {
+    earlier: Vec<WienerFilter>,
+    /// How many filters for classes there are.
+    known: usize,
+    /// How often each group was used.
+    hits: [usize; 3],
+    /// The number of the next filter.
+    next: usize,
+}
+
+impl FilterSources {
+    /// `count` is the number of filters that the frame has.
+    pub fn new(
+        is_chroma: bool,
+        count: usize,
+        mut earlier: Vec<WienerFilter>,
+        has_known: bool,
+    ) -> Self {
+        const TOTAL: usize = 64;
+        let max_earlier = match (has_known, is_chroma) {
+            (true, true) => TOTAL - count,
+            (true, false) => TOTAL - count - 16,
+            (false, _) => 16 - count,
+        };
+        earlier.truncate(max_earlier);
+        let known = if is_chroma || !has_known { 0 } else { TOTAL - count - earlier.len() };
+        FilterSources { earlier, known, hits: [0; 3], next: 0 }
+    }
+
+    /// How many filters there are in each group for the next one.
+    pub fn sizes(&self) -> [usize; 3] {
+        [self.next + 1, self.earlier.len(), self.known]
+    }
+
+    /// The groups that are not empty. The first one is likely.
+    pub fn groups(&self) -> impl Iterator<Item = usize> {
+        let most = |counts: [usize; 3]| {
+            let second = usize::from(counts[1] > counts[0]);
+            if counts[2] > counts[second] {
+                2
+            } else {
+                second
+            }
+        };
+        let sizes = self.sizes();
+        let guess = match self.next {
+            0 if self.earlier.len() > 2 => 1,
+            0 => most(sizes),
+            _ => most(self.hits),
+        };
+        let others = (0..3).filter(move |&group| group != guess && sizes[group] > 0);
+        std::iter::once(guess).chain(others)
+    }
+
+    /// Goes on to the next filter, after one that starts from a group.
+    pub fn advance(&mut self, group: usize) {
+        self.hits[group] += 1;
+        self.next += 1;
+    }
+
+    /// A filter from one of the groups. `filters` are those of the same frame.
+    pub fn get(&self, filters: &[WienerFilter], (group, number): (usize, usize)) -> WienerFilter {
+        match group {
+            0 => number.checked_sub(1).map_or([0; 18], |number| filters[number]),
+            1 => self.earlier[number],
+            _ => known_filter(number),
+        }
+    }
+}
+
+/// Reads the filters of a frame.
 fn parse_frame_filters(
     r: &mut BitReader,
     is_chroma: bool,
     count: usize,
-    mut earlier: Vec<WienerFilter>,
+    earlier: Vec<WienerFilter>,
     has_known: bool,
 ) -> Result<Vec<WienerFilter>> {
-    const TOTAL: usize = 64;
-    let max_earlier = match (has_known, is_chroma) {
-        (true, true) => TOTAL - count,
-        (true, false) => TOTAL - count - 16,
-        (false, _) => 16 - count,
-    };
-    earlier.truncate(max_earlier);
-    // Filters from three groups: those of this frame, of earlier frames, and the known ones.
-    let known = if is_chroma || !has_known { 0 } else { TOTAL - count - earlier.len() };
-    let starts = [0, count, count + earlier.len()];
-    let most = |counts: [usize; 3]| {
-        let second = usize::from(counts[1] > counts[0]);
-        if counts[2] > counts[second] {
-            2
-        } else {
-            second
-        }
-    };
+    let mut sources = FilterSources::new(is_chroma, count, earlier, has_known);
     let mut references = Vec::new();
-    let mut hits = [0; 3];
-    for i in 0..count {
-        let sizes = [i + 1, earlier.len(), known];
-        let guess = match i {
-            0 if earlier.len() > 2 => 1,
-            0 => most(sizes),
-            _ => most(hits),
-        };
-        let mut others = (0..3).filter(|&group| group != guess && sizes[group] > 0);
-        let group = match (others.next(), others.next()) {
+    for _ in 0..count {
+        let mut groups = sources.groups();
+        let (guess, others) = (groups.next(), (groups.next(), groups.next()));
+        let group = match others {
             (Some(first), Some(second)) if r.flag()? => {
                 if r.flag()? {
                     second
@@ -448,14 +541,12 @@ fn parse_frame_filters(
                 }
             }
             (Some(first), None) if r.flag()? => first,
-            _ => guess,
+            _ => guess.unwrap_or(0),
         };
-        let mut reference = starts[group];
-        if sizes[group] > 1 {
-            reference += r.near(sizes[group] as i32, sizes[group] as i32 / 2, 4)? as usize;
-        }
-        references.push(reference);
-        hits[group] += 1;
+        let size = sources.sizes()[group] as i32;
+        let number = if size > 1 { r.near(size, size / 2, 4)? as usize } else { 0 };
+        references.push((group, number));
+        sources.advance(group);
     }
     let mut is_merged = Vec::new();
     for _ in 0..count {
@@ -464,14 +555,7 @@ fn parse_frame_filters(
 
     let mut filters: Vec<WienerFilter> = Vec::new();
     for (reference, is_merged) in references.into_iter().zip(is_merged) {
-        let mut filter = match reference.checked_sub(1) {
-            None => [0; 18],
-            Some(last) if reference < count => filters[last],
-            Some(_) => match earlier.get(reference - count) {
-                Some(filter) => *filter,
-                None => known_filter(reference - count - earlier.len()),
-            },
-        };
+        let mut filter = sources.get(&filters, reference);
         if !is_merged {
             let mut length = 0;
             while length < if is_chroma { 2 } else { 3 } && r.flag()? {
@@ -516,6 +600,20 @@ fn known_filter(number: usize) -> WienerFilter {
     filter
 }
 
+/// The size of the areas that can go without sample offsets, as a base two logarithm.
+pub(crate) fn offset_unit_log2(
+    sequence: &SequenceHeader,
+    superblock_size: usize,
+    tiles: &TileInfo,
+) -> usize {
+    if sequence.filters.offset_unit_is_superblock {
+        superblock_size.ilog2() as usize
+    } else {
+        // As large as possible, so that each unit belongs to one tile.
+        (start_bits(tiles).trailing_zeros() as usize + 2).clamp(6, 8)
+    }
+}
+
 type AllSampleOffsets = [Option<SampleOffsets>; 3];
 
 fn parse_sample_offsets(
@@ -528,12 +626,7 @@ fn parse_sample_offsets(
     if !tools.sample_offset {
         return Ok((0, planes));
     }
-    let unit_log2 = if tools.offset_unit_is_superblock {
-        superblock_size.ilog2() as usize
-    } else {
-        // As large as possible, so that each unit belongs to one tile.
-        (start_bits(tiles).trailing_zeros() as usize + 2).clamp(6, 8)
-    };
+    let unit_log2 = offset_unit_log2(sequence, superblock_size, tiles);
     if sequence.single_picture || r.flag()? {
         for (i, plane) in planes[..sequence.info.layout.planes()].iter_mut().enumerate() {
             if !r.flag()? {
@@ -566,15 +659,46 @@ fn parse_sample_offsets(
 }
 
 impl SampleOffsets {
+    /// How large differences have to be, for each scale of the offsets.
+    pub const THRESHOLDS: [[i32; 4]; 4] =
+        [[16, 8, 32, 0], [56, 40, 64, 128], [48, 24, 96, 192], [80, 112, 160, 256]];
+    /// The offsets of the first scale. The others have multiples of them.
+    pub const OFFSETS: [i8; 8] = [0, 1, -1, 3, -3, 7, -7, -10];
+
+    /// How many kinds of differences there are for each of the two neighbors.
+    pub fn kinds(&self) -> usize {
+        match (self.band_only, self.darker_only) {
+            (true, _) => 1,
+            (_, true) => 2,
+            _ => 3,
+        }
+    }
+
+    /// The offset for a sample, by the band that luma is in and how the two neighbors differ.
+    #[inline]
+    pub fn offset(&self, band: usize, differences: [i32; 2]) -> i8 {
+        if self.band_only {
+            return self.offsets[band][0][0];
+        }
+        let [first, second] = differences.map(|difference| {
+            if difference < -self.threshold {
+                0
+            } else if difference > self.threshold && !self.darker_only {
+                2
+            } else {
+                1
+            }
+        });
+        self.offsets[band][first][second]
+    }
+
     fn parse(r: &mut BitReader) -> Result<Self> {
-        const THRESHOLDS: [[i32; 4]; 4] =
-            [[16, 8, 32, 0], [56, 40, 64, 128], [48, 24, 96, 192], [80, 112, 160, 256]];
-        const OFFSETS: [i8; 8] = [0, 1, -1, 3, -3, 7, -7, -10];
         let band_only = r.flag()?;
         let scale = r.bits(2)? as usize;
-        let (mut threshold, mut direction, mut darker_only) = (THRESHOLDS[scale][0], 0, false);
+        let (mut threshold, mut direction, mut darker_only) =
+            (Self::THRESHOLDS[scale][0], 0, false);
         if !band_only {
-            threshold = THRESHOLDS[scale][r.bits(2)? as usize];
+            threshold = Self::THRESHOLDS[scale][r.bits(2)? as usize];
             direction = r.bits(3)? as usize;
             darker_only = threshold != 0 && r.flag()?;
         }
@@ -582,32 +706,27 @@ impl SampleOffsets {
         if direction == 7 || bands_log2 > 6 {
             return Err(DecodeError::Invalid("the sample offsets are damaged"));
         }
-        let kinds = match (band_only, darker_only) {
-            (true, _) => 1,
-            (_, true) => 2,
-            _ => 3,
-        };
-        let mut offsets = vec![[[0; 3]; 3]; 1 << bands_log2];
-        for first in 0..kinds {
-            for second in 0..kinds {
-                for band in &mut offsets {
-                    let mut index = 0;
-                    while index < 7 && r.flag()? {
-                        index += 1;
-                    }
-                    band[first][second] = OFFSETS[index] * (scale as i8 + 1);
-                }
-            }
-        }
-        Ok(SampleOffsets {
+        let mut output = SampleOffsets {
             band_only,
             threshold,
             direction,
             darker_only,
             bands_log2,
-            offsets,
+            offsets: vec![[[0; 3]; 3]; 1 << bands_log2],
             units_from: None,
-        })
+        };
+        for first in 0..output.kinds() {
+            for second in 0..output.kinds() {
+                for band in &mut output.offsets {
+                    let mut index = 0;
+                    while index < 7 && r.flag()? {
+                        index += 1;
+                    }
+                    band[first][second] = Self::OFFSETS[index] * (scale as i8 + 1);
+                }
+            }
+        }
+        Ok(output)
     }
 }
 

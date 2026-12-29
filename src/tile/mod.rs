@@ -22,7 +22,7 @@ use crate::grid::Grid;
 use crate::header::{size_in_units, ChromaLayout, FrameHeader, InterHeader, SequenceHeader, Slot};
 use crate::matrices::OwnMatrices;
 use crate::motion::{MotionField, SavedMotion, SavedVectors};
-use crate::predict::{Layer, Mask, Prediction, Rows, Scale, MASK_STRIDE, MAX_ROWS};
+use crate::predict::{Layer, Mask, Prediction, Predictor, Rows, Scale, MASK_STRIDE, MAX_ROWS};
 use crate::symbol::{SymbolDecoder, Symbols};
 use candidates::{VectorBank, WarpBank};
 pub(crate) use coefficients::{diagonal_order, Order};
@@ -303,6 +303,12 @@ pub(crate) trait Coder: Symbols + Sized {
     ) {
     }
 
+    /// The filters that the encoder has chosen for the parts of the frame.
+    #[inline(always)]
+    fn chosen_filters(&self) -> Option<&FilterChoices> {
+        None
+    }
+
     /// Finds the number of a choice that the encoder has made.
     #[inline(always)]
     fn index_of(count: usize, is_choice: impl Fn(usize) -> bool) -> usize {
@@ -329,7 +335,7 @@ pub(crate) struct Tile<'a, S> {
     pub above: Edge,
     pub left: Edge,
     decoded_units: [DecodedUnits; 3],
-    partition: PartitionState,
+    pub partition: PartitionState,
     /// The quantizer index, which blocks can change, and whether the next block can.
     quantizer_index: usize,
     index_can_change: bool,
@@ -344,6 +350,7 @@ pub(crate) struct Tile<'a, S> {
     pub chroma_rotation: usize,
     levels: Box<coefficients::Levels>,
     pub prediction: Box<Prediction>,
+    pub predictor: Box<Predictor>,
     pub residual: Box<[i32; 32 * 32]>,
     /// The last filters for loop restoration in each plane.
     filter_banks: [FilterBank; 3],
@@ -407,6 +414,7 @@ impl<'a, S: Coder> Tile<'a, S> {
             chroma_rotation: 0,
             levels: Default::default(),
             prediction: Box::new([0; 64 * 64]),
+            predictor: Default::default(),
             residual: Box::new([0; 32 * 32]),
             filter_banks: [false, true, true].map(FilterBank::new),
             vector_bank: VectorBank::default(),
@@ -430,36 +438,45 @@ impl<'a, S: Coder> Tile<'a, S> {
     /// superblocks are copies.
     pub fn decode(mut self, has_changes: bool) -> Result<(Box<Cdfs>, S)> {
         let step = self.header.superblock_size / 4;
-        let largest = match step {
-            16 => BlockSize::B64X64,
-            32 => BlockSize::B128X128,
-            _ => BlockSize::B256X256,
-        };
-        let planes = self.layout.planes();
         for row in self.rows.clone().step_by(step) {
-            self.left.clear(row..(row + step).min(self.header.size.rows));
-            self.vector_bank = VectorBank::default();
-            self.warp_bank = WarpBank::default();
+            self.start_row(row);
             for column in self.columns.clone().step_by(step) {
-                self.start_banks(row, column);
-                self.index_can_change = self.header.quantization.block_change_shift.is_some();
-                for plane in 0..planes {
-                    let (x, y) = self.shifts(plane);
-                    let width = (self.columns.end - column) >> x;
-                    let height = (self.rows.end - row) >> y;
-                    let size = (step >> x, step >> y);
-                    self.decoded_units[plane] = DecodedUnits::new(width, height, size);
-                }
-                if self.copied.is_some() {
-                    // The number 1 is for copies that filters can use.
-                    self.is_active =
-                        has_changes && self.symbols.symbol(&mut self.cdfs.modes.bru_mode) == 2;
-                    self.output.active[(row / step, column / step)] = self.is_active;
-                }
-                self.decode_superblock(row, column, largest)?;
+                self.decode_superblock(row, column, has_changes)?;
             }
         }
         Ok((self.cdfs, self.symbols))
+    }
+
+    /// Prepares for a row of superblocks.
+    pub fn start_row(&mut self, row: usize) {
+        let end = row + self.header.superblock_size / 4;
+        self.left.clear(row..end.min(self.header.size.rows));
+        self.vector_bank = VectorBank::default();
+        self.warp_bank = WarpBank::default();
+    }
+
+    pub fn decode_superblock(
+        &mut self,
+        row: usize,
+        column: usize,
+        has_changes: bool,
+    ) -> Result<()> {
+        let units = self.header.superblock_size / 4;
+        self.start_banks(row, column);
+        self.index_can_change = self.header.quantization.block_change_shift.is_some();
+        for plane in 0..self.layout.planes() {
+            let (x, y) = self.shifts(plane);
+            let width = (self.columns.end - column) >> x;
+            let height = (self.rows.end - row) >> y;
+            let size = (units >> x, units >> y);
+            self.decoded_units[plane] = DecodedUnits::new(width, height, size);
+        }
+        if self.copied.is_some() {
+            // The number 1 is for copies that filters can use.
+            self.is_active = has_changes && self.symbols.symbol(&mut self.cdfs.modes.bru_mode) == 2;
+            self.output.active[(row / units, column / units)] = self.is_active;
+        }
+        self.decode_root(row, column)
     }
 
     /// By how many bits luma positions are shifted for a plane.
@@ -471,17 +488,17 @@ impl<'a, S: Coder> Tile<'a, S> {
         }
     }
 
-    fn has_rows_from(&self, row: usize) -> bool {
+    pub fn has_rows_from(&self, row: usize) -> bool {
         row < self.header.size.rows
     }
 
-    fn has_columns_from(&self, column: usize) -> bool {
+    pub fn has_columns_from(&self, column: usize) -> bool {
         column < self.header.size.columns
     }
 
     /// Up to two blocks at the edges of a block that are in the same row of superblocks, in the
     /// order in which they matter for contexts.
-    fn neighbors(&self, block: &Block) -> impl Iterator<Item = &BlockInfo> {
+    pub fn neighbors(&self, block: &Block) -> impl Iterator<Item = &BlockInfo> {
         self.neighbors_with(block, block.has_above && !self.is_first_row(block))
     }
 
@@ -531,7 +548,7 @@ impl<'a, S: Coder> Tile<'a, S> {
     }
 
     /// Decodes a block and stores what later blocks need to know about it.
-    fn decode_block(&mut self, mut block: Block) -> Result<()> {
+    pub fn decode_block(&mut self, mut block: Block) -> Result<()> {
         self.read_modes(&mut block)?;
         let has_motion = block.motion.references[0] != reference::NONE;
         if has_motion {

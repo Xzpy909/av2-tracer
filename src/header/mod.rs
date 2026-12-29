@@ -13,8 +13,8 @@ mod tiles;
 
 pub use color::{ChromaPosition, ColorInfo};
 pub(crate) use filters::{
-    coefficient_count, filter_set, has_coefficient, FilterContext, Filters, GuidedFilter,
-    Restoration, RestorationKind, WienerFilter, WIENER_RANGES,
+    coefficient_count, filter_set, filter_shape, has_coefficient, FilterContext, Filters,
+    GuidedFilter, Restoration, RestorationKind, WienerFilter, WIENER_RANGES,
 };
 pub(crate) use grain::{parse_models, Grain, GrainModel, GrainModels, PlaneGrain};
 pub(crate) use inter::InterHeader;

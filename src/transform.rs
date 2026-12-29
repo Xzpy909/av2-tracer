@@ -113,111 +113,138 @@ pub(crate) fn rotate_chroma(rotation: usize, bit_depth: u8, u: &mut [i32], v: &m
 }
 
 /// A second transform for the coefficients with the lowest frequencies.
-pub(crate) struct Secondary<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct Secondary {
     /// The kernel, for some modes the order of kernels, and a number that starts at 1.
     pub mode: Mode,
     pub set: usize,
     pub number: usize,
     pub kind: TxType,
-    /// The order in which the coefficients are in the stream.
-    pub scan: &'a [u16],
 }
 
-/// Undoes the second transform of the first coefficients.
+/// What a second transform does with a transform of some size.
+pub(crate) struct Kernel {
+    /// In rows of `length`. There is one row for each coefficient in the stream.
+    pub factors: &'static [i8],
+    /// How many values there are after it is undone, and how many coefficients in the stream.
+    pub length: usize,
+    pub count: usize,
+    /// The places of these values, in rows of the width of the transform.
+    pub places: [u16; 48],
+}
+
+/// How many coefficients a transform can have at most before a second one.
+pub(crate) fn secondary_limit(size: TxSize, kind: TxType) -> usize {
+    let is_large = size.width().min(size.height()) >= 8;
+    match is_large {
+        false => 8,
+        true if kind == TxType::AdstAdst || size == TxSize::new(3, 3) => 20,
+        true => 32,
+    }
+}
+
+impl Secondary {
+    /// Finds the factors.
+    pub fn kernel(&self, size: TxSize) -> Kernel {
+        /// The best sets of kernels for each mode, starting with the most probable one.
+        const SETS: [[u8; 7]; 12] = [
+            [6, 1, 0, 5, 4, 3, 2],
+            [1, 6, 0, 4, 2, 5, 3],
+            [1, 6, 0, 4, 2, 5, 3],
+            [2, 6, 0, 5, 1, 4, 3],
+            [3, 4, 6, 1, 0, 2, 5],
+            [4, 1, 3, 6, 0, 5, 2],
+            [4, 1, 3, 6, 0, 5, 2],
+            [5, 0, 6, 2, 1, 4, 3],
+            [5, 0, 6, 2, 1, 4, 3],
+            [6, 1, 0, 5, 4, 3, 2],
+            [1, 6, 0, 4, 2, 5, 3],
+            [1, 6, 0, 4, 2, 5, 3],
+        ];
+        const SINE_SETS: [[u8; 4]; 12] = [
+            [3, 1, 0, 2],
+            [1, 3, 0, 2],
+            [1, 3, 0, 2],
+            [1, 3, 0, 2],
+            [0, 2, 3, 1],
+            [2, 1, 0, 3],
+            [2, 1, 0, 3],
+            [1, 0, 3, 2],
+            [1, 0, 3, 2],
+            [3, 1, 0, 2],
+            [1, 3, 0, 2],
+            [1, 3, 0, 2],
+        ];
+        const ORDER_4X4: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+        const ORDER_8X8: [u8; 64] = [
+            0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
+            27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37,
+            44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+        ];
+
+        let is_sine = self.kind == TxType::AdstAdst;
+        let is_large = size.width().min(size.height()) >= 8;
+        let mode = self.mode as usize;
+        let mut kernel = match is_large && is_sine {
+            true => usize::from(SINE_SETS[mode][self.set]),
+            false => usize::from(SETS[mode][self.set]),
+        };
+        if is_sine {
+            kernel += 7;
+        }
+        let number = self.number - 1;
+        let is_transposed =
+            matches!(self.mode, Mode::Horizontal | Mode::D157 | Mode::D67 | Mode::SmoothHorizontal);
+        let (factors, length) = match is_large {
+            true => (SECONDARY_8X8[kernel][number].as_flattened(), 48),
+            false => (SECONDARY_4X4[kernel][number].as_flattened(), 16),
+        };
+
+        let mut places = [0; 48];
+        let width_log2 = size.coded().width_log2();
+        let side_log2 = if is_large { 3 } else { 2 };
+        for (i, place) in places[..length].iter_mut().enumerate() {
+            let position = if is_large {
+                ORDER_8X8[usize::from(SECONDARY_SCAN[kernel][number][i])]
+            } else {
+                ORDER_4X4[i]
+            };
+            let position = usize::from(position);
+            let (mut row, mut column) = (position >> side_log2, position & ((1 << side_log2) - 1));
+            if is_transposed {
+                (row, column) = (column, row);
+            }
+            *place = ((row << width_log2) + column) as u16;
+        }
+        Kernel { factors, length, count: secondary_limit(size, self.kind), places }
+    }
+}
+
+/// Undoes the second transform of the first coefficients. The scan is the order in which the
+/// coefficients are in the stream.
 pub(crate) fn invert_secondary(
     size: TxSize,
     secondary: &Secondary,
+    scan: &[u16],
     bit_depth: u8,
     values: &mut [i32],
 ) {
-    /// The best sets of kernels for each mode, starting with the most probable one.
-    const SETS: [[u8; 7]; 12] = [
-        [6, 1, 0, 5, 4, 3, 2],
-        [1, 6, 0, 4, 2, 5, 3],
-        [1, 6, 0, 4, 2, 5, 3],
-        [2, 6, 0, 5, 1, 4, 3],
-        [3, 4, 6, 1, 0, 2, 5],
-        [4, 1, 3, 6, 0, 5, 2],
-        [4, 1, 3, 6, 0, 5, 2],
-        [5, 0, 6, 2, 1, 4, 3],
-        [5, 0, 6, 2, 1, 4, 3],
-        [6, 1, 0, 5, 4, 3, 2],
-        [1, 6, 0, 4, 2, 5, 3],
-        [1, 6, 0, 4, 2, 5, 3],
-    ];
-    const SINE_SETS: [[u8; 4]; 12] = [
-        [3, 1, 0, 2],
-        [1, 3, 0, 2],
-        [1, 3, 0, 2],
-        [1, 3, 0, 2],
-        [0, 2, 3, 1],
-        [2, 1, 0, 3],
-        [2, 1, 0, 3],
-        [1, 0, 3, 2],
-        [1, 0, 3, 2],
-        [3, 1, 0, 2],
-        [1, 3, 0, 2],
-        [1, 3, 0, 2],
-    ];
-    const ORDER_4X4: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
-    const ORDER_8X8: [u8; 64] = [
-        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-    ];
-
-    let is_sine = secondary.kind == TxType::AdstAdst;
-    let is_large = size.width().min(size.height()) >= 8;
-    let mode = secondary.mode as usize;
-    let mut kernel = match is_large && is_sine {
-        true => usize::from(SINE_SETS[mode][secondary.set]),
-        false => usize::from(SETS[mode][secondary.set]),
-    };
-    if is_sine {
-        kernel += 7;
-    }
-    let number = secondary.number - 1;
-    let is_transposed = matches!(
-        secondary.mode,
-        Mode::Horizontal | Mode::D157 | Mode::D67 | Mode::SmoothHorizontal
-    );
-
+    let kernel = secondary.kernel(size);
+    let length = kernel.length;
     let mut output = [0; 48];
-    let count = match is_large {
-        false => 8,
-        true if is_sine || size == TxSize::new(3, 3) => 20,
-        true => 32,
-    };
-    for (i, &position) in secondary.scan[..count].iter().enumerate() {
+    let rows = kernel.factors.chunks_exact(length);
+    for (&position, row) in scan[..kernel.count].iter().zip(rows) {
         let value = std::mem::take(&mut values[usize::from(position)]);
         if value == 0 {
             continue;
         }
-        let row: &[i8] = if is_large {
-            &SECONDARY_8X8[kernel][number][i]
-        } else {
-            &SECONDARY_4X4[kernel][number][i]
-        };
         for (sum, &factor) in output.iter_mut().zip(row) {
             *sum += value * i32::from(factor);
         }
     }
-
     let bits = coefficient_bits(bit_depth);
-    let width_log2 = size.coded().width_log2();
-    let (count, side_log2) = if is_large { (48, 3) } else { (16, 2) };
-    for (i, &sum) in output[..count].iter().enumerate() {
-        let position = if is_large {
-            ORDER_8X8[usize::from(SECONDARY_SCAN[kernel][number][i])]
-        } else {
-            ORDER_4X4[i]
-        };
-        let position = usize::from(position);
-        let (mut row, mut column) = (position >> side_log2, position & ((1 << side_log2) - 1));
-        if is_transposed {
-            (row, column) = (column, row);
-        }
-        values[(row << width_log2) + column] = clamp_bits(round_shift_even(sum, 7), bits);
+    for (&sum, &place) in output[..length].iter().zip(&kernel.places) {
+        values[usize::from(place)] = clamp_bits(round_shift_even(sum, 7), bits);
     }
 }
 
