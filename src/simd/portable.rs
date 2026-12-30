@@ -40,8 +40,14 @@ impl Simd for Portable {
 
     #[inline(always)]
     fn load<T: Short>(self, values: &[T]) -> Shorts16 {
-        let values = first(values);
+        let values: &[T; LANES] = first(values);
         vector!(|i| values[i].to_i16())
+    }
+
+    #[inline(always)]
+    fn load_two<T: Short>(self, one: &[T], other: &[T]) -> Shorts16 {
+        let (one, other): (&[T; 8], &[T; 8]) = (first(one), first(other));
+        vector!(|i| if i < 8 { one[i].to_i16() } else { other[i - 8].to_i16() })
     }
 }
 
@@ -74,7 +80,7 @@ impl Shorts for Shorts16 {
 
     #[inline(always)]
     fn store<T: Short>(self, output: &mut [T]) {
-        for (output, value) in first_mut(output).iter_mut().zip(self.0) {
+        for (output, value) in first_mut::<_, LANES>(output).iter_mut().zip(self.0) {
             *output = T::from_i16(value);
         }
     }
@@ -82,6 +88,11 @@ impl Shorts for Shorts16 {
     #[inline(always)]
     fn min(self, other: Self) -> Self {
         vector!(|i| self.0[i].min(other.0[i]))
+    }
+
+    #[inline(always)]
+    fn min_unsigned(self, other: Self) -> Self {
+        vector!(|i| (self.0[i] as u16).min(other.0[i] as u16) as i16)
     }
 
     #[inline(always)]
@@ -115,6 +126,11 @@ impl Shorts for Shorts16 {
     }
 
     #[inline(always)]
+    fn shift_right_unsigned(self, bits: u32) -> Self {
+        vector!(|i| (self.0[i] as u16 >> bits) as i16)
+    }
+
+    #[inline(always)]
     fn with_sign_of(self, other: Self) -> Self {
         vector!(|i| match other.0[i] {
             0 => 0,
@@ -134,8 +150,8 @@ impl Shorts for Shorts16 {
     }
 
     #[inline(always)]
-    fn replace(self, mask: Self, other: Self) -> Self {
-        vector!(|i| self.0[i] & !mask.0[i] | other.0[i] & mask.0[i])
+    fn repeat_first(self) -> Self {
+        vector!(|i| self.0[i / 2 * 2])
     }
 
     #[inline(always)]
@@ -143,8 +159,9 @@ impl Shorts for Shorts16 {
         let mut result = [[0; LANES]; 2];
         for (i, half) in result.iter_mut().enumerate() {
             for j in 0..LANES / 2 {
-                half[2 * j] = self.0[LANES / 2 * i + j];
-                half[2 * j + 1] = other.0[LANES / 2 * i + j];
+                let place = 4 * i + j + j / 4 * 4;
+                half[2 * j] = self.0[place];
+                half[2 * j + 1] = other.0[place];
             }
         }
         [Vector(result[0]), Vector(result[1])]
@@ -179,14 +196,48 @@ impl Ints for Ints8 {
     type Shorts = Shorts16;
 
     #[inline(always)]
+    fn shift_left(self, bits: u32) -> Self {
+        vector!(|i| self.0[i] << bits)
+    }
+
+    #[inline(always)]
     fn shift_right(self, bits: u32) -> Self {
         vector!(|i| self.0[i] >> bits)
     }
 
     #[inline(always)]
+    fn multiply(self, other: Self) -> Self {
+        vector!(|i| self.0[i].wrapping_mul(other.0[i]))
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        vector!(|i| self.0[i].wrapping_abs())
+    }
+
+    #[inline(always)]
+    fn with_sign_of(self, other: Self) -> Self {
+        vector!(|i| match other.0[i] {
+            0 => 0,
+            1.. => self.0[i],
+            _ => self.0[i].wrapping_neg(),
+        })
+    }
+
+    #[inline(always)]
+    fn sum(self) -> i32 {
+        let mut sum = 0i32;
+        for value in self.0 {
+            sum = sum.wrapping_add(value);
+        }
+        sum
+    }
+
+    #[inline(always)]
     fn pack(self, other: Self) -> Shorts16 {
         vector!(|i| {
-            let value = if i < LANES / 2 { self.0[i] } else { other.0[i - LANES / 2] };
+            let place = i / 8 * 4 + i % 4;
+            let value = if i % 8 < 4 { self.0[place] } else { other.0[place] };
             value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
         })
     }

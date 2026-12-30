@@ -5,8 +5,8 @@ use super::stripe::Stripe;
 use super::Area;
 use crate::grid::Band;
 use crate::header::{FrameHeader, GuidedFilter};
+use crate::simd::{dispatch, Ints, Shorts, Simd, LANES};
 use crate::tables::guided::{BIASES, INTER_CORRECTIONS, INTRA_CORRECTIONS, LIMITS, WEIGHTS};
-use crate::transform::round_shift_even;
 
 /// The samples to look at, as rows and columns. Each stands for the one on the opposite side too.
 const PLACES: [(isize, isize); 18] = [
@@ -33,28 +33,25 @@ const PLACES: [(isize, isize); 18] = [
 /// The number of features: one for each of these places, and one for each direction.
 const FEATURES: usize = PLACES.len() + DIRECTIONS.len();
 
+/// Each sum is over this many products of two features and their weights.
+const PAIRS: usize = FEATURES / 2;
+
 /// The directions in which to look for changes: vertical, horizontal and two diagonal ones.
 const DIRECTIONS: [(isize, isize); 4] = [(1, 0), (0, 1), (1, 1), (-1, 1)];
 
 /// The size of a part of the frame that is filtered at once.
 const PART: usize = 64;
 
-/// A row of such a part.
-type Row = [i16; PART];
-
 /// What the table says for the samples of a part.
 pub(crate) type Corrections = [[i8; PART]; PART];
-
-/// Something at an address that suits vector instructions.
-#[repr(align(16))]
-struct Aligned<T>(T);
-
-/// The values of two features for each sample of a row, or their weights.
-type Pairs = Aligned<[[i16; 2]; PART]>;
 
 /// The weights of two features for three sums and four samples in a row. Squares of 2x2 samples use
 /// the same weights, so this is for all ways to choose them for two squares.
 type Choices = [[[[i16; 2]; 4]; CLASSES * CLASSES]; 3];
+
+/// The weights of all features for three sums, for 16 samples of two rows. They have the order of
+/// `Shorts::interleave`.
+type Weights = [[[[i16; LANES]; 2]; 3]; PAIRS];
 
 /// How many weights there are for each feature.
 const CLASSES: usize = 4;
@@ -63,6 +60,7 @@ pub(crate) struct Guided {
     pub unit_size: usize,
     limits: &'static [[i16; CLASSES]; FEATURES],
     weights: Vec<Choices>,
+    biases: &'static [i16; 3],
     corrections: &'static [i8],
     /// How many steps of the three sums the table of corrections has on each side of zero.
     steps: i32,
@@ -97,7 +95,8 @@ impl Guided {
         Guided {
             unit_size: filter.unit_size,
             limits: &LIMITS[distance][strength],
-            weights: arrange(&WEIGHTS[distance][strength], &BIASES[distance][strength]),
+            weights: arrange(&WEIGHTS[distance][strength]),
+            biases: &BIASES[distance][strength],
             corrections,
             steps,
             scale: filter.scale as i16,
@@ -138,211 +137,230 @@ impl Guided {
     /// Looks up the corrections for a part of the frame.
     pub fn corrections(&self, source: &Stripe, part: &Area) -> Corrections {
         let mut output = [[0; PART]; PART];
-        let changes = find_changes(source, part);
-        let mut limits = [[0; PART]; FEATURES];
-        // There is one more that is always 1, and one that is not used.
-        let mut features = [[0; PART]; FEATURES + 2];
-        features[FEATURES] = [1; PART];
-        let mut pairs = Aligned([[0; 2]; PART]);
-        let mut weights = [const { [const { Aligned([[0; 2]; PART]) }; 3] }; FEATURES / 2 + 1];
-        let mut products = [const { Aligned([[0; PART]; 3]) }; FEATURES / 2 + 1];
-        for (i, output) in output[..part.y.len()].chunks_exact_mut(2).enumerate() {
-            // These features are the same for both rows.
-            let sums = &mut features[PLACES.len()..];
-            for (sums, changes) in sums.iter_mut().zip(&changes) {
-                add_squares(&changes[2 * i..2 * i + 4], sums);
-            }
-            let classes = self.choose_limits(sums, &mut limits);
-            for (choices, weights) in self.weights.iter().zip(&mut weights) {
-                choose_weights(choices, &classes, weights);
-            }
-            let shift = if self.bit_depth == 8 { 2 } else { 4 };
-            for (sums, limits) in sums.iter_mut().zip(&limits[PLACES.len()..]) {
-                for x in 0..PART {
-                    sums[x] = (sums[x] >> shift).min(limits[x]);
-                }
-            }
-            for (j, output) in output.iter_mut().enumerate() {
-                let place = (part.x.start, part.y.start + 2 * i + j);
-                let row = |down, right| full_row(source, place, (down, right));
-                for ((differences, limits), (down, right)) in
-                    features.iter_mut().zip(&limits).zip(PLACES)
-                {
-                    let samples = [row(0, 0), row(down, right), row(-down, -right)];
-                    find_differences(samples, limits, 10 - self.bit_depth, differences);
-                }
-                let weights = features.chunks_exact(2).zip(&weights);
-                for ((features, weights), products) in weights.zip(&mut products) {
-                    interleave(&features[0], &features[1], &mut pairs);
-                    multiply(&pairs, weights, products);
-                }
-                match self.steps {
-                    8 => self.look_up::<8>(&products, output),
-                    _ => self.look_up::<5>(&products, output),
-                }
-            }
-        }
+        correct(self, source, part, &mut output);
         output
-    }
-
-    /// Chooses the limits for two rows by the directions in which the picture changes most. The
-    /// result says which weights to use for each four samples.
-    fn choose_limits(&self, changes: &[Row], limits: &mut [Row; FEATURES]) -> [u8; PART / 4] {
-        // All bits of these numbers are the same.
-        let mut masks = [[0; PART]; 3];
-        for x in 0..PART {
-            masks[0][x] = -i16::from(changes[0][x] <= changes[1][x]);
-            masks[1][x] = -i16::from(changes[2][x] <= changes[3][x]);
-            masks[2][x] = masks[0][x] & masks[1][x];
-        }
-        for (limits, values) in limits.iter_mut().zip(self.limits) {
-            choose(&masks, values, limits);
-        }
-        let mut classes = [0; PART / 4];
-        for (i, class) in classes.iter_mut().enumerate() {
-            let bits = [masks[0][4 * i], masks[1][4 * i], masks[0][4 * i + 2], masks[1][4 * i + 2]];
-            *class = bits.iter().zip([1, 2, 4, 8]).map(|(&mask, bit)| mask as u8 & bit).sum();
-        }
-        classes
-    }
-
-    /// Finds the corrections for three sums at each sample. The table has twice as many steps for
-    /// each of them.
-    fn look_up<const STEPS: i32>(
-        &self,
-        products: &[Aligned<[[i32; PART]; 3]>],
-        output: &mut [i8; PART],
-    ) {
-        let mut places = [0; PART];
-        let mut totals = [0; PART];
-        for i in 0..3 {
-            totals.fill(0);
-            for products in products {
-                totals
-                    .iter_mut()
-                    .zip(&products.0[i])
-                    .for_each(|(total, product)| *total += product);
-            }
-            for (place, &total) in places.iter_mut().zip(&totals) {
-                let step = round_shift_even(total * STEPS, 15).clamp(-STEPS, STEPS - 1);
-                *place = *place * 2 * STEPS + step + STEPS;
-            }
-        }
-        for (output, &place) in output.iter_mut().zip(&places) {
-            *output = self.corrections[place as usize];
-        }
     }
 }
 
-/// Arranges the weights for `choose_weights`. The biases become the weights of one more feature.
-fn arrange(weights: &[[[i16; CLASSES]; FEATURES]; 3], biases: &[i16; 3]) -> Vec<Choices> {
-    let weight = |sum: usize, feature: usize, class: usize| match feature {
-        FEATURES => biases[sum],
-        _ => weights[sum].get(feature).map_or(0, |weights| weights[class]),
-    };
+/// Arranges the weights for `choose_weights`.
+fn arrange(weights: &[[[i16; CLASSES]; FEATURES]; 3]) -> Vec<Choices> {
     let arrange_two = |first: usize| {
         std::array::from_fn(|sum| {
             std::array::from_fn(|classes| {
                 // Each square has two of the samples.
                 let classes = [classes % CLASSES, classes / CLASSES];
-                std::array::from_fn(|i| [first, first + 1].map(|f| weight(sum, f, classes[i / 2])))
+                std::array::from_fn(|i| {
+                    [first, first + 1].map(|feature| weights[sum][feature][classes[i / 2]])
+                })
             })
         })
     };
-    (0..FEATURES + 2).step_by(2).map(arrange_two).collect()
+    (0..FEATURES).step_by(2).map(arrange_two).collect()
 }
 
-/// Chooses the weights of two features for the samples of two rows.
-fn choose_weights(choices: &Choices, classes: &[u8; PART / 4], output: &mut [Pairs; 3]) {
-    for (i, &class) in classes.iter().enumerate() {
-        let class = usize::from(class) % (CLASSES * CLASSES);
-        for (output, choices) in output.iter_mut().zip(choices) {
-            output.0[4 * i..4 * i + 4].copy_from_slice(&choices[class]);
-        }
-    }
-}
-
-/// Chooses one of four values for each sample, with the bits of `choose_limits`.
-fn choose(masks: &[Row; 3], &[first, second, third, fourth]: &[i16; 4], output: &mut Row) {
-    // What turns the first one into the others
-    let steps = [first ^ second, first ^ third, first ^ second ^ third ^ fourth];
-    for x in 0..PART {
-        output[x] =
-            first ^ (masks[0][x] & steps[0]) ^ (masks[1][x] & steps[1]) ^ (masks[2][x] & steps[2]);
-    }
-}
-
-/// Puts the values of two features next to each other.
-fn interleave(first: &Row, second: &Row, output: &mut Pairs) {
-    for (output, (&first, &second)) in output.0.iter_mut().zip(first.iter().zip(second)) {
-        *output = [first, second];
-    }
-}
-
-/// Multiplies the values of two features with their weights for three sums.
-fn multiply(values: &Pairs, weights: &[Pairs; 3], output: &mut Aligned<[[i32; PART]; 3]>) {
-    for x in 0..PART {
-        let values = values.0[x];
-        for i in 0..3 {
-            let weights = weights[i].0[x];
-            output.0[i][x] = i32::from(values[0]) * i32::from(weights[0])
-                + i32::from(values[1]) * i32::from(weights[1]);
-        }
-    }
-}
-
-/// A row of a part, moved by some rows and columns. If the part is smaller, there are other samples
-/// at the end.
+/// Chooses the weights for the samples of two rows. There is a class for each four of them.
 #[inline(always)]
-fn full_row(source: &Stripe, place: (usize, usize), step: (isize, isize)) -> &[u16; PART] {
-    source.row(place, step, PART).try_into().expect("this is the size of the row")
+fn choose_weights(choices: &[Choices], classes: &[usize; LANES / 4], output: &mut Weights) {
+    for (output, choices) in output.iter_mut().zip(choices) {
+        for (output, choices) in output.iter_mut().zip(choices) {
+            for (i, &class) in classes.iter().enumerate() {
+                let weights = choices[class % (CLASSES * CLASSES)].as_flattened();
+                output[i % 2][i / 2 * 8..][..8].copy_from_slice(weights);
+            }
+        }
+    }
 }
 
-/// How much two neighbors of each sample differ from it, up to some limits.
-fn find_differences(
-    [middle, first, second]: [&[u16; PART]; 3],
-    limits: &Row,
-    shift: u8,
-    output: &mut Row,
+dispatch! {
+    fn correct(guided: &Guided, source: &Stripe, part: &Area, output: &mut Corrections)
+        = correct_with;
+}
+
+#[inline(always)]
+fn correct_with<S: Simd>(
+    simd: S,
+    guided: &Guided,
+    source: &Stripe,
+    part: &Area,
+    output: &mut Corrections,
 ) {
-    for x in 0..PART {
-        let difference = |sample: u16| {
-            ((sample as i16 - middle[x] as i16) << shift).max(-limits[x]).min(limits[x])
-        };
-        output[x] = (difference(first[x]) + difference(second[x])).clamp(-512, 511);
+    let mut changes = [[[0; PART + LANES]; PART + 2]; DIRECTIONS.len()];
+    find_changes(simd, source, part, &mut changes);
+    let mut weights: Weights = [[[[0; LANES]; 2]; 3]; PAIRS];
+    for i in (0..part.y.len()).step_by(2) {
+        // The sums of four rows, starting one before these two.
+        let mut columns = [[0; PART + LANES]; DIRECTIONS.len()];
+        for (columns, changes) in columns.iter_mut().zip(&changes) {
+            for x in (0..part.x.len() + 2).step_by(LANES) {
+                let mut sum = simd.shorts(0);
+                for row in &changes[i..i + 4] {
+                    sum = sum + simd.load(&row[x..]);
+                }
+                sum.store(&mut columns[x..]);
+            }
+        }
+        for x in (0..part.x.len()).step_by(LANES) {
+            // These features are the same for both rows.
+            let mut sums = [simd.shorts(0); DIRECTIONS.len()];
+            for (sum, columns) in sums.iter_mut().zip(&columns) {
+                *sum = add_squares(simd, &columns[x..]);
+            }
+            // The directions in which the picture changes most say which limits and weights to use.
+            let is_first = sums[0].max(sums[1]).is_equal(sums[1]);
+            let is_second = sums[2].max(sums[3]).is_equal(sums[3]);
+            let masks = [is_first, is_second, is_first & is_second];
+            choose_weights(&guided.weights, &find_classes([is_first, is_second]), &mut weights);
+            let mut limits = [simd.shorts(0); FEATURES];
+            for (limits, values) in limits.iter_mut().zip(guided.limits) {
+                *limits = choose(simd, masks, values);
+            }
+            let shift = if guided.bit_depth == 8 { 2 } else { 4 };
+            for (sum, &limits) in sums.iter_mut().zip(&limits[PLACES.len()..]) {
+                *sum = sum.shift_right(shift).min(limits);
+            }
+            for j in 0..2 {
+                let place = (part.x.start + x, part.y.start + i + j);
+                let totals = add_features(simd, guided, source, place, (&limits, &sums), &weights);
+                look_up(simd, guided, totals, &mut output[i + j][x..]);
+            }
+        }
     }
+}
+
+/// The three sums for each of 16 samples, in the order of `Shorts::interleave`.
+#[inline(always)]
+fn add_features<S: Simd>(
+    simd: S,
+    guided: &Guided,
+    source: &Stripe,
+    place: (usize, usize),
+    (limits, sums): (&[S::Shorts; FEATURES], &[S::Shorts; DIRECTIONS.len()]),
+    weights: &Weights,
+) -> [[S::Ints; 2]; 3] {
+    let mut totals = [[simd.ints(0); 2]; 3];
+    for (totals, &bias) in totals.iter_mut().zip(guided.biases) {
+        *totals = [simd.ints(i32::from(bias)); 2];
+    }
+    let shift = 10 - u32::from(guided.bit_depth);
+    let middle = simd.load(source.row(place, (0, 0), LANES));
+    for (k, weights) in weights.iter().enumerate() {
+        let mut features = [simd.shorts(0); 2];
+        for (feature, k) in features.iter_mut().zip(2 * k..) {
+            if k >= PLACES.len() {
+                *feature = sums[k - PLACES.len()];
+                continue;
+            }
+            // How much the neighbors differ, up to some limits.
+            let (down, right) = PLACES[k];
+            let (lowest, highest) = (simd.shorts(0) - limits[k], limits[k]);
+            for step in [(down, right), (-down, -right)] {
+                let neighbors = simd.load(source.row(place, step, LANES));
+                let differences = (neighbors - middle).shift_left(shift);
+                *feature = *feature + differences.clamp(lowest, highest);
+            }
+            *feature = feature.clamp(simd.shorts(-512), simd.shorts(511));
+        }
+        let features = features[0].interleave(features[1]);
+        for (totals, weights) in totals.iter_mut().zip(weights) {
+            for i in 0..2 {
+                totals[i] = totals[i] + features[i].multiply_pairs(simd.load(&weights[i]));
+            }
+        }
+    }
+    totals
+}
+
+/// Finds the corrections for three sums at each sample. The table has twice as many steps for each
+/// of them as there are on one side of zero.
+#[inline(always)]
+fn look_up<S: Simd>(simd: S, guided: &Guided, totals: [[S::Ints; 2]; 3], output: &mut [i8]) {
+    const BITS: u32 = 15;
+    let steps = guided.steps as i16;
+    let mut places = simd.shorts(0);
+    for mut totals in totals {
+        for total in &mut totals {
+            // This is faster than a multiplication.
+            let scaled = match steps {
+                8 => total.shift_left(3),
+                _ => total.shift_left(2) + *total,
+            };
+            let sizes = (scaled.abs() + simd.ints(1 << (BITS - 1))).shift_right(BITS);
+            *total = sizes.with_sign_of(scaled);
+        }
+        let step = totals[0].pack(totals[1]).clamp(simd.shorts(-steps), simd.shorts(steps - 1));
+        places = places.multiply(simd.shorts(2 * steps)) + step + simd.shorts(steps);
+    }
+    let mut numbers = [0u16; LANES];
+    places.store(&mut numbers);
+    for i in 0..LANES {
+        output[i] = guided.corrections[usize::from(numbers[i])];
+    }
+}
+
+/// Which weights to use for each four samples. All bits of the numbers in the masks are the same.
+#[inline(always)]
+fn find_classes<V: Shorts>(masks: [V; 2]) -> [usize; LANES / 4] {
+    let mut numbers = [[0u16; LANES]; 2];
+    masks[0].store(&mut numbers[0]);
+    masks[1].store(&mut numbers[1]);
+    let mut classes = [0; LANES / 4];
+    for (i, class) in classes.iter_mut().enumerate() {
+        let bit = |mask: usize, i: usize| usize::from(numbers[mask][i] & 1);
+        let at = |i: usize| bit(0, i) + 2 * bit(1, i);
+        *class = at(4 * i) + CLASSES * at(4 * i + 2);
+    }
+    classes
+}
+
+/// Chooses one of four values for each sample. The last mask is for those that are in both others.
+#[inline(always)]
+fn choose<S: Simd>(
+    simd: S,
+    masks: [S::Shorts; 3],
+    &[first, second, third, fourth]: &[i16; CLASSES],
+) -> S::Shorts {
+    // What turns the first one into the others
+    let steps = [second - first, third - first, fourth - second - third + first];
+    let mut value = simd.shorts(first);
+    for i in 0..3 {
+        value = value + (masks[i] & simd.shorts(steps[i]));
+    }
+    value
 }
 
 /// How much samples differ from their neighbors, for a part of the frame and one more sample on
 /// each side.
-type Changes = [[i16; PART + 2]; PART + 2];
+type Changes = [[i16; PART + LANES]; PART + 2];
 
 /// How much each sample differs from those on both sides of it, for each direction.
-fn find_changes(source: &Stripe, part: &Area) -> [Changes; 4] {
-    let mut changes = [[[0; PART + 2]; PART + 2]; 4];
+#[inline(always)]
+fn find_changes<S: Simd>(
+    simd: S,
+    source: &Stripe,
+    part: &Area,
+    changes: &mut [Changes; DIRECTIONS.len()],
+) {
     let start = (part.x.start, part.y.start);
-    for (changes, (down, right)) in changes.iter_mut().zip(DIRECTIONS) {
-        for (i, changes) in changes[..part.y.len() + 2].iter_mut().enumerate() {
-            let row = |down: isize, right: isize| -> &[u16; PART + 2] {
-                let row = source.row(start, (i as isize - 1 + down, right - 1), PART + 2);
-                row.try_into().expect("this is the size of the row")
-            };
-            let (first, middle, last) = (row(down, right), row(0, 0), row(-down, -right));
-            for x in 0..PART + 2 {
-                changes[x] = (2 * middle[x] as i16 - (first[x] + last[x]) as i16).abs();
+    for i in 0..part.y.len() + 2 {
+        for x in (0..part.x.len() + 2).step_by(LANES) {
+            let (y, x_step) = (i as isize - 1, x as isize - 1);
+            let middle = simd.load(source.row(start, (y, x_step), LANES));
+            for (changes, (down, right)) in changes.iter_mut().zip(DIRECTIONS) {
+                let first = simd.load(source.row(start, (y + down, x_step + right), LANES));
+                let last = simd.load(source.row(start, (y - down, x_step - right), LANES));
+                (middle + middle - first - last).abs().store(&mut changes[i][x..]);
             }
         }
     }
-    changes
 }
 
 /// Finds the sums over the 4x4 samples around each square of 2x2 samples, for all of its samples.
-fn add_squares(rows: &[[i16; PART + 2]], output: &mut Row) {
-    let mut columns = [0; PART + 2];
-    for row in rows {
-        columns.iter_mut().zip(row).for_each(|(sum, &value)| *sum += value);
+/// There is a sum for each column, starting one before the first square.
+#[inline(always)]
+fn add_squares<S: Simd>(simd: S, columns: &[i16]) -> S::Shorts {
+    let mut sum = simd.load(columns);
+    for i in 1..4 {
+        sum = sum + simd.load(&columns[i..]);
     }
-    for (i, output) in output.chunks_exact_mut(2).enumerate() {
-        output.fill(columns[2 * i..2 * i + 4].iter().sum());
-    }
+    sum.repeat_first()
 }

@@ -164,7 +164,10 @@ pub fn packets(data: &[u8]) -> Vec<Vec<u8>> {
 }
 
 pub fn decode(data: &[u8]) -> Result<Vec<Frame>, DecodeError> {
-    let mut decoder = Decoder::new();
+    decode_with(Decoder::new(), data)
+}
+
+pub fn decode_with(mut decoder: Decoder, data: &[u8]) -> Result<Vec<Frame>, DecodeError> {
     let mut frames = Vec::new();
     for packet in StreamReader::new(data)? {
         frames.extend(decoder.decode(packet?)?);

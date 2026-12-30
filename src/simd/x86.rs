@@ -1,7 +1,7 @@
 //! Vectors for x86 processors.
 #![allow(unsafe_code)]
 
-use super::{first, first_mut, Ints, Short, Shorts, Simd};
+use super::{first, first_mut, Ints, Short, Shorts, Simd, LANES};
 use std::arch::x86_64::*;
 use std::ops::{Add, BitAnd, Sub};
 
@@ -57,7 +57,17 @@ impl Simd for Avx2 {
 
     #[inline(always)]
     fn load<T: Short>(self, values: &[T]) -> Shorts16 {
-        run!(Shorts16(_mm256_loadu_si256(first(values).as_ptr().cast())))
+        let values: &[T; LANES] = first(values);
+        run!(Shorts16(_mm256_loadu_si256(values.as_ptr().cast())))
+    }
+
+    #[inline(always)]
+    fn load_two<T: Short>(self, one: &[T], other: &[T]) -> Shorts16 {
+        let (one, other): (&[T; 8], &[T; 8]) = (first(one), first(other));
+        run!(Shorts16(_mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_loadu_si128(one.as_ptr().cast())),
+            _mm_loadu_si128(other.as_ptr().cast()),
+        )))
     }
 }
 
@@ -91,12 +101,18 @@ impl Shorts for Shorts16 {
 
     #[inline(always)]
     fn store<T: Short>(self, output: &mut [T]) {
-        run!(_mm256_storeu_si256(first_mut(output).as_mut_ptr().cast(), self.0))
+        let output: &mut [T; LANES] = first_mut(output);
+        run!(_mm256_storeu_si256(output.as_mut_ptr().cast(), self.0))
     }
 
     #[inline(always)]
     fn min(self, other: Self) -> Self {
         run!(Shorts16(_mm256_min_epi16(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn min_unsigned(self, other: Self) -> Self {
+        run!(Shorts16(_mm256_min_epu16(self.0, other.0)))
     }
 
     #[inline(always)]
@@ -130,6 +146,11 @@ impl Shorts for Shorts16 {
     }
 
     #[inline(always)]
+    fn shift_right_unsigned(self, bits: u32) -> Self {
+        run!(Shorts16(_mm256_srl_epi16(self.0, count(bits))))
+    }
+
+    #[inline(always)]
     fn with_sign_of(self, other: Self) -> Self {
         run!(Shorts16(_mm256_sign_epi16(self.0, other.0)))
     }
@@ -145,8 +166,8 @@ impl Shorts for Shorts16 {
     }
 
     #[inline(always)]
-    fn replace(self, mask: Self, other: Self) -> Self {
-        run!(Shorts16(_mm256_blendv_epi8(self.0, other.0, mask.0)))
+    fn repeat_first(self) -> Self {
+        run!(Shorts16(_mm256_blend_epi16::<0b1010_1010>(self.0, _mm256_slli_epi32::<16>(self.0),)))
     }
 
     #[inline(always)]
@@ -169,6 +190,36 @@ impl Ints for Ints8 {
     #[inline(always)]
     fn shift_right(self, bits: u32) -> Self {
         run!(Ints8(_mm256_sra_epi32(self.0, count(bits))))
+    }
+
+    #[inline(always)]
+    fn shift_left(self, bits: u32) -> Self {
+        run!(Ints8(_mm256_sll_epi32(self.0, count(bits))))
+    }
+
+    #[inline(always)]
+    fn multiply(self, other: Self) -> Self {
+        run!(Ints8(_mm256_mullo_epi32(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        run!(Ints8(_mm256_abs_epi32(self.0)))
+    }
+
+    #[inline(always)]
+    fn with_sign_of(self, other: Self) -> Self {
+        run!(Ints8(_mm256_sign_epi32(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn sum(self) -> i32 {
+        run!(
+            let half = _mm256_extracti128_si256::<1>(self.0);
+            let four = _mm_add_epi32(_mm256_castsi256_si128(self.0), half);
+            let two = _mm_add_epi32(four, _mm_unpackhi_epi64(four, four));
+            _mm_cvtsi128_si32(_mm_add_epi32(two, _mm_shuffle_epi32::<1>(two)))
+        )
     }
 
     #[inline(always)]

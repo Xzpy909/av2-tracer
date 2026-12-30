@@ -3,6 +3,7 @@
 
 use super::{Area, Context};
 use crate::grid::{Band, Grid};
+use crate::simd::{dispatch, Ints, Shorts, Simd, LANES};
 use std::ops::Range;
 
 /// The first two steps along each of eight directions, as rows and columns.
@@ -21,11 +22,12 @@ const DIRECTIONS: [[(isize, isize); 2]; 8] = [
 const NARROW_DIRECTIONS: [usize; 8] = [7, 0, 2, 4, 5, 6, 6, 6];
 const LOW_DIRECTIONS: [usize; 8] = [1, 2, 2, 2, 3, 4, 6, 0];
 
-/// Stands for samples that must not be used.
-const MISSING: i16 = -1;
+/// Stands for samples that must not be used. As a number with a sign it is lower than all samples,
+/// and without one it is higher. The difference is so large that it does not count.
+const MISSING: u16 = 0x8001;
 
-/// Columns in a block together with two samples on each side.
-const STRIDE: usize = 12;
+/// Columns in a block together with two samples on each side, and a few more to load vectors.
+const STRIDE: usize = 16;
 
 /// How to filter a block.
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +68,12 @@ pub(crate) fn filter(
                     continue;
                 }
                 let strength = &cdef.strengths[usize::from(choice)];
-                let texture = Texture::new(&source[0], x, y, depth_shift);
+                // Only the primary filter has a direction.
+                let texture = if strength.luma.0 == 0 && strength.chroma.0 == 0 {
+                    Texture { direction: 0, contrast: 0 }
+                } else {
+                    Texture::new(&source[0], x, y, depth_shift)
+                };
                 let block = Area { x: x..x + 8, y: y..y + 8 };
                 let settings = Settings::luma(strength.luma, cdef.damping, texture, depth_shift);
                 filter_block(&source[0], &mut output[0], &block, region, &settings);
@@ -143,54 +150,97 @@ impl Settings {
 
 impl Texture {
     pub fn new(plane: &Grid<u16>, x: usize, y: usize, depth_shift: u32) -> Self {
-        // The sums over the lines of the block in each direction.
-        let mut sums = [[0i32; 15]; 8];
-        for i in 0..8 {
-            for (j, &sample) in plane.row(y + i, x..x + 8).iter().enumerate() {
-                let value = i32::from(sample >> depth_shift) - 128;
-                sums[0][i + j] += value;
-                sums[1][i + j / 2] += value;
-                sums[2][i] += value;
-                sums[3][3 + i - j / 2] += value;
-                sums[4][7 + i - j] += value;
-                sums[5][3 - i / 2 + j] += value;
-                sums[6][j] += value;
-                sums[7][i / 2 + j] += value;
-            }
+        let mut samples = [[0; 8]; 8];
+        for (i, samples) in samples.iter_mut().enumerate() {
+            *samples = *plane.tail(y + i, x).first_chunk().expect("blocks are inside of the plane");
         }
-        // The squares are divided by the number of samples in the line, as a part of 840.
-        let square = |value: i32, samples: i32| value * value * (840 / samples);
-        let mut scores = [0; 8];
-        for (direction, (score, sums)) in scores.iter_mut().zip(&sums).enumerate() {
-            *score = match direction {
-                2 | 6 => sums[..8].iter().map(|&sum| square(sum, 8)).sum(),
-                0 | 4 => (0..15).map(|i| square(sums[i], 8 - (i as i32 - 7).abs())).sum(),
-                _ => (0..11)
-                    .map(|i| square(sums[i], (2 * (i as i32).min(10 - i as i32) + 2).min(8)))
-                    .sum(),
-            };
-        }
-        let mut best = 0;
-        for direction in 1..8 {
-            if scores[direction] > scores[best] {
-                best = direction;
-            }
-        }
-        let contrast = (scores[best] - scores[(best + 4) % 8]) >> 10;
-        Texture { direction: best, contrast }
+        find_texture(&samples, depth_shift)
     }
 }
 
-/// Limits a difference. Large ones are likely to be real edges, so they count less.
+/// Zeros, a part of a block, and more zeros, to load it from any place.
+type Padded = [i16; 32];
+
+dispatch! {
+    fn find_texture(samples: &[[u16; 8]; 8], depth_shift: u32) -> Texture = find_texture_with;
+}
+
 #[inline(always)]
-fn constrain(difference: i16, strength: i16, shift: u32) -> i16 {
-    let size = difference.abs();
-    let limited = size.min((strength - (size >> shift)).max(0));
-    if difference < 0 {
-        -limited
-    } else {
-        limited
+fn find_texture_with<S: Simd>(simd: S, samples: &[[u16; 8]; 8], depth_shift: u32) -> Texture {
+    // The squares are divided by the number of samples in the line, as a part of 840.
+    const DIAGONAL: [i16; 16] =
+        [840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840, 0];
+    const STEEP: [i16; 16] = [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0, 0];
+    const STRAIGHT: [i16; 16] = [105, 105, 105, 105, 105, 105, 105, 105, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut rows: [Padded; 8] = [[0; 32]; 8];
+    // The sums of two samples next to each other, of two in a column, and of whole rows.
+    let mut pairs: [Padded; 8] = [[0; 32]; 8];
+    let mut row_pairs: [Padded; 4] = [[0; 32]; 4];
+    let mut row_sums = [0i16; 16];
+    for i in 0..8 {
+        for j in 0..8 {
+            let value = (samples[i][j] >> depth_shift) as i16 - 128;
+            rows[i][8 + j] = value;
+        }
+        for j in 0..4 {
+            pairs[i][8 + j] = rows[i][8 + 2 * j] + rows[i][9 + 2 * j];
+        }
+        row_sums[i] = pairs[i][8] + pairs[i][9] + pairs[i][10] + pairs[i][11];
     }
+    for i in 0..4 {
+        for j in 0..8 {
+            row_pairs[i][8 + j] = rows[2 * i][8 + j] + rows[2 * i + 1][8 + j];
+        }
+    }
+    // The sums over the lines of the block in each direction. Some are in the opposite order, which
+    // changes nothing.
+    let mut sums = [simd.shorts(0); 8];
+    for i in 0..8 {
+        sums[0] = sums[0] + simd.load(&rows[i][8 - i..]);
+        sums[4] = sums[4] + simd.load(&rows[i][1 + i..]);
+        sums[1] = sums[1] + simd.load(&pairs[i][8 - i..]);
+        sums[3] = sums[3] + simd.load(&pairs[i][1 + i..]);
+    }
+    for i in 0..4 {
+        sums[5] = sums[5] + simd.load(&row_pairs[i][5 + i..]);
+        sums[6] = sums[6] + simd.load(&row_pairs[i][8..]);
+        sums[7] = sums[7] + simd.load(&row_pairs[i][8 - i..]);
+    }
+    sums[2] = simd.load(&row_sums);
+
+    let (zero, first) = (simd.shorts(0), simd.pairs(1, 0));
+    let mut scores = [0; 8];
+    for direction in 0..8 {
+        let factors = match direction {
+            2 | 6 => &STRAIGHT,
+            0 | 4 => &DIAGONAL,
+            _ => &STEEP,
+        };
+        let sums = sums[direction].interleave(zero);
+        let factors = simd.load(factors).interleave(zero);
+        let mut score = simd.ints(0);
+        for i in 0..2 {
+            let squares = sums[i].multiply_pairs(sums[i]);
+            score = score + squares.multiply(factors[i].multiply_pairs(first));
+        }
+        scores[direction] = score.sum();
+    }
+    let mut best = 0;
+    for direction in 1..8 {
+        if scores[direction] > scores[best] {
+            best = direction;
+        }
+    }
+    let contrast = (scores[best] - scores[(best + 4) % 8]) >> 10;
+    Texture { direction: best, contrast }
+}
+
+/// Limits differences. Large ones are likely to be real edges, so they count less.
+#[inline(always)]
+fn constrain<V: Shorts>(differences: V, strength: V, shift: u32) -> V {
+    let sizes = differences.abs();
+    let limits = strength.reduce(sizes.shift_right_unsigned(shift));
+    sizes.min_unsigned(limits).with_sign_of(differences)
 }
 
 /// Filters a block with samples from its region.
@@ -204,7 +254,19 @@ fn filter_block(
     if settings.primary == 0 && settings.secondary == 0 {
         return;
     }
-    let samples = Surroundings::new(source, block, region).filter(settings);
+    let (x, y) = (block.x.start, block.y.start);
+    let is_inside = x >= region.x.start + 2
+        && y >= region.y.start + 2
+        && block.x.end + 2 <= region.x.end
+        && block.y.end + 2 <= region.y.end
+        // There is always this much memory after the last sample.
+        && y + block.y.len() + 3 <= source.rows();
+    let size = (block.x.len(), block.y.len());
+    let samples = if is_inside {
+        filter_samples(source.tail(y - 2, x - 2), source.stride(), size, settings)
+    } else {
+        Surroundings::new(source, block, region).filter(settings)
+    };
     let width = block.x.len();
     for (y, samples) in block.y.clone().zip(samples.chunks_exact(width)) {
         for (output, &sample) in output.row_mut(y, block.x.clone()).iter_mut().zip(samples) {
@@ -215,76 +277,126 @@ fn filter_block(
 
 /// The samples of a block and two more on each side.
 pub(crate) struct Surroundings {
-    samples: [i16; STRIDE * STRIDE],
+    samples: [u16; STRIDE * (STRIDE - 3)],
     width: usize,
     height: usize,
 }
 
 impl Surroundings {
     pub fn new(source: &Grid<u16>, block: &Area, region: &Area) -> Self {
-        let mut samples = [MISSING; STRIDE * STRIDE];
+        let mut samples = [MISSING; STRIDE * (STRIDE - 3)];
         let (x, y) = (block.x.start, block.y.start);
         let columns = x.saturating_sub(2).max(region.x.start)..(block.x.end + 2).min(region.x.end);
         let rows = y.saturating_sub(2).max(region.y.start)..(block.y.end + 2).min(region.y.end);
         for row in rows {
             let at = (row + 2 - y) * STRIDE + columns.start + 2 - x;
-            let columns = columns.clone();
-            let samples = &mut samples[at..at + columns.len()];
-            for (sample, &source) in samples.iter_mut().zip(source.row(row, columns)) {
-                *sample = source as i16;
-            }
+            samples[at..at + columns.len()].copy_from_slice(source.row(row, columns.clone()));
         }
         Surroundings { samples, width: block.x.len(), height: block.y.len() }
     }
 
     /// Gives the filtered samples of the block, row after row.
     pub fn filter(&self, settings: &Settings) -> [i16; 64] {
-        let &Settings { primary, secondary, damping, direction, depth_shift } = settings;
-        let shift = |strength: i32| damping.saturating_sub(strength.max(1).ilog2());
-        let offset = |(row, column): (isize, isize)| row * STRIDE as isize + column;
-        let is_odd = primary >> depth_shift & 1 == 1;
-        let weights = if is_odd { [3, 3] } else { [4, 2] };
-        // The distance of each pair of neighbors, their weight, and the strength.
-        let mut steps = [(0, 0i16, 0i16, 0); 6];
-        for i in 0..2 {
-            let step = |turn: usize| offset(DIRECTIONS[(direction + turn) % 8][i]);
-            let weight = 2 - i as i16;
-            steps[3 * i] = (step(0), weights[i], primary as i16, shift(primary));
-            steps[3 * i + 1] = (step(2), weight, secondary as i16, shift(secondary));
-            steps[3 * i + 2] = (step(6), weight, secondary as i16, shift(secondary));
-        }
+        filter_samples(&self.samples, STRIDE, (self.width, self.height), settings)
+    }
+}
 
-        // All samples of the block at once, with room for the largest one. Compilers can turn
-        // loops over them into fast instructions.
-        let width = self.width;
-        let count = width * self.height;
-        let line = |step: isize| {
-            let mut values = [0i16; 64];
-            for (i, values) in values[..count].chunks_exact_mut(width).enumerate() {
-                let at = ((i + 2) * STRIDE + 2).wrapping_add_signed(step);
-                values.copy_from_slice(&self.samples[at..at + width]);
-            }
-            values
-        };
-        let middle = line(0);
-        let (mut sums, mut min, mut max) = ([0i16; 64], middle, middle);
-        for (step, weight, strength, shift) in steps {
+dispatch! {
+    /// Filters a block that starts in the third row and column of `samples`. There have to be eight
+    /// samples from each place on that the filter uses. Gives the results row after row.
+    fn filter_samples(
+        samples: &[u16],
+        stride: usize,
+        size: (usize, usize),
+        settings: &Settings,
+    ) -> [i16; 64] = filter_samples_with;
+}
+
+#[inline(always)]
+fn filter_samples_with<S: Simd>(
+    simd: S,
+    samples: &[u16],
+    stride: usize,
+    (width, height): (usize, usize),
+    settings: &Settings,
+) -> [i16; 64] {
+    let &Settings { primary, secondary, damping, direction, depth_shift } = settings;
+    let is_odd = primary >> depth_shift & 1 == 1;
+    let weights = if is_odd { [3, 3] } else { [4, 2] };
+    // The offset of each pair of neighbors, and their weight: first for the primary filter.
+    let mut steps = [(0isize, 0i16); 6];
+    for i in 0..2 {
+        for (j, turn) in [0, 2, 6].into_iter().enumerate() {
+            let (row, column) = DIRECTIONS[(direction + turn) % 8][i];
+            let weight = if j == 0 { weights[i] } else { 2 - i as i16 };
+            steps[2 * j + i] = (row * stride as isize + column, weight);
+        }
+    }
+    let mut output = [0; 64];
+    let count = width * height;
+    // A single filter never leaves the range of the samples.
+    let has_both = primary != 0 && secondary != 0;
+    let used = if primary == 0 {
+        2..6
+    } else if secondary == 0 {
+        0..2
+    } else {
+        0..6
+    };
+    let strengths = [primary, secondary]
+        .map(|strength| (strength as i16, damping.saturating_sub(strength.max(1).ilog2())));
+    let start = 2 * stride + 2;
+    let mut i = 0;
+    while i < count {
+        // The first of the 16 samples
+        let at = start + i / width * stride;
+        let middle = load_rows(simd, samples, at, stride, width);
+        let mut sums = simd.shorts(0);
+        let (mut min, mut max) = (middle, middle);
+        for k in used.clone() {
+            let (step, weight) = steps[k];
+            let (strength, shift) = strengths[usize::from(k >= 2)];
+            let strength = simd.shorts(strength);
+            let mut both = simd.shorts(0);
             for step in [step, -step] {
-                let neighbors = line(step);
-                for i in 0..64 {
-                    let is_missing = neighbors[i] == MISSING;
-                    let neighbor = if is_missing { middle[i] } else { neighbors[i] };
-                    min[i] = min[i].min(neighbor);
-                    max[i] = max[i].max(neighbor);
-                    sums[i] += weight * constrain(neighbor - middle[i], strength, shift);
+                let neighbors =
+                    load_rows(simd, samples, at.wrapping_add_signed(step), stride, width);
+                both = both + constrain(neighbors - middle, strength, shift);
+                if has_both {
+                    min = min.min_unsigned(neighbors);
+                    max = max.max(neighbors);
                 }
             }
+            sums = sums + both.multiply(simd.shorts(weight));
         }
-        std::array::from_fn(|i| {
-            let change = (8 + sums[i] - i16::from(sums[i] < 0)) >> 4;
-            (middle[i] + change).clamp(min[i], max[i])
-        })
+        let change = (sums + simd.shorts(8) + sums.shift_right(15)).shift_right(4);
+        let mut result = middle + change;
+        if has_both {
+            result = result.clamp(min, max);
+        }
+        result.store(&mut output[i..]);
+        i += LANES;
     }
+    output
+}
+
+/// Loads 16 samples of a block: two rows, or four if they are short.
+#[inline(always)]
+fn load_rows<S: Simd>(
+    simd: S,
+    samples: &[u16],
+    at: usize,
+    stride: usize,
+    width: usize,
+) -> S::Shorts {
+    if width == 8 {
+        return simd.load_two(&samples[at..], &samples[at + stride..]);
+    }
+    let mut rows = [0; LANES];
+    for (i, row) in rows.chunks_exact_mut(4).enumerate() {
+        row.copy_from_slice(&samples[at + i * stride..][..4]);
+    }
+    simd.load(&rows)
 }
 
 #[cfg(test)]
@@ -310,7 +422,12 @@ mod tests {
 
     #[test]
     fn large_differences_count_less() {
-        let results = [0, 2, -4, 8, 40].map(|difference| constrain(difference, 4, 2));
-        assert_eq!(results, [0, 2, -3, 2, 0]);
+        let simd = crate::simd::Portable;
+        let results = [0, 2, -4, 8, 40, MISSING as i16].map(|difference| {
+            let mut results = [0i16; LANES];
+            constrain(simd.shorts(difference), simd.shorts(4), 2).store(&mut results);
+            results[0]
+        });
+        assert_eq!(results, [0, 2, -3, 2, 0, 0]);
     }
 }

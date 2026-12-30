@@ -38,6 +38,8 @@ pub(crate) trait Simd: Copy {
     /// Repeats a number.
     fn ints(self, value: i32) -> Self::Ints;
     fn load<T: Short>(self, values: &[T]) -> Self::Shorts;
+    /// Loads 8 numbers from each of two places.
+    fn load_two<T: Short>(self, first: &[T], second: &[T]) -> Self::Shorts;
 }
 
 /// Whole numbers with 16 bits. If a result is too large, its upper bits are lost.
@@ -48,6 +50,8 @@ pub(crate) trait Shorts:
 
     fn store<T: Short>(self, output: &mut [T]);
     fn min(self, other: Self) -> Self;
+    /// The same for numbers from 0 to 65535.
+    fn min_unsigned(self, other: Self) -> Self;
     fn max(self, other: Self) -> Self;
     #[inline(always)]
     fn clamp(self, lowest: Self, highest: Self) -> Self {
@@ -61,16 +65,18 @@ pub(crate) trait Shorts:
     fn shift_left(self, bits: u32) -> Self;
     /// Divides by a power of two, and rounds down.
     fn shift_right(self, bits: u32) -> Self;
+    /// The same for numbers from 0 to 65535.
+    fn shift_right_unsigned(self, bits: u32) -> Self;
     /// Negates the numbers where the others are negative, and makes them zero where those are.
     fn with_sign_of(self, other: Self) -> Self;
     /// Compares each number: sets all bits of those that are larger than the others, and none of
     /// the rest. The result can be used as a mask.
     fn is_above(self, other: Self) -> Self;
     fn is_equal(self, other: Self) -> Self;
-    /// Takes the numbers from the other vector where the mask is set.
-    fn replace(self, mask: Self, other: Self) -> Self;
-    /// Takes numbers from both vectors in turns. Only [`Ints::pack`] and vectors that were made in
-    /// the same way have to know their order.
+    /// Replaces each second number by the one before.
+    fn repeat_first(self) -> Self;
+    /// Takes numbers from both vectors in turns. The first result has the numbers 0 to 3 and 8 to 11
+    /// of each, and the second one the others.
     fn interleave(self, other: Self) -> [Self; 2];
     /// Multiplies the numbers of both vectors, and adds the products of neighbors.
     fn multiply_pairs(self, other: Self) -> Self::Ints;
@@ -80,7 +86,14 @@ pub(crate) trait Shorts:
 pub(crate) trait Ints: Copy + Add<Output = Self> + Sub<Output = Self> {
     type Shorts;
 
+    fn shift_left(self, bits: u32) -> Self;
     fn shift_right(self, bits: u32) -> Self;
+    /// Multiplies the numbers of both vectors. The upper bits of the products are lost.
+    fn multiply(self, other: Self) -> Self;
+    fn abs(self) -> Self;
+    /// Negates the numbers where the others are negative, and makes them zero where those are.
+    fn with_sign_of(self, other: Self) -> Self;
+    fn sum(self) -> i32;
     /// Turns the results for both vectors of [`Shorts::interleave`] into one vector with the usual
     /// order. Numbers that need more than 16 bits become the closest one that does not.
     fn pack(self, other: Self) -> Self::Shorts;
@@ -118,12 +131,12 @@ shorts!(i16 u16);
 
 /// The first values, which have to be there.
 #[inline(always)]
-fn first<T>(values: &[T]) -> &[T; LANES] {
+fn first<T, const N: usize>(values: &[T]) -> &[T; N] {
     values.first_chunk().expect("there are enough values")
 }
 
 #[inline(always)]
-fn first_mut<T>(values: &mut [T]) -> &mut [T; LANES] {
+fn first_mut<T, const N: usize>(values: &mut [T]) -> &mut [T; N] {
     values.first_chunk_mut().expect("there is enough room")
 }
 
@@ -187,16 +200,23 @@ mod tests {
         for vector in [a.multiply(b), a.shift_left(3), a.shift_right(5), a.with_sign_of(b)] {
             add(vector);
         }
+        add(a.min_unsigned(b));
+        add(a.shift_right_unsigned(5));
+        add(a.repeat_first());
         add(a.is_above(b));
         add(a.is_equal(b));
-        add(a.replace(a.is_above(b), b));
         add(simd.shorts(7) + simd.pairs(1, -2));
+        add(simd.load_two(&[1i16, 2, 3, 4, 5, 6, 7, 8, 9], &[9i16, 8, 7, 6, 5, 4, 3, 2]));
         let [first, second] = a.interleave(b);
         let factors = simd.pairs(-300, 5);
         let sum = |vector: S::Shorts| {
             (vector.multiply_pairs(factors) + simd.ints(9) - simd.ints(4)).shift_right(6)
         };
         add(sum(first).pack(sum(second)));
+        let [first, second] = [first, second].map(|vector| vector.multiply_pairs(factors));
+        add(first.abs().shift_right(9).pack(second.shift_left(3).with_sign_of(first)));
+        add(first.multiply(second).shift_right(12).pack(first));
+        add(simd.shorts((first.sum() >> 8) as i16));
     }
 
     dispatch! {
