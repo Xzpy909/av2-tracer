@@ -16,6 +16,6 @@
 - Screenshots and drawings need about a third of the data, because the encoder has palettes and copies
   letters and other shapes that repeat. Without loss, they are less than half as large.
 - Fixed errors in the decoder with some very narrow or flat videos
-- Videos decode about 1.6 times as fast on processors with AVX2. The decoder now also uses several
+- Videos decode about 1.5 times as fast on processors with AVX2. The decoder now also uses several
   threads (`Decoder::set_threads`, `av2dec --threads`): with 4 of them, it is about 2.4 times as fast.
 - All programs have `--version`
