@@ -111,14 +111,14 @@ pub(crate) fn keeps_cdfs(header: &FrameHeader, tile: usize) -> bool {
 impl StoredFrame {
     /// Puts together what later frames can use from a frame that went through all filters. `ends`
     /// are the probabilities at the end of those tiles that `keeps_cdfs` is true for, and `start`
-    /// those that they all had at the start.
+    /// those that they all had at the start. `decoded` is left without its samples.
     pub fn new(
         sequence: &SequenceHeader,
         header: &FrameHeader,
         references: &[Slot],
         (layer, color): (Layer, ColorInfo),
         (start, ends): (Cdfs, &[Cdfs]),
-        decoded: Decoded,
+        decoded: &mut Decoded,
     ) -> Self {
         let mut cdfs = start;
         if let Some(end) = Cdfs::average(ends) {
@@ -137,7 +137,7 @@ impl StoredFrame {
             bit_depth: sequence.info.bit_depth,
             layout: sequence.info.layout,
             color,
-            planes: decoded.planes,
+            planes: std::mem::take(&mut decoded.planes),
         };
         let inter = header.inter.as_ref();
         let orders =
@@ -151,11 +151,11 @@ impl StoredFrame {
             base_index: quantization.base_index,
             chroma_change: quantization.chroma_change(),
             filters: header.filters.clone(),
-            offset_units: decoded.filters.offsets,
+            offset_units: std::mem::take(&mut decoded.filters.offsets),
             references: inter.map(|inter| orders(&inter.references)).unwrap_or_default(),
             global_motion: inter.map(|inter| inter.global_motion.clone()).unwrap_or_default(),
             cdfs,
-            motion: decoded.motion,
+            motion: std::mem::take(&mut decoded.motion),
             segments,
         }
     }

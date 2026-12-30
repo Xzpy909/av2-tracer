@@ -9,6 +9,7 @@ use crate::block::PartInfo;
 use crate::cdf::Cdfs;
 use crate::error::Result;
 use crate::grid::{Band, Grid};
+use crate::header::ChromaLayout;
 use crate::motion::SavedVectors;
 use crate::symbol::SymbolDecoder;
 use crate::threads::{lock, Shared, Threads};
@@ -22,6 +23,9 @@ const ROWS_ABOVE: usize = 4;
 
 /// Copies can read samples after the last row, even if they do not need them.
 const ROWS_BELOW: usize = 4;
+
+/// Where threads draw before they copy the result into the frame. They are kept for later frames.
+pub(crate) type Canvases = Mutex<Vec<Decoded>>;
 
 /// A tile that was not decoded yet.
 pub(crate) struct TileData<'a> {
@@ -87,16 +91,64 @@ pub(crate) fn decode_tiles(
     context: &FrameContext,
     decoded: &mut Decoded,
     data: Vec<TileData>,
+    canvases: &Canvases,
     threads: Threads,
 ) -> Result<Vec<TileEnd>> {
-    let header = context.header;
-    let units = header.superblock_size / 4;
     let tiles: Vec<_> = data.iter().map(|tile| (tile.rows.clone(), tile.columns.clone())).collect();
+    let strips = divide_tiles(context, decoded, &tiles);
+    // The threads that draw change these parts, and those that read do not need them.
+    let mut planes = std::mem::take(&mut decoded.planes);
+    let mut motion = std::mem::take(&mut decoded.motion);
+    let mut parts = std::mem::take(&mut decoded.parts);
+
+    let layout = context.sequence.info.layout;
+    let units = context.header.superblock_size / 4;
+    let count = decoded.blocks.rows() / units;
+    let targets = divide_frame(&mut planes, &mut motion, &mut parts, (count, units), layout);
+    let work = Work { context, tiles: &tiles, strips: &strips, targets: &targets };
+    let output = Mutex::new(&mut *decoded);
+    let unread = Mutex::new(data.into_iter().enumerate());
+    let undrawn = Mutex::new(0..strips.len());
+    let ends: Vec<Mutex<Option<Result<TileEnd>>>> =
+        tiles.iter().map(|_| Mutex::new(None)).collect();
+    let read = |number: usize, data: TileData| {
+        if tiles.len() == 1 {
+            return work.read_tile(number, data, &mut lock(&output));
+        }
+        let (rows, columns) = tiles[number].clone();
+        let mut own =
+            Decoded::for_reading(context.sequence, context.header, context.references, &rows);
+        let end = work.read_tile(number, data, &mut own);
+        lock(&output).take_tile(own, rows, columns, layout);
+        end
+    };
+    let count = threads.count().min(tiles.len() + strips.len());
+    threads.in_parallel(vec![(); count], |()| {
+        loop {
+            let next = lock(&unread).next();
+            let Some((number, data)) = next else { break };
+            *lock(&ends[number]) = Some(read(number, data));
+        }
+        work.draw_strips(&undrawn, canvases);
+    });
+    drop(targets);
+    (decoded.planes, decoded.motion, decoded.parts) = (planes, motion, parts);
+    let inside = |end: Mutex<_>| end.into_inner().expect("no thread has panicked");
+    ends.into_iter().map(|end| inside(end).expect("all tiles were read")).collect()
+}
+
+/// Divides tiles into strips, from the top of each tile to its end.
+fn divide_tiles(
+    context: &FrameContext,
+    decoded: &Decoded,
+    tiles: &[(Range<usize>, Range<usize>)],
+) -> Vec<Strip> {
+    let header = context.header;
+    // Copies in intra frames can come from anywhere in the tile.
+    let has_far_copies = header.is_intra() && header.block_copy.is_some();
     let mut strips = Vec::new();
     for (tile, (rows, _)) in tiles.iter().enumerate() {
-        // Copies in intra frames can come from anywhere in the tile.
-        let has_far_copies = header.is_intra() && header.block_copy.is_some();
-        let step = if has_far_copies { rows.len().max(1) } else { units };
+        let step = if has_far_copies { rows.len().max(1) } else { header.superblock_size / 4 };
         for start in rows.clone().step_by(step) {
             strips.push(Strip {
                 tile,
@@ -107,78 +159,33 @@ pub(crate) fn decode_tiles(
             });
         }
     }
+    strips
+}
 
-    // The threads that draw change all of these, and those that read do not need them.
-    let mut planes = std::mem::take(&mut decoded.planes);
-    let mut motion = std::mem::take(&mut decoded.motion);
-    let mut parts = std::mem::take(&mut decoded.parts);
-    let shift_y = context.sequence.info.layout.shifts().1;
-    let ends = || (1..=decoded.blocks.rows() / units).map(move |number| number * units);
-    fn divide<T: Copy>(
-        grids: &mut [Grid<T>],
-        ends: impl Fn(usize) -> Vec<usize>,
-    ) -> Vec<std::vec::IntoIter<Band<'_, T>>> {
-        grids.iter_mut().enumerate().map(|(i, grid)| grid.bands(ends(i)).into_iter()).collect()
-    }
-    let shift = |plane: usize| if plane > 0 { shift_y } else { 0 };
-    let mut plane_bands =
-        divide(&mut planes, |plane| ends().map(|end| (4 * end) >> shift(plane)).collect());
-    let mut part_bands =
-        divide(&mut parts, |plane| ends().map(|end| end >> shift(plane)).collect());
-    let targets: Vec<Mutex<Target>> = motion
-        .bands(ends().map(|end| end / 2))
+/// Divides a frame into rows of superblocks, given their number and how many units of four luma
+/// samples each one has.
+fn divide_frame<'a>(
+    planes: &'a mut [Grid<u16>],
+    motion: &'a mut Grid<SavedVectors>,
+    parts: &'a mut [Grid<PartInfo>],
+    (count, units): (usize, usize),
+    layout: ChromaLayout,
+) -> Vec<Mutex<Target<'a>>> {
+    let shift = |plane: usize| if plane > 0 { layout.shifts().1 } else { 0 };
+    let mut targets: Vec<Target> = motion
+        .bands((1..=count).map(|i| i * units / 2))
         .into_iter()
-        .map(|motion| {
-            Mutex::new(Target {
-                planes: plane_bands.iter_mut().filter_map(Iterator::next).collect(),
-                motion,
-                parts: part_bands.iter_mut().filter_map(Iterator::next).collect(),
-            })
-        })
+        .map(|motion| Target { planes: Vec::new(), motion, parts: Vec::new() })
         .collect();
-
-    let work = Work { context, tiles: &tiles, strips: &strips, targets: &targets };
-    let count = threads.count().min(tiles.len() + strips.len());
-    let ends: Vec<Mutex<Option<Result<TileEnd>>>> =
-        tiles.iter().map(|_| Mutex::new(None)).collect();
-    let is_only = tiles.len() == 1;
-    {
-        let decoded = Mutex::new(&mut *decoded);
-        let unread = Mutex::new(data.into_iter().enumerate());
-        let undrawn = Mutex::new(0..strips.len());
-        threads.in_parallel(vec![(); count], |()| {
-            loop {
-                let next = lock(&unread).next();
-                let Some((number, data)) = next else { break };
-                let end = if is_only {
-                    work.read_tile(number, data, &mut lock(&decoded))
-                } else {
-                    let mut own = Decoded::for_reading(
-                        context.sequence,
-                        header,
-                        context.references,
-                        data.rows.clone(),
-                    );
-                    let columns = data.columns.clone();
-                    let end = work.read_tile(number, data, &mut own);
-                    lock(&decoded).take_tile(
-                        own,
-                        tiles[number].0.clone(),
-                        columns,
-                        context.sequence.info.layout,
-                    );
-                    end
-                };
-                *lock(&ends[number]) = Some(end);
-            }
-            work.draw_strips(&undrawn);
-        });
+    for (plane, grid) in planes.iter_mut().enumerate() {
+        let bands = grid.bands((1..=count).map(|i| (4 * i * units) >> shift(plane)));
+        targets.iter_mut().zip(bands).for_each(|(target, band)| target.planes.push(band));
     }
-    drop(targets);
-    drop((plane_bands, part_bands));
-    (decoded.planes, decoded.motion, decoded.parts) = (planes, motion, parts);
-    let inside = |end: Mutex<_>| end.into_inner().expect("no thread has panicked");
-    ends.into_iter().map(|end| inside(end).expect("all tiles were read")).collect()
+    for (plane, grid) in parts.iter_mut().enumerate() {
+        let bands = grid.bands((1..=count).map(|i| (i * units) >> shift(plane)));
+        targets.iter_mut().zip(bands).for_each(|(target, band)| target.parts.push(band));
+    }
+    targets.into_iter().map(Mutex::new).collect()
 }
 
 impl Work<'_, '_> {
@@ -217,14 +224,15 @@ impl Work<'_, '_> {
     }
 
     /// Draws strips until there are none left.
-    fn draw_strips(&self, undrawn: &Mutex<Range<usize>>) {
+    fn draw_strips(&self, undrawn: &Mutex<Range<usize>>, canvases: &Canvases) {
         let FrameContext { sequence, header, .. } = *self.context;
         let next = || lock(undrawn).next().map(|number| (number, &self.strips[number]));
         let Some(mut current) = next() else { return };
         let units = header.superblock_size / 4;
         let longest = self.strips.iter().map(|strip| strip.rows.len().next_multiple_of(units));
         let rows = ROWS_ABOVE + longest.max().unwrap_or(0) + ROWS_BELOW;
-        let mut output = Decoded::for_drawing(sequence, header, rows);
+        let old = lock(canvases).pop().unwrap_or_else(Decoded::empty);
+        let mut output = Decoded::for_drawing(sequence, header, rows, old);
         let mut tile = Tile::new(self.context, &mut output, 0..0, 0..0, Replay::default());
         loop {
             let (number, strip) = current;
@@ -236,6 +244,7 @@ impl Work<'_, '_> {
             let Some(next) = next() else { break };
             current = next;
         }
+        lock(canvases).push(output);
     }
 
     /// Gives nothing if there was an error in the symbols.

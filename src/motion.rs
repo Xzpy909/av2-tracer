@@ -304,11 +304,13 @@ struct Tracer {
     crossings: Vec<Crossings>,
 }
 
-/// Follows the vectors of earlier frames to the current one.
+/// Follows the vectors of earlier frames to the current one. This can use the memory of an old
+/// result.
 pub(crate) fn estimate(
     sequence: &SequenceHeader,
     header: &FrameHeader,
     slots: &[Slot],
+    old: MotionField,
     threads: Threads,
 ) -> MotionField {
     let Some(inter) = header.inter.as_ref().filter(|inter| inter.temporal_vectors) else {
@@ -319,9 +321,11 @@ pub(crate) fn estimate(
     let count = if sequence.motion.trajectories { slots.len() } else { 0 };
     let timeline = Timeline::new(header, inter, slots);
     let (projections, pair) = timeline.projections(sequence);
+    // All of these values are replaced below.
+    let old_tracks = old.tracks.into_iter().chain(std::iter::repeat_with(Grid::default));
     let mut field = MotionField {
-        vectors: Grid::new(rows, columns, None),
-        tracks: (0..count).map(|_| Grid::new(rows, columns, None)).collect(),
+        vectors: old.vectors.resized(rows, columns, None),
+        tracks: old_tracks.take(count).map(|old| old.resized(rows, columns, None)).collect(),
         pair,
     };
 

@@ -16,6 +16,14 @@ impl<T: Copy> Grid<T> {
         Grid { data: vec![value; rows * columns], stride: columns, before: 0 }
     }
 
+    /// An array of this size, in the memory of this one if it fits. The values can be anything then.
+    pub fn resized(self, rows: usize, columns: usize, value: T) -> Self {
+        match self.has_size(rows, columns) {
+            true => Grid { before: 0, ..self },
+            false => Grid::new(rows, columns, value),
+        }
+    }
+
     /// Makes the array stand for some rows of a larger one, starting with this row. What takes the
     /// place of a row or column then expects that in the larger array.
     pub fn move_to(&mut self, first_row: usize) {
@@ -178,6 +186,10 @@ impl<T: Copy> Band<'_, T> {
     pub fn row_mut(&mut self, row: usize, columns: Range<usize>) -> &mut [T] {
         let index = (row - self.rows.start) * self.stride + columns.start;
         &mut self.data[index..index + columns.len()]
+    }
+
+    pub fn fill(&mut self, value: T) {
+        self.data.fill(value);
     }
 
     /// Takes over some columns of the same rows of another array with the same number of columns.

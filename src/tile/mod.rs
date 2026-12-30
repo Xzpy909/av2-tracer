@@ -27,6 +27,7 @@ use crate::matrices::OwnMatrices;
 use crate::motion::{MotionField, SavedMotion, SavedVectors};
 use crate::predict::{Buffers, Layer, Mask, Prediction, Predictor, Scale, MASK_STRIDE};
 use crate::symbol::{SymbolDecoder, Symbols};
+use crate::threads::Threads;
 pub(crate) use candidates::MAX_CANDIDATES;
 use candidates::{VectorBank, WarpBank};
 pub(crate) use coefficients::{count_class, diagonal_order, Contexts, Order, NEXT_STATE};
@@ -72,6 +73,34 @@ pub(crate) struct Decoded {
 
 impl Decoded {
     pub fn new(sequence: &SequenceHeader, header: &FrameHeader, references: &[Slot]) -> Self {
+        Self::with_memory(sequence, header, references, Decoded::empty(), Threads::new(1))
+    }
+
+    /// Nothing at all.
+    pub fn empty() -> Self {
+        Decoded {
+            planes: Vec::new(),
+            blocks: Grid::default(),
+            motions: Vec::new(),
+            chroma: Grid::default(),
+            transforms: Default::default(),
+            parts: Default::default(),
+            filters: FilterChoices::none(),
+            active: Grid::default(),
+            motion: Grid::default(),
+        }
+    }
+
+    /// Like `new`, in the memory of a frame that is not needed any more.
+    pub fn with_memory(
+        sequence: &SequenceHeader,
+        header: &FrameHeader,
+        references: &[Slot],
+        old: Decoded,
+        threads: Threads,
+    ) -> Self {
+        /// How many rows of blocks one thread clears at once.
+        const PART: usize = 64;
         // Blocks can reach over the end of the frame, but not over the end of a superblock.
         let units = MAX_BLOCK_UNITS;
         let rows = size_in_units(header.size.height).next_multiple_of(units);
@@ -82,13 +111,40 @@ impl Decoded {
             Grid::new((4 * rows) >> y, (4 * columns) >> x, 0)
         };
         let shifts = [(0, 0), layout.shifts()];
+        let Decoded { blocks, mut motions, chroma, transforms: [luma, others], parts, .. } = old;
+        motions.clear();
+        motions.push(BlockMotion::default());
+        let mut blocks = blocks.resized(rows, columns, BlockInfo::default());
+        let mut chroma = chroma.resized(rows, columns, ChromaInfo::default());
+        let [_, (x, y)] = shifts;
+        let mut transforms = [
+            luma.resized(rows, columns, TxInfo::default()),
+            others.resized(rows >> y, columns >> x, TxInfo::default()),
+        ];
+        let mut parts = new_parts(header, layout, (rows, columns), parts);
+        {
+            let ends = |y: usize| (1..=rows / PART).map(move |i| (i * PART) >> y);
+            let [luma, others] = &mut transforms;
+            let bands = blocks.bands(ends(0)).into_iter().zip(chroma.bands(ends(0)));
+            let bands = bands.zip(luma.bands(ends(0)).into_iter().zip(others.bands(ends(y))));
+            threads.in_parallel(
+                bands.collect(),
+                |((mut blocks, mut chroma), (mut luma, mut others))| {
+                    blocks.fill(BlockInfo::default());
+                    chroma.fill(ChromaInfo::default());
+                    luma.fill(TxInfo::default());
+                    others.fill(TxInfo::default());
+                },
+            );
+            parts.iter_mut().for_each(|parts| parts.band().fill(PartInfo::default()));
+        }
         Decoded {
             planes: (0..layout.planes()).map(plane).collect(),
-            blocks: Grid::new(rows, columns, BlockInfo::default()),
-            motions: vec![BlockMotion::default()],
-            chroma: Grid::new(rows, columns, ChromaInfo::default()),
-            transforms: shifts.map(|(x, y)| Grid::new(rows >> y, columns >> x, TxInfo::default())),
-            parts: new_parts(header, layout, (rows, columns)),
+            blocks,
+            motions,
+            chroma,
+            transforms,
+            parts,
             filters: FilterChoices::new(sequence, header, references),
             active: new_active(header),
             motion: Grid::new(rows / 2, columns / 2, SavedVectors::default()),
@@ -101,7 +157,7 @@ impl Decoded {
         sequence: &SequenceHeader,
         header: &FrameHeader,
         references: &[Slot],
-        rows: Range<usize>,
+        rows: &Range<usize>,
     ) -> Self {
         let count = rows.len().next_multiple_of(MAX_BLOCK_UNITS);
         let columns = size_in_units(header.size.width).next_multiple_of(MAX_BLOCK_UNITS);
@@ -155,24 +211,28 @@ impl Decoded {
     }
 
     /// What drawing needs for so many rows in units of four luma samples, without what the filters
-    /// get from reading.
-    pub fn for_drawing(sequence: &SequenceHeader, header: &FrameHeader, rows: usize) -> Self {
+    /// get from reading. This can use the memory of an earlier one.
+    pub fn for_drawing(
+        sequence: &SequenceHeader,
+        header: &FrameHeader,
+        rows: usize,
+        old: Decoded,
+    ) -> Self {
         let columns = size_in_units(header.size.width).next_multiple_of(MAX_BLOCK_UNITS);
         let layout = sequence.info.layout;
-        let plane = |plane| {
+        let plane = |(plane, old): (usize, Grid<u16>)| {
             let (x, y) = if plane > 0 { layout.shifts() } else { (0, 0) };
-            Grid::new((4 * rows) >> y, (4 * columns) >> x, 0)
+            old.resized((4 * rows) >> y, (4 * columns) >> x, 0)
         };
+        let planes = old.planes.into_iter().chain(std::iter::repeat_with(Grid::default));
         Decoded {
-            planes: (0..layout.planes()).map(plane).collect(),
-            blocks: Grid::new(rows, columns, BlockInfo::default()),
+            planes: planes.take(layout.planes()).enumerate().map(plane).collect(),
+            blocks: old.blocks.resized(rows, columns, BlockInfo::default()),
             motions: vec![BlockMotion::default()],
-            chroma: Grid::new(rows, columns, ChromaInfo::default()),
-            transforms: Default::default(),
-            parts: new_parts(header, layout, (rows, columns)),
-            filters: FilterChoices::none(),
-            active: Grid::default(),
-            motion: Grid::new(rows / 2, columns / 2, SavedVectors::default()),
+            chroma: old.chroma.resized(rows, columns, ChromaInfo::default()),
+            parts: new_parts(header, layout, (rows, columns), old.parts),
+            motion: old.motion.resized(rows / 2, columns / 2, SavedVectors::default()),
+            ..Decoded::empty()
         }
     }
 
@@ -233,16 +293,19 @@ impl Decoded {
     }
 }
 
-/// Room for the parts of blocks, if the filters use them.
+/// Room for the parts of blocks, if the filters use them. The values can be anything.
 fn new_parts(
     header: &FrameHeader,
     layout: ChromaLayout,
     (rows, columns): (usize, usize),
+    [luma, chroma]: [Grid<PartInfo>; 2],
 ) -> [Grid<PartInfo>; 2] {
-    [(0, 0), layout.shifts()].map(|(x, y)| match header.filters.deblocks_parts {
-        true => Grid::new(rows >> y, columns >> x, PartInfo::default()),
-        false => Grid::default(),
-    })
+    if !header.filters.deblocks_parts {
+        return Default::default();
+    }
+    let (x, y) = layout.shifts();
+    let nothing = PartInfo::default();
+    [luma.resized(rows, columns, nothing), chroma.resized(rows >> y, columns >> x, nothing)]
 }
 
 /// Which superblocks are not just copies, before any of them was read.

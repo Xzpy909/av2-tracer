@@ -143,12 +143,13 @@ The last tables in [Speed and size of the encoder](encoder-benchmarks.md) show t
 
 ## Threads
 
-By default, the encoder has one thread per CPU core. `EncoderSettings::threads` and
-`avif::EncodeOptions::threads` change that. The result does not depend on it. Use 1 if your program
+By default, the encoder and the decoder have one thread per CPU core. `EncoderSettings::threads`,
+`avif::EncodeOptions::threads` and `Decoder::set_threads` change that. The result does not depend on it. Use 1 if your program
 already works on several files at once.
 
 The threads work on several rows of blocks with 64x64 samples at the same time, so small images cannot
-make use of many cores. The decoder has only one thread so far.
+make use of many cores. In the decoder, one thread reads the data of each tile while others draw the
+blocks, so videos without tiles cannot make use of many cores either.
 
 ## Examples
 

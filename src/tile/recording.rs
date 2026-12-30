@@ -162,6 +162,12 @@ impl Tile<'_, Replay> {
     /// Goes to other rows of the frame. The first one can be above the next superblock.
     pub fn move_to(&mut self, row: usize) {
         self.output.move_to(self.layout, row);
+        if self.header.block_copy.is_some() {
+            // Damaged videos can have copies of blocks that are not there yet.
+            for plane in &mut self.output.planes {
+                plane.values_mut().for_each(|sample| *sample = 0);
+            }
+        }
     }
 
     /// What was drawn since the last `move_to`.

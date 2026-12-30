@@ -8,6 +8,7 @@ use crate::error::{DecodeError, Result};
 use crate::header::BlockCopy;
 use crate::predict::{adapt_brightness, copy_block, Copy, Surroundings};
 use crate::symbol::Symbols;
+use std::ops::Range;
 
 /// How far vectors can go in any direction, in eighths of a sample.
 const MAX_DISTANCE: i32 = 1 << 16;
@@ -204,21 +205,31 @@ impl<S: Coder> Tile<'_, S> {
         }
     }
 
-    /// Blocks of frames with references can only be copied from the same row of superblocks. Threads
-    /// that draw have nothing else.
+    /// Blocks can only be copied from the same tile, and in frames with references only from the same
+    /// row of superblocks. Threads that draw have nothing else.
     pub(super) fn check_block_copy(&self, block: &Block) -> Result<()> {
-        if self.header.is_intra() {
+        if S::IS_ENCODER {
             return Ok(());
         }
-        // In eighths of a sample, from the start of the row of superblocks
-        let height = 8 * self.header.superblock_size as i32;
-        let row = (32 * block.row) as i32 % height;
-        let top = i64::from(row) + i64::from(block.motion.vectors[0].y);
-        let bottom = top + 8 * block.size.height() as i64;
-        if top < 0 || bottom > i64::from(height) {
-            return Err(DecodeError::Invalid("a block is copied from a place that is not allowed"));
+        let units = self.header.superblock_size / 4;
+        let rows = if self.header.is_intra() {
+            self.rows.clone()
+        } else {
+            let start = block.row - block.row % units;
+            start..start + units
+        };
+        let is_inside = |place: usize, length: usize, distance: i32, limits: &Range<usize>| {
+            let start = 32 * place as i64 + i64::from(distance);
+            start >= 32 * limits.start as i64
+                && start + 32 * length as i64 <= 32 * limits.end as i64
+        };
+        let (vector, size) = (block.motion.vectors[0], block.size);
+        let is_allowed = is_inside(block.row, size.rows(), vector.y, &rows)
+            && is_inside(block.column, size.columns(), vector.x, &self.columns);
+        match is_allowed {
+            true => Ok(()),
+            false => Err(DecodeError::Invalid("a block is copied from outside the tile")),
         }
-        Ok(())
     }
 
     /// Reads the size of the difference of a vector to the expected one.
