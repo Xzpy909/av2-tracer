@@ -113,6 +113,9 @@ impl<S: Coder> Tile<'_, S> {
         (x, y): (usize, usize),
         size: TxSize,
     ) {
+        if S::take_coefficients(self, block, plane, size) {
+            return;
+        }
         if block.info.skip {
             self.skip_coefficients(plane, (x, y), size);
             return;
@@ -156,7 +159,7 @@ impl<S: Coder> Tile<'_, S> {
             }
             let coded = size.coded();
             let area = coded.width() * coded.height();
-            if !S::IS_ENCODER {
+            if S::HAS_SAMPLES && !S::IS_ENCODER {
                 coefficients.values[..area].fill(0);
             }
             self.levels.levels[..(coded.height() + 5) * STRIDE].fill(0);
@@ -178,6 +181,8 @@ impl<S: Coder> Tile<'_, S> {
             };
             self.coefficients[plane] = coefficients;
         }
+
+        self.symbols.keep_transform(&self.coefficients[plane], self.chroma_rotation);
 
         self.above.levels[plane][x..][..size.columns()].fill(level_sum);
         self.above.dc_signs[plane][x..][..size.columns()].fill(dc_sign);
@@ -373,7 +378,9 @@ impl<S: Coder> Tile<'_, S> {
                 dc_sign = if is_negative { 1 } else { 2 };
             }
             level_sum = (level_sum + value).min(4);
-            values[position] = if is_negative { -(value as i32) } else { value as i32 };
+            let value = if is_negative { -(value as i32) } else { value as i32 };
+            values[position] = value;
+            self.symbols.keep_coefficient(position, value);
         }
         (level_sum as u8, dc_sign)
     }
@@ -502,7 +509,9 @@ impl<S: Coder> Tile<'_, S> {
                     value = 2 * value - is_shifted;
                 }
             }
-            values[position] = if is_negative { -(value as i32) } else { value as i32 };
+            let value = if is_negative { -(value as i32) } else { value as i32 };
+            values[position] = value;
+            self.symbols.keep_coefficient(position, value);
         }
         (level_sum as u8, dc_sign)
     }

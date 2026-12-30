@@ -9,6 +9,7 @@ mod inter;
 mod modes;
 mod palette;
 mod partition;
+mod recording;
 mod residual;
 mod saved;
 mod transforms;
@@ -40,6 +41,7 @@ pub(crate) use modes::{
 pub(crate) use palette::{place_of_color, rank_colors};
 pub(crate) use partition::Part;
 use partition::PartitionState;
+pub(crate) use recording::{Recorder, Replay, Superblock};
 pub(crate) use saved::{Area, Border, SavedBlocks, SavedEdges};
 use std::ops::Range;
 pub(crate) use transforms::{copy_type_context, long_types, TypeChoice};
@@ -80,25 +82,113 @@ impl Decoded {
             Grid::new((4 * rows) >> y, (4 * columns) >> x, 0)
         };
         let shifts = [(0, 0), layout.shifts()];
-        let parts = shifts.map(|(x, y)| match header.filters.deblocks_parts {
-            true => Grid::new(rows >> y, columns >> x, PartInfo::default()),
-            false => Grid::default(),
-        });
-        let superblock = header.superblock_size / 4;
-        let active = match header.inter.as_ref().and_then(InterHeader::copied_reference) {
-            Some(_) => Grid::new(rows / superblock, columns / superblock, true),
-            None => Grid::default(),
-        };
         Decoded {
             planes: (0..layout.planes()).map(plane).collect(),
             blocks: Grid::new(rows, columns, BlockInfo::default()),
             motions: vec![BlockMotion::default()],
             chroma: Grid::new(rows, columns, ChromaInfo::default()),
             transforms: shifts.map(|(x, y)| Grid::new(rows >> y, columns >> x, TxInfo::default())),
-            parts,
+            parts: new_parts(header, layout, (rows, columns)),
             filters: FilterChoices::new(sequence, header, references),
-            active,
+            active: new_active(header),
             motion: Grid::new(rows / 2, columns / 2, SavedVectors::default()),
+        }
+    }
+
+    /// What reading needs for some rows. This is all that filters get from the symbols, and
+    /// nothing that comes from drawing.
+    pub fn for_reading(
+        sequence: &SequenceHeader,
+        header: &FrameHeader,
+        references: &[Slot],
+        rows: Range<usize>,
+    ) -> Self {
+        let count = rows.len().next_multiple_of(MAX_BLOCK_UNITS);
+        let columns = size_in_units(header.size.width).next_multiple_of(MAX_BLOCK_UNITS);
+        let shifts = [(0, 0), sequence.info.layout.shifts()];
+        let mut decoded = Decoded {
+            planes: Vec::new(),
+            blocks: Grid::new(count, columns, BlockInfo::default()),
+            motions: vec![BlockMotion::default()],
+            chroma: Grid::new(count, columns, ChromaInfo::default()),
+            transforms: shifts.map(|(x, y)| Grid::new(count >> y, columns >> x, TxInfo::default())),
+            parts: Default::default(),
+            filters: FilterChoices::new(sequence, header, references),
+            active: new_active(header),
+            motion: Grid::default(),
+        };
+        decoded.blocks.move_to(rows.start);
+        decoded.chroma.move_to(rows.start);
+        for (transforms, (_, y)) in decoded.transforms.iter_mut().zip(shifts) {
+            transforms.move_to(rows.start >> y);
+        }
+        decoded
+    }
+
+    /// Takes over a tile that was read on its own.
+    pub fn take_tile(
+        &mut self,
+        mut tile: Decoded,
+        rows: Range<usize>,
+        columns: Range<usize>,
+        layout: ChromaLayout,
+    ) {
+        let first = self.motions.len() as u32 - 1;
+        self.motions.extend_from_slice(&tile.motions[1..]);
+        for row in rows.clone() {
+            for info in tile.blocks.row_mut(row, columns.clone()) {
+                info.motion += if info.has_motion() { first } else { 0 };
+            }
+        }
+        self.blocks.band().copy_columns(&tile.blocks, rows.clone(), columns.clone());
+        self.chroma.band().copy_columns(&tile.chroma, rows.clone(), columns.clone());
+        for (plane, transforms) in self.transforms.iter_mut().enumerate() {
+            let (x, y) = if plane > 0 { layout.shifts() } else { (0, 0) };
+            let rows = rows.start >> y..rows.end >> y;
+            let columns = columns.start >> x..columns.end >> x;
+            transforms.band().copy_columns(&tile.transforms[plane], rows, columns);
+        }
+        self.filters.add(&tile.filters);
+        for (is_active, &other) in self.active.values_mut().zip(tile.active.values()) {
+            *is_active &= other;
+        }
+    }
+
+    /// What drawing needs for so many rows in units of four luma samples, without what the filters
+    /// get from reading.
+    pub fn for_drawing(sequence: &SequenceHeader, header: &FrameHeader, rows: usize) -> Self {
+        let columns = size_in_units(header.size.width).next_multiple_of(MAX_BLOCK_UNITS);
+        let layout = sequence.info.layout;
+        let plane = |plane| {
+            let (x, y) = if plane > 0 { layout.shifts() } else { (0, 0) };
+            Grid::new((4 * rows) >> y, (4 * columns) >> x, 0)
+        };
+        Decoded {
+            planes: (0..layout.planes()).map(plane).collect(),
+            blocks: Grid::new(rows, columns, BlockInfo::default()),
+            motions: vec![BlockMotion::default()],
+            chroma: Grid::new(rows, columns, ChromaInfo::default()),
+            transforms: Default::default(),
+            parts: new_parts(header, layout, (rows, columns)),
+            filters: FilterChoices::none(),
+            active: Grid::default(),
+            motion: Grid::new(rows / 2, columns / 2, SavedVectors::default()),
+        }
+    }
+
+    /// Goes to other rows of the frame, and forgets the parts and the motion there were.
+    pub fn move_to(&mut self, layout: ChromaLayout, row: usize) {
+        for (plane, samples) in self.planes.iter_mut().enumerate() {
+            let y = if plane > 0 { layout.shifts().1 } else { 0 };
+            samples.move_to((4 * row) >> y);
+        }
+        self.blocks.move_to(row);
+        self.chroma.move_to(row);
+        self.motion.move_to(row / 2);
+        self.motion.values_mut().for_each(|motion| *motion = SavedVectors::default());
+        for (parts, y) in self.parts.iter_mut().zip([0, layout.shifts().1]) {
+            parts.move_to(row >> y);
+            parts.values_mut().for_each(|part| *part = PartInfo::default());
         }
     }
 
@@ -140,6 +230,29 @@ impl Decoded {
     pub fn is_active(&self, header: &FrameHeader, (row, column): (usize, usize)) -> bool {
         let superblock = header.superblock_size / 4;
         self.active.stride() == 0 || self.active[(row / superblock, column / superblock)]
+    }
+}
+
+/// Room for the parts of blocks, if the filters use them.
+fn new_parts(
+    header: &FrameHeader,
+    layout: ChromaLayout,
+    (rows, columns): (usize, usize),
+) -> [Grid<PartInfo>; 2] {
+    [(0, 0), layout.shifts()].map(|(x, y)| match header.filters.deblocks_parts {
+        true => Grid::new(rows >> y, columns >> x, PartInfo::default()),
+        false => Grid::default(),
+    })
+}
+
+/// Which superblocks are not just copies, before any of them was read.
+fn new_active(header: &FrameHeader) -> Grid<bool> {
+    let count = |length| {
+        size_in_units(length).next_multiple_of(MAX_BLOCK_UNITS) / (header.superblock_size / 4)
+    };
+    match header.inter.as_ref().and_then(InterHeader::copied_reference) {
+        Some(_) => Grid::new(count(header.size.height), count(header.size.width), true),
+        None => Grid::default(),
     }
 }
 
@@ -342,6 +455,25 @@ pub(crate) trait Coder: Symbols + Sized {
         false
     }
 
+    /// Gets the coefficients of a transform from somewhere else than the symbols, if this gives
+    /// true.
+    #[inline(always)]
+    fn take_coefficients(_: &mut Tile<Self>, _: &Block, _plane: usize, _: TxSize) -> bool {
+        false
+    }
+
+    /// Takes note of a coefficient that is not zero.
+    #[inline(always)]
+    fn keep_coefficient(&mut self, _position: usize, _value: i32) {}
+
+    /// Takes note of a transform, after its coefficients.
+    #[inline(always)]
+    fn keep_transform(&mut self, _: &Coefficients, _rotation: usize) {}
+
+    /// Takes note of a block, after its transforms.
+    #[inline(always)]
+    fn keep_block(_: &mut Tile<Self>, _: &Block) {}
+
     /// The filters that the encoder has chosen for the parts of the frame.
     #[inline(always)]
     fn chosen_filters(&self) -> Option<&FilterChoices> {
@@ -506,6 +638,18 @@ impl<'a, S: Coder> Tile<'a, S> {
         let units = self.header.superblock_size / 4;
         self.start_banks(row, column);
         self.index_can_change = self.header.quantization.block_change_shift.is_some();
+        self.forget_units(row, column);
+        if self.copied.is_some() {
+            // The number 1 is for copies that filters can use.
+            self.is_active = has_changes && self.symbols.symbol(&mut self.cdfs.modes.bru_mode) == 2;
+            self.output.active[(row / units, column / units)] = self.is_active;
+        }
+        self.decode_root(row, column)
+    }
+
+    /// Sets which samples around a new superblock are there.
+    fn forget_units(&mut self, row: usize, column: usize) {
+        let units = self.header.superblock_size / 4;
         for plane in 0..self.layout.planes() {
             let (x, y) = self.shifts(plane);
             let width = (self.columns.end - column) >> x;
@@ -513,12 +657,6 @@ impl<'a, S: Coder> Tile<'a, S> {
             let size = (units >> x, units >> y);
             self.decoded_units[plane] = DecodedUnits::new(width, height, size);
         }
-        if self.copied.is_some() {
-            // The number 1 is for copies that filters can use.
-            self.is_active = has_changes && self.symbols.symbol(&mut self.cdfs.modes.bru_mode) == 2;
-            self.output.active[(row / units, column / units)] = self.is_active;
-        }
-        self.decode_root(row, column)
     }
 
     /// Whether luma samples in the current superblock are there. The place is in units of four
@@ -578,7 +716,7 @@ impl<'a, S: Coder> Tile<'a, S> {
         (row, column): (usize, usize),
         (width, height): (usize, usize),
     ) {
-        if !self.header.filters.deblocks_parts {
+        if self.output.parts[0].stride() == 0 {
             return;
         }
         let info = PartInfo {
@@ -613,36 +751,15 @@ impl<'a, S: Coder> Tile<'a, S> {
             self.store_luma_info(&block);
         }
         if let Some(chroma) = block.chroma {
-            let info = ChromaInfo {
-                is_smooth: block.from_luma.is_none() && block.chroma_mode.is_smooth(),
-                from_luma: block.from_luma.is_some(),
-                quantizer,
-            };
             let rows = chroma.row..chroma.row + chroma.size.rows();
             let columns = chroma.column..chroma.column + chroma.size.columns();
-            self.above.sizes[1][columns.clone()].fill(chroma.size);
-            self.left.sizes[1][rows.clone()].fill(chroma.size);
-            self.output.chroma.fill(rows, columns, info);
-            let (shift_x, shift_y) = self.layout.shifts();
-            let start = (chroma.row >> shift_y, chroma.column >> shift_x);
-            self.store_part(1, start, (chroma.plane_size.width(), chroma.plane_size.height()));
+            self.above.sizes[1][columns].fill(chroma.size);
+            self.left.sizes[1][rows].fill(chroma.size);
         }
-        if block.tree != Tree::Chroma {
-            let size = (block.size.width(), block.size.height());
-            self.store_part(0, (block.row, block.column), size);
-        }
+        self.store_chroma_info(&block, quantizer);
+        self.store_parts(&block);
         if S::HAS_SAMPLES {
-            let is_copy = block.motion.is_copy();
-            if has_motion && !S::predict(self, &block) {
-                if is_copy {
-                    self.predict_copy(&block);
-                } else {
-                    self.predict_inter(&block);
-                }
-            }
-            if block.tree != Tree::Chroma && (is_copy || !has_motion) {
-                self.forget_motion(&block);
-            }
+            self.predict_motion(&block);
         }
         if block.info.skip {
             self.clear_levels(&block);
@@ -654,7 +771,49 @@ impl<'a, S: Coder> Tile<'a, S> {
         if self.sequence.motion.vector_bank && block.tree != Tree::Chroma && self.is_active {
             self.vector_bank.add(&block, self.header.superblock_size);
         }
+        S::keep_block(self, &block);
         Ok(())
+    }
+
+    fn store_chroma_info(&mut self, block: &Block, quantizer: BlockQuantizer) {
+        let Some(chroma) = block.chroma else { return };
+        let info = ChromaInfo {
+            is_smooth: block.from_luma.is_none() && block.chroma_mode.is_smooth(),
+            from_luma: block.from_luma.is_some(),
+            quantizer,
+        };
+        let rows = chroma.row..chroma.row + chroma.size.rows();
+        let columns = chroma.column..chroma.column + chroma.size.columns();
+        self.output.chroma.fill(rows, columns, info);
+    }
+
+    /// Remembers the whole block for the filters. Its parts may follow.
+    fn store_parts(&mut self, block: &Block) {
+        if let Some(chroma) = block.chroma {
+            let (shift_x, shift_y) = self.layout.shifts();
+            let start = (chroma.row >> shift_y, chroma.column >> shift_x);
+            self.store_part(1, start, (chroma.plane_size.width(), chroma.plane_size.height()));
+        }
+        if block.tree != Tree::Chroma {
+            let size = (block.size.width(), block.size.height());
+            self.store_part(0, (block.row, block.column), size);
+        }
+    }
+
+    /// Predicts a block from other blocks, if it is made like that.
+    fn predict_motion(&mut self, block: &Block) {
+        let has_motion = block.motion.references[0] != reference::NONE;
+        let is_copy = block.motion.is_copy();
+        if has_motion && !S::predict(self, block) {
+            if is_copy {
+                self.predict_copy(block);
+            } else {
+                self.predict_inter(block);
+            }
+        }
+        if block.tree != Tree::Chroma && (is_copy || !has_motion) {
+            self.forget_motion(block);
+        }
     }
 
     /// Later blocks see that there are no coefficients in a block.

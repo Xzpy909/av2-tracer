@@ -56,6 +56,7 @@ mod symbol;
 mod tables;
 mod threads;
 mod tile;
+mod tile_threads;
 mod transform;
 mod warp;
 

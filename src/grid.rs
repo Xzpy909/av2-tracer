@@ -7,22 +7,30 @@ use std::ops::{Index, IndexMut, Range};
 pub(crate) struct Grid<T> {
     data: Vec<T>,
     stride: usize,
+    /// How many values there would be before the first row that is here.
+    before: usize,
 }
 
 impl<T: Copy> Grid<T> {
     pub fn new(rows: usize, columns: usize, value: T) -> Self {
-        Grid { data: vec![value; rows * columns], stride: columns }
+        Grid { data: vec![value; rows * columns], stride: columns, before: 0 }
+    }
+
+    /// Makes the array stand for some rows of a larger one, starting with this row. What takes the
+    /// place of a row or column then expects that in the larger array.
+    pub fn move_to(&mut self, first_row: usize) {
+        self.before = first_row * self.stride;
     }
 
     /// An array with these values, row after row.
     pub fn from_data(columns: usize, data: Vec<T>) -> Self {
         debug_assert_eq!(data.len() % columns, 0);
-        Grid { data, stride: columns }
+        Grid { data, stride: columns, before: 0 }
     }
 
     #[inline]
     fn index(&self, row: usize, column: usize) -> usize {
-        row * self.stride + column
+        row * self.stride + column - self.before
     }
 
     /// Whether the size is the same as that of another array.
@@ -32,7 +40,7 @@ impl<T: Copy> Grid<T> {
 
     /// An array with something from each value.
     pub fn map<U: Copy>(&self, value: impl Fn(&T) -> U) -> Grid<U> {
-        Grid { data: self.data.iter().map(value).collect(), stride: self.stride }
+        Grid { data: self.data.iter().map(value).collect(), ..Grid::like(self) }
     }
 
     /// An array of the same size, filled with zeros or the like.
@@ -40,7 +48,7 @@ impl<T: Copy> Grid<T> {
     where
         T: Default,
     {
-        Grid { data: vec![T::default(); self.data.len()], stride: self.stride }
+        Grid { data: vec![T::default(); self.data.len()], ..Grid::like(self) }
     }
 
     pub fn has_size(&self, rows: usize, columns: usize) -> bool {
@@ -84,7 +92,7 @@ impl<T: Copy> Grid<T> {
     /// A copy of some rows.
     pub fn part(&self, rows: Range<usize>) -> Self {
         let data = self.data[rows.start * self.stride..rows.end * self.stride].to_vec();
-        Grid { data, stride: self.stride }
+        Grid { data, stride: self.stride, before: 0 }
     }
 
     /// Copies some values from an array with the same number of columns.
@@ -172,6 +180,13 @@ impl<T: Copy> Band<'_, T> {
         &mut self.data[index..index + columns.len()]
     }
 
+    /// Takes over some columns of the same rows of another array with the same number of columns.
+    pub fn copy_columns(&mut self, other: &Grid<T>, rows: Range<usize>, columns: Range<usize>) {
+        for row in rows {
+            self.row_mut(row, columns.clone()).copy_from_slice(other.row(row, columns.clone()));
+        }
+    }
+
     /// Takes over the same rows of another array with the same size.
     pub fn copy_from(&mut self, other: &Grid<T>) {
         self.data.copy_from_slice(&other.tail(self.rows.start, 0)[..self.data.len()]);
@@ -179,6 +194,11 @@ impl<T: Copy> Band<'_, T> {
 }
 
 impl<T> Grid<T> {
+    /// An array without values that has the same rows and columns as another one.
+    fn like<U>(other: &Grid<U>) -> Self {
+        Grid { data: Vec::new(), stride: other.stride, before: other.before }
+    }
+
     /// The whole array as one band.
     pub fn band(&mut self) -> Band<'_, T> {
         let rows = 0..self.data.len() / self.stride.max(1);
@@ -211,6 +231,18 @@ mod tests {
         assert_eq!(grid.row(0, 0..4), [0, 0, 0, 0]);
         assert_eq!(grid.row(1, 0..4), [0, 9, 9, 0]);
         assert_eq!(grid.tail(2, 1), [9, 9, 7]);
+    }
+
+    #[test]
+    fn some_rows_of_a_larger_array() {
+        let mut part = Grid::new(2, 3, 0);
+        part.move_to(5);
+        part.fill(5..7, 1..2, 4);
+        part[(6, 2)] = 8;
+        let mut grid = Grid::new(8, 3, 1);
+        grid.band().copy_columns(&part, 5..7, 1..3);
+        assert_eq!(grid.row(5, 0..3), [1, 4, 0]);
+        assert_eq!(grid.tail(6, 0), [1, 4, 8, 1, 1, 1]);
     }
 
     #[test]

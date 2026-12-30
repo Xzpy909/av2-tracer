@@ -33,6 +33,16 @@ pub(crate) struct FilterChoices {
 }
 
 impl FilterChoices {
+    /// No choices at all, for frames without filters.
+    pub fn none() -> Self {
+        FilterChoices {
+            cdef: Grid::default(),
+            guided: Grid::default(),
+            offsets: Default::default(),
+            restoration: std::array::from_fn(|_| Grid::new(0, 0, UnitFilter::None)),
+        }
+    }
+
     pub fn new(sequence: &SequenceHeader, header: &FrameHeader, references: &[Slot]) -> Self {
         let filters = &header.filters;
         let (width, height) = (4 * header.size.columns, 4 * header.size.rows);
@@ -70,6 +80,29 @@ impl FilterChoices {
                 }
                 None => Grid::new(0, 0, UnitFilter::None),
             }),
+        }
+    }
+}
+
+impl FilterChoices {
+    /// Takes over the choices of a tile that was read on its own. All others are still as at the
+    /// start there.
+    pub fn add(&mut self, tile: &FilterChoices) {
+        for (choice, &other) in self.cdef.values_mut().zip(tile.cdef.values()) {
+            *choice = choice.or(other);
+        }
+        for (choice, &other) in self.guided.values_mut().zip(tile.guided.values()) {
+            *choice |= other;
+        }
+        for (choices, others) in self.offsets.iter_mut().zip(&tile.offsets) {
+            choices.values_mut().zip(others.values()).for_each(|(choice, &other)| *choice |= other);
+        }
+        for (filters, others) in self.restoration.iter_mut().zip(&tile.restoration) {
+            for (filter, &other) in filters.values_mut().zip(others.values()) {
+                if !matches!(other, UnitFilter::None) {
+                    *filter = other;
+                }
+            }
         }
     }
 }

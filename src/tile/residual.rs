@@ -203,7 +203,9 @@ impl<S: Coder> Tile<'_, S> {
         if steps.read && planes.len() > 1 {
             for &plane in planes {
                 self.read_coefficients(block, plane, (x, y), size);
-                self.scale_coefficients(block, plane, size);
+                if S::HAS_SAMPLES {
+                    self.scale_coefficients(block, plane, size);
+                }
             }
             self.rotate_chroma(size);
         }
@@ -211,12 +213,14 @@ impl<S: Coder> Tile<'_, S> {
             self.store_transform(block, 1, inner, size);
         }
         for &plane in planes {
-            if steps.predict && !block.info.has_motion() && !S::IS_ENCODER {
+            if S::HAS_SAMPLES && steps.predict && !block.info.has_motion() && !S::IS_ENCODER {
                 self.predict_chroma(block, chroma, plane, (x, y), inner, size);
             }
             if steps.read && planes.len() == 1 {
                 self.read_coefficients(block, plane, (x, y), size);
-                self.scale_coefficients(block, plane, size);
+                if S::HAS_SAMPLES {
+                    self.scale_coefficients(block, plane, size);
+                }
             }
             if steps.predict {
                 if self.coefficients[plane].count > 0 && S::HAS_SAMPLES {
@@ -240,6 +244,9 @@ impl<S: Coder> Tile<'_, S> {
         (row, column): (usize, usize),
         size: TxSize,
     ) {
+        if self.output.transforms[plane].stride() == 0 {
+            return;
+        }
         let (mut first_row, mut first_column) = (block.row, block.column);
         let mut is_skipped = block.info.skip;
         if let Some(chroma) = block.chroma.filter(|_| plane > 0) {
@@ -528,8 +535,10 @@ impl<S: Coder> Tile<'_, S> {
         let area = size.coded().width() * size.coded().height();
         let bit_depth = self.sequence.info.bit_depth;
         let [_, u, v] = &mut self.coefficients;
-        let (values_u, values_v) = (&mut u.values[..area], &mut v.values[..area]);
-        transform::rotate_chroma(self.chroma_rotation, bit_depth, values_u, values_v);
+        if S::HAS_SAMPLES {
+            let (values_u, values_v) = (&mut u.values[..area], &mut v.values[..area]);
+            transform::rotate_chroma(self.chroma_rotation, bit_depth, values_u, values_v);
+        }
         // Now there may be coefficients in both planes, which always have the same type.
         if v.count == 0 {
             v.kind = u.kind;

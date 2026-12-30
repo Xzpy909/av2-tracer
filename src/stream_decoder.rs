@@ -15,6 +15,7 @@ use crate::obu::{Layer, Obu, ObuKind};
 use crate::symbol::SymbolDecoder;
 use crate::threads::Threads;
 use crate::tile::{keeps_cdfs, start_cdfs, Decoded, FrameContext, Tile};
+use crate::tile_threads::{self, TileData};
 use std::sync::Arc;
 
 /// Decodes one of the videos of a stream. Usually there is only one.
@@ -217,7 +218,7 @@ impl StreamDecoder {
         let current = self.current.as_mut();
         let current = current.ok_or(DecodeError::Invalid("tiles without a frame header"))?;
         if !current.header.has_no_blocks() {
-            current.decode_tiles(r)?;
+            current.decode_tiles(r, self.threads)?;
             if current.next_tile < current.header.tiles.count() {
                 return Ok(());
             }
@@ -387,7 +388,7 @@ impl Current {
         self.decoded.motion.fill(0..size.rows / 2, 0..size.columns / 2, motion);
     }
 
-    fn decode_tiles(&mut self, mut r: BitReader) -> Result<()> {
+    fn decode_tiles(&mut self, mut r: BitReader, threads: Threads) -> Result<()> {
         let tiles = &self.header.tiles;
         let (mut first, mut last) = (0, tiles.count() - 1);
         if tiles.count() > 1 && r.flag()? {
@@ -412,6 +413,7 @@ impl Current {
             (&self.cdfs, &self.matrices),
             &self.decoded.blocks,
         );
+        let mut waiting = Vec::new();
         for number in first..=last {
             let mut size = data.len();
             if number < last {
@@ -431,6 +433,10 @@ impl Current {
             let columns = tiles.column_starts[column]..tiles.column_starts[column + 1];
             let symbols = SymbolDecoder::new(tile, self.header.adapt_cdfs);
             let has_changes = has_changes[number - first];
+            if threads.count() > 1 {
+                waiting.push(TileData { symbols, rows, columns, has_changes });
+                continue;
+            }
             let (end, symbols) = Tile::new(&context, &mut self.decoded, rows, columns, symbols)
                 .decode(has_changes)?;
             if has_changes && symbols.is_exhausted() {
@@ -439,6 +445,14 @@ impl Current {
             if keeps_cdfs(&self.header, number) {
                 self.ends.push(*end);
             }
+        }
+        if threads.count() > 1 {
+            let ends = tile_threads::decode_tiles(&context, &mut self.decoded, waiting, threads)?;
+            if ends.iter().any(|&(_, is_too_short)| is_too_short) {
+                return Err(DecodeError::Invalid("a tile is cut off"));
+            }
+            let kept = (first..).zip(ends).filter(|&(tile, _)| keeps_cdfs(&self.header, tile));
+            self.ends.extend(kept.map(|(_, (end, _))| *end));
         }
         self.next_tile = last + 1;
         Ok(())

@@ -24,6 +24,10 @@ impl Threads {
         Threads { count: count.max(1) }
     }
 
+    pub fn count(self) -> usize {
+        self.count
+    }
+
     /// Does pieces of work, and gives the results in the same order. A piece may wait for those
     /// before it.
     pub fn in_parallel<I: Send, R: Send>(
