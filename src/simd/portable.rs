@@ -9,11 +9,16 @@ pub(crate) struct Portable;
 #[derive(Clone, Copy)]
 pub(crate) struct Vector<T, const L: usize>([T; L]);
 
+#[inline(always)]
+fn zeros<T: Copy + Default, const L: usize>() -> [T; L] {
+    [T::default(); L]
+}
+
 /// Computes each part of a vector. This is a loop, because functions like `map` would often stay
 /// calls.
 macro_rules! vector {
     (|$i:ident| $value:expr) => {{
-        let mut result = [Default::default(); _];
+        let mut result = zeros();
         for $i in 0..result.len() {
             result[$i] = $value;
         }
