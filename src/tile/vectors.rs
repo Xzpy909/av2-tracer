@@ -4,6 +4,7 @@ use super::candidates::MAX_CANDIDATES;
 use super::{Block, Coder, Tile, Tree};
 use crate::block::{reference, BlockSize, InterpolationFilter, Precision, Vector};
 use crate::cdf::VectorCdfs;
+use crate::error::{DecodeError, Result};
 use crate::header::BlockCopy;
 use crate::predict::{adapt_brightness, copy_block, Copy, Surroundings};
 use crate::symbol::Symbols;
@@ -201,6 +202,23 @@ impl<S: Coder> Tile<'_, S> {
             }
             expected.plus(difference)
         }
+    }
+
+    /// Blocks of frames with references can only be copied from the same row of superblocks. Threads
+    /// that draw have nothing else.
+    pub(super) fn check_block_copy(&self, block: &Block) -> Result<()> {
+        if self.header.is_intra() {
+            return Ok(());
+        }
+        // In eighths of a sample, from the start of the row of superblocks
+        let height = 8 * self.header.superblock_size as i32;
+        let row = (32 * block.row) as i32 % height;
+        let top = i64::from(row) + i64::from(block.motion.vectors[0].y);
+        let bottom = top + 8 * block.size.height() as i64;
+        if top < 0 || bottom > i64::from(height) {
+            return Err(DecodeError::Invalid("a block is copied from a place that is not allowed"));
+        }
+        Ok(())
     }
 
     /// Reads the size of the difference of a vector to the expected one.

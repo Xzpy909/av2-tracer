@@ -4,14 +4,15 @@ use crate::bits::BitReader;
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::filter::filter_frame;
-use crate::frame::Frame;
+use crate::frame::Picture;
 use crate::header::{
-    parse_models, ColorInfo, ExistingFrame, FrameHeader, FrameKind, InterHeader, KnownHeaders,
-    MultiFrameHeader, SequenceHeader, Slot, Slots, StoredFrame,
+    parse_models, ColorInfo, ExistingFrame, FrameHeader, FrameKind, Grain, InterHeader,
+    KnownHeaders, MultiFrameHeader, SequenceHeader, Slot, Slots, StoredFrame,
 };
 use crate::matrices::OwnMatrices;
 use crate::motion::{self, MotionField, SavedVectors};
 use crate::obu::{Layer, Obu, ObuKind};
+use crate::output::Shown;
 use crate::symbol::SymbolDecoder;
 use crate::threads::Threads;
 use crate::tile::{keeps_cdfs, start_cdfs, Decoded, FrameContext, Tile};
@@ -36,8 +37,7 @@ pub(crate) struct StreamDecoder {
     is_first: bool,
     /// A frame of which some tiles are still missing.
     current: Option<Current>,
-    /// The frames to give out.
-    pub shown: Vec<Frame>,
+    pub shown: Shown,
     /// How many frames of this packet were decoded, or shown again.
     pub frame_count: usize,
 }
@@ -82,7 +82,7 @@ impl StreamDecoder {
             open_key: None,
             is_first: true,
             current: None,
-            shown: Vec::new(),
+            shown: Shown { frames: Vec::new(), threads },
             frame_count: 0,
         }
     }
@@ -185,8 +185,8 @@ impl StreamDecoder {
             // The frame is shown again later, if it is still waiting.
             Some(order) => {
                 let version = obu.layer.version;
-                let frame = Frame::shown(&slot.frame.picture, existing.grain.as_ref(), version);
-                self.show_now(frame, sequence.layers.place(order, obu.layer));
+                let place = sequence.layers.place(order, obu.layer);
+                self.show_now(&slot.frame.picture, existing.grain.as_ref(), version, place);
             }
             None => {
                 self.slots.slots[existing.slot] = Some(Slot { grain: existing.grain, ..slot });
@@ -196,9 +196,9 @@ impl StreamDecoder {
         Ok(())
     }
 
-    fn show_now(&mut self, frame: Frame, place: i64) {
+    fn show_now(&mut self, picture: &Arc<Picture>, grain: Option<&Grain>, version: u8, place: i64) {
         self.slots.show_before(Some(place), &mut self.shown);
-        self.shown.push(frame);
+        self.shown.add(picture, grain, version);
         self.slots.show_after(place, &mut self.shown);
     }
 
@@ -277,7 +277,7 @@ impl StreamDecoder {
             }
         }
         let cdfs = start_cdfs(&sequence, &header, &references);
-        let motion_field = motion::estimate(&sequence, &header, &references);
+        let motion_field = motion::estimate(&sequence, &header, &references, self.threads);
         let interpolation = header.inter.as_ref().and_then(|inter| inter.interpolation);
         if interpolation.is_some() && motion_field.pair.is_none() {
             return Err(DecodeError::Invalid("there are no frames to interpolate between"));
@@ -338,7 +338,7 @@ impl StreamDecoder {
             previous = Some(index);
         }
         if is_shown_now {
-            self.show_now(Frame::shown(&picture, grain.as_ref(), version), place);
+            self.show_now(&picture, grain.as_ref(), version, place);
         }
         Ok(())
     }

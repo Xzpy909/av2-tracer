@@ -184,6 +184,7 @@ impl<S: Coder> Tile<'_, S> {
             if let Some(settings) = block_copy.filter(|_| is_copy) {
                 self.index_can_change = false;
                 self.read_block_copy(block, settings);
+                self.check_block_copy(block)?;
                 return Ok(());
             }
             block.motion.references = [reference::NONE; 2];

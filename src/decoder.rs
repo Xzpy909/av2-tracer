@@ -57,6 +57,7 @@ impl Decoder {
         self.threads = Threads::new(threads);
         for (_, stream) in &mut self.streams {
             stream.threads = self.threads;
+            stream.shown.threads = self.threads;
         }
     }
 
@@ -130,7 +131,7 @@ impl Decoder {
 
 /// Moves the frames that a stream shows to those of the packet.
 fn collect_frames(number: u8, stream: &mut StreamDecoder, shown: &mut Vec<Frame>) {
-    shown.extend(stream.shown.drain(..).map(|frame| Frame { stream: number, ..frame }));
+    shown.extend(stream.shown.frames.drain(..).map(|frame| Frame { stream: number, ..frame }));
 }
 
 /// Reads the properties of a video from the start of its data, without decoding anything.

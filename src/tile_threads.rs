@@ -20,6 +20,9 @@ use std::sync::Mutex;
 /// So many rows above a superblock are used for it, or fewer, in units of four luma samples.
 const ROWS_ABOVE: usize = 4;
 
+/// Copies can read samples after the last row, even if they do not need them.
+const ROWS_BELOW: usize = 4;
+
 /// A tile that was not decoded yet.
 pub(crate) struct TileData<'a> {
     pub symbols: SymbolDecoder<'a>,
@@ -91,8 +94,9 @@ pub(crate) fn decode_tiles(
     let tiles: Vec<_> = data.iter().map(|tile| (tile.rows.clone(), tile.columns.clone())).collect();
     let mut strips = Vec::new();
     for (tile, (rows, _)) in tiles.iter().enumerate() {
-        // Copies can come from anywhere in the tile.
-        let step = if header.block_copy.is_some() { rows.len().max(1) } else { units };
+        // Copies in intra frames can come from anywhere in the tile.
+        let has_far_copies = header.is_intra() && header.block_copy.is_some();
+        let step = if has_far_copies { rows.len().max(1) } else { units };
         for start in rows.clone().step_by(step) {
             strips.push(Strip {
                 tile,
@@ -219,7 +223,7 @@ impl Work<'_, '_> {
         let Some(mut current) = next() else { return };
         let units = header.superblock_size / 4;
         let longest = self.strips.iter().map(|strip| strip.rows.len().next_multiple_of(units));
-        let rows = ROWS_ABOVE + longest.max().unwrap_or(0);
+        let rows = ROWS_ABOVE + longest.max().unwrap_or(0) + ROWS_BELOW;
         let mut output = Decoded::for_drawing(sequence, header, rows);
         let mut tile = Tile::new(self.context, &mut output, 0..0, 0..0, Replay::default());
         loop {
