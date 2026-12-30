@@ -5,7 +5,7 @@ use super::guided::Guided;
 use super::stripe::Stripe;
 use super::wiener::{Classifier, Kernel};
 use super::{tiles, Area, Context};
-use crate::grid::Grid;
+use crate::grid::{Band, Grid, HasRows};
 use crate::header::{filter_set, Restoration};
 use crate::tables::filters::{CLASS_FILTERS, WIENER_FILTERS};
 use crate::tile::{count_units, UnitFilter};
@@ -24,8 +24,9 @@ struct PlaneFilters<'a> {
 }
 
 /// Everything that is the same in the whole frame.
-struct Restorer<'a> {
+pub(crate) struct Restorer<'a> {
     context: &'a Context<'a>,
+    tiles: Vec<Area>,
     planes: Vec<Option<PlaneFilters<'a>>>,
     class_kernels: Vec<Kernel>,
     class_choices: &'static [u8; 256],
@@ -95,22 +96,12 @@ pub(crate) fn guided_unit_of(part: &Area, tile: &Area, unit_size: usize) -> (usi
     (main_row(part).min(tile.y.end - 1) / unit_size, part.x.start / unit_size)
 }
 
+/// Filters all planes of a frame.
 pub(crate) fn filter(context: &Context, deblocked: &[Grid<u16>], planes: &mut [Grid<u16>]) {
-    let restorer = Restorer::new(context, planes.len());
-    let has_chroma = context.header.filters.restoration[1..].iter().any(Option::is_some);
-    let tiles = tiles(context.header);
-    for region in &context.regions {
-        for rows in stripes(region) {
-            // The planes change while the stripe is filtered, so it needs its own samples.
-            let source = Source::new(context, deblocked, planes, region, &rows, has_chroma);
-            for (tile, part) in parts_of_stripe(&tiles, region, &rows) {
-                let tile = &tiles[tile];
-                let place = (main_row(&part).min(tile.y.end - 1) / 4, part.x.start / 4);
-                if context.decoded.is_active(context.header, place) {
-                    restorer.filter_part(&source, planes, tile, &part);
-                }
-            }
-        }
+    let restorer = Restorer::new(context);
+    let mut planes: Vec<_> = planes.iter_mut().map(Grid::band).collect();
+    for rows in context.all_stripes() {
+        restorer.filter(deblocked, &mut planes, &rows);
     }
 }
 
@@ -119,7 +110,7 @@ impl Source {
     pub fn new(
         context: &Context,
         deblocked: &[Grid<u16>],
-        planes: &[Grid<u16>],
+        planes: &[impl HasRows<u16>],
         region: &Area,
         rows: &Range<usize>,
         has_chroma: bool,
@@ -150,11 +141,11 @@ impl Source {
 }
 
 impl<'a> Restorer<'a> {
-    fn new(context: &'a Context, count: usize) -> Self {
+    pub fn new(context: &'a Context) -> Self {
         let header = context.header;
         let filters = &header.filters;
         let base_index = header.quantization.base_index;
-        let planes = (0..count).map(|plane| {
+        let planes = (0..context.sequence.info.layout.planes()).map(|plane| {
             let restoration = filters.restoration[plane].as_ref()?;
             let frame = restoration.frame_filters.as_ref().map(|frame| {
                 let kernels = frame.filters.iter().map(|filter| Kernel::new(filter, plane > 0));
@@ -166,6 +157,7 @@ impl<'a> Restorer<'a> {
         let guided = |filter| Guided::new(&filter, header, context.bit_depth);
         Restorer {
             context,
+            tiles: tiles(header),
             planes: planes.collect(),
             class_kernels: WIENER_FILTERS[set].iter().map(Kernel::for_class).collect(),
             class_choices: &CLASS_FILTERS[set],
@@ -176,8 +168,26 @@ impl<'a> Restorer<'a> {
         }
     }
 
+    /// Filters the stripes with these rows. `deblocked` has the samples before all other filters.
+    pub fn filter(&self, deblocked: &[Grid<u16>], planes: &mut [Band<u16>], rows: &Range<usize>) {
+        let context = self.context;
+        let has_chroma = self.planes[1..].iter().any(Option::is_some);
+        let is_inside = |region: &&Area| region.y.contains(&rows.start);
+        for region in context.regions.iter().filter(is_inside) {
+            // The planes change while the stripe is filtered, so it needs its own samples.
+            let source = Source::new(context, deblocked, planes, region, rows, has_chroma);
+            for (tile, part) in parts_of_stripe(&self.tiles, region, rows) {
+                let tile = &self.tiles[tile];
+                let place = (main_row(&part).min(tile.y.end - 1) / 4, part.x.start / 4);
+                if context.decoded.is_active(context.header, place) {
+                    self.filter_part(&source, planes, tile, &part);
+                }
+            }
+        }
+    }
+
     /// Filters a part of a stripe that belongs to one restoration unit in each plane.
-    fn filter_part(&self, source: &Source, planes: &mut [Grid<u16>], tile: &Area, part: &Area) {
+    fn filter_part(&self, source: &Source, planes: &mut [Band<u16>], tile: &Area, part: &Area) {
         for (plane, output) in planes.iter_mut().enumerate() {
             let Some(filters) = &self.planes[plane] else { continue };
             let unit = self.unit_filter(plane, filters.restoration, tile, part);
@@ -204,7 +214,7 @@ impl<'a> Restorer<'a> {
     fn filter_luma(
         &self,
         source: &Stripe,
-        output: &mut Grid<u16>,
+        output: &mut Band<u16>,
         unit: UnitFilter,
         filters: &PlaneFilters,
         tile: &Area,

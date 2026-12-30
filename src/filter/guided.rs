@@ -3,7 +3,7 @@
 
 use super::stripe::Stripe;
 use super::Area;
-use crate::grid::Grid;
+use crate::grid::Band;
 use crate::header::{FrameHeader, GuidedFilter};
 use crate::tables::guided::{BIASES, INTER_CORRECTIONS, INTRA_CORRECTIONS, LIMITS, WEIGHTS};
 use crate::transform::round_shift_even;
@@ -106,7 +106,7 @@ impl Guided {
     }
 
     /// Changes blocks in a part of the frame with at most 64 samples in both directions.
-    pub fn filter(&self, source: &Stripe, output: &mut Grid<u16>, part: &Area, blocks: &[Area]) {
+    pub fn filter(&self, source: &Stripe, output: &mut Band<u16>, part: &Area, blocks: &[Area]) {
         let max = (1 << self.bit_depth) - 1;
         let corrections = self.corrections(source, part);
         for block in blocks {

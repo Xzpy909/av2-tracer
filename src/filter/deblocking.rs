@@ -5,6 +5,7 @@ use crate::block::{BlockQuantizer, PartInfo, TxEdge, TxInfo};
 use crate::grid::Grid;
 use crate::header::max_index;
 use crate::tables::filters::{EDGE_LIMITS, EDGE_SCALES, SIDE_THRESHOLDS, WIDTH_THRESHOLDS};
+use crate::threads::Threads;
 use crate::transform::quantizer_step;
 
 /// The edges in one direction.
@@ -36,12 +37,12 @@ impl Strength {
     }
 }
 
-pub(crate) fn filter(context: &Context, planes: &mut [Grid<u16>]) {
+pub(crate) fn filter(context: &Context, planes: &mut [Grid<u16>], threads: Threads) {
     let changes = &context.header.filters.deblocking;
-    for (plane, samples) in planes.iter_mut().enumerate() {
+    threads.in_parallel(planes.iter_mut().enumerate().collect(), |(plane, samples)| {
         let changes = if plane == 0 { [changes[0], changes[1]] } else { [changes[plane + 1]; 2] };
         filter_plane(context, samples, plane, changes);
-    }
+    });
 }
 
 /// Filters a plane, with a change of the strength for vertical and one for horizontal edges.

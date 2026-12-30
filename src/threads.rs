@@ -1,4 +1,4 @@
-//! Threads that share the work of the encoder.
+//! Threads that share the work of the decoder or the encoder.
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{available_parallelism, scope, Builder};

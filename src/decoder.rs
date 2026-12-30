@@ -5,6 +5,7 @@ use crate::frame::Frame;
 use crate::header::{SequenceHeader, StreamInfo};
 use crate::obu::{read_obu, ObuKind};
 use crate::stream_decoder::StreamDecoder;
+use crate::threads::{default_threads, Threads};
 
 /// Decodes AV2 video.
 ///
@@ -15,6 +16,7 @@ use crate::stream_decoder::StreamDecoder;
 /// come out, and [`Frame::layer`] tells them apart.
 pub struct Decoder {
     max_samples: usize,
+    threads: Threads,
     /// Whether the packets are images, and not a video.
     is_image: bool,
     /// The videos in the stream with their numbers. Usually there is only one.
@@ -34,6 +36,7 @@ impl Decoder {
     pub fn new() -> Self {
         Decoder {
             max_samples: 16384 * 16384,
+            threads: Threads::new(default_threads()),
             is_image: false,
             streams: Vec::new(),
             shown: Vec::new(),
@@ -46,6 +49,15 @@ impl Decoder {
     /// using up the memory.
     pub fn set_max_samples(&mut self, max_samples: usize) {
         self.max_samples = max_samples;
+    }
+
+    /// The largest number of threads to use, by default one for each CPU core. The result does not
+    /// depend on it.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = Threads::new(threads);
+        for (_, stream) in &mut self.streams {
+            stream.threads = self.threads;
+        }
     }
 
     /// Prepares the decoder for the images of an AVIF file. A file whose packets have a lot of
@@ -83,7 +95,7 @@ impl Decoder {
             data = rest;
             let is_for_all = obu.stream == ALL || obu.kind == ObuKind::TemporalDelimiter;
             if !is_for_all && self.streams.iter().all(|&(number, _)| number != obu.stream) {
-                self.streams.push((obu.stream, StreamDecoder::default()));
+                self.streams.push((obu.stream, StreamDecoder::new(self.threads)));
                 self.streams.sort_by_key(|&(number, _)| number);
             }
             for (number, stream) in &mut self.streams {

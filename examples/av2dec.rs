@@ -1,6 +1,6 @@
 //! Decodes an AV2 file and writes the raw samples, one frame after the other.
 //!
-//! Usage: `av2dec INPUT [OUTPUT]`. The input is an `.ivf` or `.obu` file, and `-` as
+//! Usage: `av2dec [--threads COUNT] INPUT [OUTPUT]`. The input is an `.ivf` or `.obu` file, and `-` as
 //! output stands for the standard output. Samples with more than 8 bits are written as two bytes,
 //! the lower one first.
 
@@ -16,8 +16,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let mut decoder = Decoder::new();
-    let mut arguments = std::env::args().skip(1);
-    let input = arguments.next().ok_or("usage: av2dec INPUT [OUTPUT]")?;
+    let mut arguments = std::env::args().skip(1).peekable();
+    if arguments.next_if_eq("--threads").is_some() {
+        let threads = arguments.next().ok_or("the number of threads is missing")?;
+        decoder.set_threads(threads.parse()?);
+    }
+    let input = arguments.next().ok_or("usage: av2dec [--threads COUNT] INPUT [OUTPUT]")?;
     let mut output: Option<Box<dyn Write>> = match arguments.next().as_deref() {
         None => None,
         Some("-") => Some(Box::new(std::io::stdout().lock())),

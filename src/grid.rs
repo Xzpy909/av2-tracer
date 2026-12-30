@@ -35,6 +35,14 @@ impl<T: Copy> Grid<T> {
         Grid { data: self.data.iter().map(value).collect(), stride: self.stride }
     }
 
+    /// An array of the same size, filled with zeros or the like.
+    pub fn empty_like(&self) -> Self
+    where
+        T: Default,
+    {
+        Grid { data: vec![T::default(); self.data.len()], stride: self.stride }
+    }
+
     pub fn has_size(&self, rows: usize, columns: usize) -> bool {
         self.stride == columns && self.data.len() == rows * columns
     }
@@ -123,6 +131,70 @@ impl<T: Copy> IndexMut<(usize, usize)> for Grid<T> {
     }
 }
 
+/// Some rows of an array that one thread can change, while others change the rest.
+pub(crate) struct Band<'a, T> {
+    data: &'a mut [T],
+    stride: usize,
+    /// The rows of the array that are in here.
+    pub rows: Range<usize>,
+}
+
+/// Something with rows of values.
+pub(crate) trait HasRows<T> {
+    /// Part of a row. The place is that in the whole array.
+    fn row(&self, row: usize, columns: Range<usize>) -> &[T];
+}
+
+impl<T: Copy> HasRows<T> for Grid<T> {
+    #[inline]
+    fn row(&self, row: usize, columns: Range<usize>) -> &[T] {
+        self.row(row, columns)
+    }
+}
+
+impl<T> HasRows<T> for Band<'_, T> {
+    #[inline]
+    fn row(&self, row: usize, columns: Range<usize>) -> &[T] {
+        let index = (row - self.rows.start) * self.stride + columns.start;
+        &self.data[index..index + columns.len()]
+    }
+}
+
+impl<T: Copy> Band<'_, T> {
+    /// Part of a row. The place is that in the whole array.
+    #[inline]
+    pub fn row_mut(&mut self, row: usize, columns: Range<usize>) -> &mut [T] {
+        let index = (row - self.rows.start) * self.stride + columns.start;
+        &mut self.data[index..index + columns.len()]
+    }
+
+    /// Takes over the same rows of another array with the same size.
+    pub fn copy_from(&mut self, other: &Grid<T>) {
+        self.data.copy_from_slice(&other.tail(self.rows.start, 0)[..self.data.len()]);
+    }
+}
+
+impl<T> Grid<T> {
+    /// The whole array as one band.
+    pub fn band(&mut self) -> Band<'_, T> {
+        let rows = 0..self.data.len() / self.stride.max(1);
+        Band { data: &mut self.data, stride: self.stride, rows }
+    }
+
+    /// Divides the array. `ends` are the rows after each band, from the first to the last one.
+    pub fn bands(&mut self, ends: impl IntoIterator<Item = usize>) -> Vec<Band<'_, T>> {
+        let mut rest = &mut self.data[..];
+        let (mut start, stride) = (0, self.stride);
+        let mut bands = Vec::new();
+        for end in ends {
+            let (data, others) = rest.split_at_mut((end - start) * stride);
+            bands.push(Band { data, stride, rows: start..end });
+            (rest, start) = (others, end);
+        }
+        bands
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +207,16 @@ mod tests {
         assert_eq!(grid.row(0, 0..4), [0, 0, 0, 0]);
         assert_eq!(grid.row(1, 0..4), [0, 9, 9, 0]);
         assert_eq!(grid.tail(2, 1), [9, 9, 7]);
+    }
+
+    #[test]
+    fn bands() {
+        let mut grid = Grid::new(5, 2, 0);
+        for (i, band) in grid.bands([2, 3, 5]).iter_mut().enumerate() {
+            for row in band.rows.clone() {
+                band.row_mut(row, 1..2)[0] = 10 * i + row;
+            }
+        }
+        assert_eq!([0, 1, 2, 3, 4].map(|row| grid[(row, 1)]), [0, 1, 12, 23, 24]);
     }
 }

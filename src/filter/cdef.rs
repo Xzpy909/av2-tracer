@@ -2,7 +2,8 @@
 //! direction of what they show.
 
 use super::{Area, Context};
-use crate::grid::Grid;
+use crate::grid::{Band, Grid};
+use std::ops::Range;
 
 /// The first two steps along each of eight directions, as rows and columns.
 const DIRECTIONS: [[(isize, isize); 2]; 8] = [
@@ -46,12 +47,19 @@ pub(crate) struct Texture {
     contrast: i32,
 }
 
-pub(crate) fn filter(context: &Context, source: &[Grid<u16>], output: &mut [Grid<u16>]) {
+/// Filters some rows of luma samples, and the color samples at the same places. The first row and
+/// the one after the last are multiples of eight.
+pub(crate) fn filter(
+    context: &Context,
+    source: &[Grid<u16>],
+    output: &mut [Band<u16>],
+    rows: &Range<usize>,
+) {
     let Some(cdef) = &context.header.filters.cdef else { return };
     let shifts = context.shifts(1);
     let depth_shift = u32::from(context.bit_depth) - 8;
     for region in &context.regions {
-        for y in region.y.clone().step_by(8) {
+        for y in (region.y.start.max(rows.start)..region.y.end.min(rows.end)).step_by(8) {
             for x in region.x.clone().step_by(8) {
                 let Some(choice) = context.decoded.filters.cdef[(y / 64, x / 64)] else { continue };
                 if !can_filter(context, 0, (x, y)) {
@@ -188,7 +196,7 @@ fn constrain(difference: i16, strength: i16, shift: u32) -> i16 {
 /// Filters a block with samples from its region.
 fn filter_block(
     source: &Grid<u16>,
-    output: &mut Grid<u16>,
+    output: &mut Band<u16>,
     block: &Area,
     region: &Area,
     settings: &Settings,

@@ -13,11 +13,14 @@ use crate::matrices::OwnMatrices;
 use crate::motion::{self, MotionField, SavedVectors};
 use crate::obu::{Layer, Obu, ObuKind};
 use crate::symbol::SymbolDecoder;
+use crate::threads::Threads;
 use crate::tile::{keeps_cdfs, start_cdfs, Decoded, FrameContext, Tile};
 use std::sync::Arc;
 
 /// Decodes one of the videos of a stream. Usually there is only one.
 pub(crate) struct StreamDecoder {
+    /// How many threads work on a frame.
+    pub threads: Threads,
     headers: KnownHeaders,
     /// The quantization matrices of the video.
     matrices: OwnMatrices,
@@ -66,9 +69,10 @@ struct Current {
     next_tile: usize,
 }
 
-impl Default for StreamDecoder {
-    fn default() -> Self {
+impl StreamDecoder {
+    pub fn new(threads: Threads) -> Self {
         StreamDecoder {
+            threads,
             headers: KnownHeaders::default(),
             matrices: OwnMatrices::default(),
             slots: Slots::default(),
@@ -81,9 +85,7 @@ impl Default for StreamDecoder {
             frame_count: 0,
         }
     }
-}
 
-impl StreamDecoder {
     /// Notes that a new packet starts.
     pub fn start_packet(&mut self) {
         self.is_first = true;
@@ -318,7 +320,7 @@ impl StreamDecoder {
         let (is_shown_now, is_waiting) = (header.is_shown_now, header.is_shown_later);
         let grain = header.grain.clone();
         let only_first = matches!(header.kind, FrameKind::Key | FrameKind::Switch);
-        let frame = Arc::new(current.finish()?);
+        let frame = Arc::new(current.finish(self.threads)?);
         let picture = frame.picture.clone();
         let mut slot =
             Some(Slot { frame, order: stored_order, place, is_waiting, grain: grain.clone() });
@@ -443,7 +445,7 @@ impl Current {
     }
 
     /// Runs the filters and puts together what later frames need.
-    fn finish(mut self) -> Result<StoredFrame> {
+    fn finish(mut self, threads: Threads) -> Result<StoredFrame> {
         if self.header.inter.as_ref().is_some_and(InterHeader::is_interpolated) {
             self.interpolate();
         }
@@ -452,7 +454,7 @@ impl Current {
         }
         self.copy_unchanged();
         let header = &self.header;
-        filter_frame(&self.sequence, header, &mut self.decoded);
+        filter_frame(&self.sequence, header, &mut self.decoded, threads);
         Ok(StoredFrame::new(
             &self.sequence,
             header,

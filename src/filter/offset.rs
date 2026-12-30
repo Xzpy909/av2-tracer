@@ -2,14 +2,21 @@
 //! the same place.
 
 use super::Context;
-use crate::grid::Grid;
+use crate::grid::{Band, Grid};
+use std::ops::Range;
 
 /// Where the two neighbors are, as a row and a column. The other one is on the opposite side.
 pub(crate) const NEIGHBORS: [(isize, isize); 7] =
     [(-1, 0), (0, -1), (-1, -1), (-1, 1), (-1, -2), (1, -2), (0, 2)];
 
-/// `luma` are the samples before CDEF.
-pub(crate) fn filter(context: &Context, luma: &Grid<u16>, planes: &mut [Grid<u16>]) {
+/// Changes some rows of luma samples, and the color samples at the same places. `luma` are the
+/// samples before CDEF.
+pub(crate) fn filter(
+    context: &Context,
+    luma: &Grid<u16>,
+    planes: &mut [Band<u16>],
+    rows: &Range<usize>,
+) {
     let filters = &context.header.filters;
     let unit_log2 = filters.offset_unit_log2;
     let max = (1 << context.bit_depth) - 1;
@@ -20,7 +27,8 @@ pub(crate) fn filter(context: &Context, luma: &Grid<u16>, planes: &mut [Grid<u16
         let band_shift = u32::from(context.bit_depth) - offsets.bands_log2;
         let (down, right) = NEIGHBORS[offsets.direction];
         for region in &context.regions {
-            for y in region.y.clone().step_by(1 << shift_y) {
+            let rows = region.y.start.max(rows.start)..region.y.end.min(rows.end);
+            for y in rows.step_by(1 << shift_y) {
                 let row = |down: isize| {
                     let y = y.saturating_add_signed(down).clamp(region.y.start, region.y.end - 1);
                     luma.row(y, region.x.clone())
