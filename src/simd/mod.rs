@@ -1,0 +1,222 @@
+//! Vector instructions, which do the same with several numbers at once.
+//!
+//! A type with the trait [`Simd`] stands for the instructions of a processor. Code that uses this
+//! trait works with AVX2, and with [`Portable`], which leaves everything to the compiler. The
+//! results are always the same. [`dispatch!`] makes functions that pick the best type while the
+//! program runs.
+//!
+//! All unsafe code of the library is in here. It is right because there are no values of the types
+//! for instructions that the processor does not have.
+
+mod portable;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
+pub(crate) use portable::Portable;
+use std::ops::{Add, BitAnd, Sub};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86::Avx2;
+
+/// The number of 16-bit numbers in a vector.
+pub(crate) const LANES: usize = 16;
+
+/// The instructions of a processor.
+///
+/// Functions that load or store something need slices that are long enough, and leave the rest
+/// alone.
+pub(crate) trait Simd: Copy {
+    type Shorts: Shorts<Ints = Self::Ints>;
+    type Ints: Ints<Shorts = Self::Shorts>;
+
+    /// Repeats two numbers in turns.
+    fn pairs(self, first: i16, second: i16) -> Self::Shorts;
+    /// Repeats a number.
+    #[inline(always)]
+    fn shorts(self, value: i16) -> Self::Shorts {
+        self.pairs(value, value)
+    }
+    /// Repeats a number.
+    fn ints(self, value: i32) -> Self::Ints;
+    fn load<T: Short>(self, values: &[T]) -> Self::Shorts;
+}
+
+/// Whole numbers with 16 bits. If a result is too large, its upper bits are lost.
+pub(crate) trait Shorts:
+    Copy + Add<Output = Self> + Sub<Output = Self> + BitAnd<Output = Self>
+{
+    type Ints: Ints;
+
+    fn store<T: Short>(self, output: &mut [T]);
+    fn min(self, other: Self) -> Self;
+    fn max(self, other: Self) -> Self;
+    #[inline(always)]
+    fn clamp(self, lowest: Self, highest: Self) -> Self {
+        self.max(lowest).min(highest)
+    }
+    fn abs(self) -> Self;
+    /// Subtracts numbers from 0 to 65535. The result is zero if it would be below.
+    fn reduce(self, other: Self) -> Self;
+    /// Multiplies the numbers of both vectors.
+    fn multiply(self, other: Self) -> Self;
+    fn shift_left(self, bits: u32) -> Self;
+    /// Divides by a power of two, and rounds down.
+    fn shift_right(self, bits: u32) -> Self;
+    /// Negates the numbers where the others are negative, and makes them zero where those are.
+    fn with_sign_of(self, other: Self) -> Self;
+    /// Compares each number: sets all bits of those that are larger than the others, and none of
+    /// the rest. The result can be used as a mask.
+    fn is_above(self, other: Self) -> Self;
+    fn is_equal(self, other: Self) -> Self;
+    /// Takes the numbers from the other vector where the mask is set.
+    fn replace(self, mask: Self, other: Self) -> Self;
+    /// Takes numbers from both vectors in turns. Only [`Ints::pack`] and vectors that were made in
+    /// the same way have to know their order.
+    fn interleave(self, other: Self) -> [Self; 2];
+    /// Multiplies the numbers of both vectors, and adds the products of neighbors.
+    fn multiply_pairs(self, other: Self) -> Self::Ints;
+}
+
+/// Half as many whole numbers with 32 bits.
+pub(crate) trait Ints: Copy + Add<Output = Self> + Sub<Output = Self> {
+    type Shorts;
+
+    fn shift_right(self, bits: u32) -> Self;
+    /// Turns the results for both vectors of [`Shorts::interleave`] into one vector with the usual
+    /// order. Numbers that need more than 16 bits become the closest one that does not.
+    fn pack(self, other: Self) -> Self::Shorts;
+}
+
+/// Numbers in memory with 16 bits.
+///
+/// # Safety
+///
+/// They need 16 bits, and every pattern of bits has to be right.
+#[allow(unsafe_code)]
+pub(crate) unsafe trait Short: Copy + Default {
+    fn from_i16(value: i16) -> Self;
+    fn to_i16(self) -> i16;
+}
+
+macro_rules! shorts {
+    ($($type:ident)*) => {$(
+        // SAFETY: This is true for whole numbers with 16 bits.
+        #[allow(unsafe_code)]
+        unsafe impl Short for $type {
+            #[inline(always)]
+            fn from_i16(value: i16) -> Self {
+                value as $type
+            }
+
+            #[inline(always)]
+            fn to_i16(self) -> i16 {
+                self as i16
+            }
+        }
+    )*};
+}
+shorts!(i16 u16);
+
+/// The first values, which have to be there.
+#[inline(always)]
+fn first<T>(values: &[T]) -> &[T; LANES] {
+    values.first_chunk().expect("there are enough values")
+}
+
+#[inline(always)]
+fn first_mut<T>(values: &mut [T]) -> &mut [T; LANES] {
+    values.first_chunk_mut().expect("there is enough room")
+}
+
+/// Makes a function that calls another one with the best instructions of the processor. The first
+/// argument of the other one is a value with the trait [`Simd`].
+///
+/// The other function and everything in it that uses vectors needs `#[inline(always)]`, because the
+/// compiler only knows inside of the function made here that it may use the instructions. That is
+/// why such code has loops instead of closures, which it could not make part of this function.
+macro_rules! dispatch {
+    ($(
+        $(#[$attribute:meta])*
+        $visibility:vis fn $name:ident($($argument:ident: $type:ty),* $(,)?) $(-> $result:ty)?
+            = $work:ident;
+    )*) => {$(
+        $(#[$attribute])*
+        #[inline]
+        #[allow(unsafe_code, clippy::too_many_arguments)]
+        $visibility fn $name($($argument: $type),*) $(-> $result)? {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+                unsafe fn with_avx2(
+                    simd: $crate::simd::Avx2, $($argument: $type),*
+                ) $(-> $result)? {
+                    $work(simd, $($argument),*)
+                }
+
+                if let Some(simd) = $crate::simd::Avx2::get() {
+                    // SAFETY: Such a value exists only if the processor has these instructions.
+                    return unsafe { with_avx2(simd, $($argument),*) };
+                }
+            }
+            #[inline(never)]
+            fn with_others($($argument: $type),*) $(-> $result)? {
+                $work($crate::simd::Portable, $($argument),*)
+            }
+
+            with_others($($argument),*)
+        }
+    )*};
+}
+pub(crate) use dispatch;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Puts the results of all functions one after the other.
+    #[inline(always)]
+    fn use_everything<S: Simd>(simd: S, a: &[i16], b: &[i16], results: &mut Vec<i16>) {
+        let (a, b) = (simd.load(a), simd.load(b));
+        let mut add = |vector: S::Shorts| {
+            let mut output = [0i16; LANES];
+            vector.store(&mut output);
+            results.extend(output);
+        };
+        for vector in [a + b, a - b, a & b, a.min(b), a.max(b), a.abs(), a.reduce(b)] {
+            add(vector);
+        }
+        for vector in [a.multiply(b), a.shift_left(3), a.shift_right(5), a.with_sign_of(b)] {
+            add(vector);
+        }
+        add(a.is_above(b));
+        add(a.is_equal(b));
+        add(a.replace(a.is_above(b), b));
+        add(simd.shorts(7) + simd.pairs(1, -2));
+        let [first, second] = a.interleave(b);
+        let factors = simd.pairs(-300, 5);
+        let sum = |vector: S::Shorts| {
+            (vector.multiply_pairs(factors) + simd.ints(9) - simd.ints(4)).shift_right(6)
+        };
+        add(sum(first).pack(sum(second)));
+    }
+
+    dispatch! {
+        fn with_best(a: &[i16], b: &[i16], results: &mut Vec<i16>) = use_everything;
+    }
+
+    #[test]
+    fn all_vectors_give_the_same() {
+        let numbers = |factor: i32| -> [i16; LANES] {
+            let mut numbers = std::array::from_fn(|i| ((i as i32 + 1) * factor) as i16);
+            (numbers[3], numbers[4], numbers[5]) = (0, i16::MIN, i16::MAX);
+            numbers
+        };
+        for factors in [(3, -5), (12345, 777), (-31, -31), (4099, 30011)] {
+            let (a, mut b) = (numbers(factors.0), numbers(factors.1));
+            b.reverse();
+            let (mut best, mut portable) = (Vec::new(), Vec::new());
+            with_best(&a, &b, &mut best);
+            use_everything(Portable, &a, &b, &mut portable);
+            assert_eq!(best, portable);
+        }
+    }
+}

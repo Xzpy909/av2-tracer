@@ -24,7 +24,7 @@ use crate::grid::Grid;
 use crate::header::{size_in_units, ChromaLayout, FrameHeader, InterHeader, SequenceHeader, Slot};
 use crate::matrices::OwnMatrices;
 use crate::motion::{MotionField, SavedMotion, SavedVectors};
-use crate::predict::{Layer, Mask, Prediction, Predictor, Rows, Scale, MASK_STRIDE, MAX_ROWS};
+use crate::predict::{Buffers, Layer, Mask, Prediction, Predictor, Scale, MASK_STRIDE};
 use crate::symbol::{SymbolDecoder, Symbols};
 pub(crate) use candidates::MAX_CANDIDATES;
 use candidates::{VectorBank, WarpBank};
@@ -410,8 +410,8 @@ pub(crate) struct Tile<'a, S> {
     is_active: bool,
     /// The predictions from up to two references, before they are put together.
     layers: Box<[Layer; 2]>,
-    /// Between the filters of `interpolate`.
-    filtered_rows: Box<Rows>,
+    /// For `interpolate`.
+    buffers: Box<Buffers>,
     /// The weights for the first one, for each luma sample of a block.
     mask: Box<Mask>,
     refined: Box<RefinedBlock>,
@@ -470,7 +470,7 @@ impl<'a, S: Coder> Tile<'a, S> {
             copied: copied.map(|reference| reference as i8),
             is_active: copied.is_none(),
             layers: Box::new([[0; 64 * 64]; 2]),
-            filtered_rows: Box::new([[0; 64]; MAX_ROWS]),
+            buffers: Default::default(),
             mask: Box::new([0; MASK_STRIDE * MASK_STRIDE]),
             refined: Box::new([[RefinedVectors::default(); 64]; 64]),
         }

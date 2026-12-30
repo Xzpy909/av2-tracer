@@ -5,6 +5,7 @@ mod directional;
 mod edges;
 mod flow;
 mod from_luma;
+mod layers;
 mod masks;
 mod matrix;
 mod motion;
@@ -14,9 +15,11 @@ pub(crate) use directional::Direction;
 pub(crate) use edges::Around;
 pub(crate) use flow::{Changes, Gradients};
 pub(crate) use from_luma::{predict_from_luma, FromLuma, LumaReference};
+pub(crate) use layers::{mix_layers, mix_samples, store_layer, Output};
 pub(crate) use masks::{fill_difference, fill_wedge, intra_weight, weight_at, Mask, MASK_STRIDE};
 pub(crate) use motion::{
-    interpolate, warp_small_square, warp_square, Area, Layer, Rows, Scale, Source, MAX_ROWS,
+    interpolate, warp_small_square, warp_square, Area, Buffers, Layer, Precision, Scale, Source,
+    PAIR_BITS, PAIR_OFFSET,
 };
 
 use crate::block::Mode;

@@ -59,7 +59,8 @@ pub(crate) fn fill_difference(
     let rows = mask.chunks_mut(MASK_STRIDE).zip(first.zip(second)).take(height);
     for (row, (first, second)) in rows {
         for (weight, (&first, &second)) in row[..width].iter_mut().zip(first.iter().zip(second)) {
-            let difference = ((first - second).abs() + (1 << shift >> 1)) >> shift;
+            let difference = i32::from(first) - i32::from(second);
+            let difference = (difference.abs() + (1 << shift >> 1)) >> shift;
             let size = (38 + difference / 16).min(64) as u8;
             *weight = if is_swapped { 64 - size } else { size };
         }

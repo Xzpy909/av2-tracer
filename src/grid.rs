@@ -47,6 +47,10 @@ impl<T: Copy> Grid<T> {
         self.stride == columns && self.data.len() == rows * columns
     }
 
+    pub fn rows(&self) -> usize {
+        self.data.len() / self.stride
+    }
+
     /// The distance between a value and the one below it in `tail`.
     pub fn stride(&self) -> usize {
         self.stride
