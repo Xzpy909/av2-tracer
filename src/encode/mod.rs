@@ -304,7 +304,7 @@ impl Encoder {
                     let (sequence, _) = self.format.as_ref().expect("there was a frame");
                     let existing = headers::write_existing_frame(sequence, number);
                     write_obu(ObuKind::ExistingFrame, &existing, &mut unit.data);
-                    slot.map(|slot| Frame::shown(&slot.frame.picture, None, 0))
+                    slot.map(|slot| Frame::shown(&slot.frame.picture, None, 0, Threads::new(1)))
                 }
             };
             if let Some(frame) = shown {
@@ -357,7 +357,7 @@ impl Encoder {
         unit.contents.push(EncodedFrame { layer: level, quantizer, size });
         self.progress.add_frame();
 
-        let output = Frame::shown(&stored.picture, None, 0);
+        let output = Frame::shown(&stored.picture, None, 0, Threads::new(1));
         if is_key {
             // Decoders forget everything from before. The frame only goes to the first slot.
             self.slots = Slots::default();
@@ -740,7 +740,11 @@ pub(crate) mod tests {
         decoded.extend(decoder.finish());
         let (width, height, layout) = (frame.width(), frame.height(), frame.layout());
         let name = format!("{width}x{height} {layout:?}, quantizer {quantizer:?}, speed {speed}");
-        assert_same(&Frame::shown(&picture.stored.picture, None, 0), &decoded[0], &name);
+        assert_same(
+            &Frame::shown(&picture.stored.picture, None, 0, Threads::new(1)),
+            &decoded[0],
+            &name,
+        );
         if quantizer.is_none() {
             assert_same(frame, &decoded[0], &name);
         }
@@ -836,7 +840,10 @@ pub(crate) mod tests {
                     threads: Threads::new(2),
                     progress: &progress,
                 };
-                error(&frame, &Frame::shown(&task.run().unwrap().stored.picture, None, 0))
+                error(
+                    &frame,
+                    &Frame::shown(&task.run().unwrap().stored.picture, None, 0, Threads::new(1)),
+                )
             };
             let none = Effort {
                 cdef_blocks: 0,

@@ -7,6 +7,8 @@
 use crate::block::Vector;
 use crate::grid::Grid;
 use crate::header::{distance, FrameHeader, FrameKind, InterHeader, Order, SequenceHeader, Slot};
+use crate::threads::Threads;
+use std::ops::Range;
 
 /// The motion in a square of 8x8 samples: the numbers of up to two references, or -1, and the
 /// vectors to them. Large vectors are stored with less precision.
@@ -287,8 +289,10 @@ impl<'a> Timeline<'a> {
 /// three groups of columns, so that columns do not depend on each other.
 type Crossings = [Grid<Option<(u16, u16)>>; 3];
 
-/// The state of following vectors.
+/// The state of following vectors in a few rows, which vectors never leave.
 struct Tracer {
+    /// The rows that this is about, and the number of all rows.
+    own_rows: Range<usize>,
     rows: usize,
     columns: usize,
     /// The distance between the positions that are looked at.
@@ -300,11 +304,14 @@ struct Tracer {
     crossings: Vec<Crossings>,
 }
 
-/// Follows the vectors of earlier frames to the current one.
+/// Follows the vectors of earlier frames to the current one. This can use the memory of an old
+/// result.
 pub(crate) fn estimate(
     sequence: &SequenceHeader,
     header: &FrameHeader,
     slots: &[Slot],
+    old: MotionField,
+    threads: Threads,
 ) -> MotionField {
     let Some(inter) = header.inter.as_ref().filter(|inter| inter.temporal_vectors) else {
         return MotionField::default();
@@ -312,40 +319,97 @@ pub(crate) fn estimate(
     let (rows, columns) = (header.size.rows / 2, header.size.columns / 2);
     let step = inter.projection_step;
     let count = if sequence.motion.trajectories { slots.len() } else { 0 };
-    let empty = || Grid::new(rows, columns, None);
-    let mut tracer = Tracer {
-        rows,
-        columns,
-        step,
-        unit_log2: if header.superblock_size == 64 || step == 1 { 3 } else { 4 },
-        field: MotionField {
-            vectors: Grid::new(rows, columns, None),
-            tracks: (0..count).map(|_| Grid::new(rows, columns, None)).collect(),
-            pair: None,
-        },
-        crossings: (0..count).map(|_| [empty(), empty(), empty()]).collect(),
-    };
     let timeline = Timeline::new(header, inter, slots);
     let (projections, pair) = timeline.projections(sequence);
-    tracer.field.pair = pair;
-    for projection in projections {
-        tracer.project(&timeline, projection);
-    }
-    if step == 2 {
-        for index in 0..tracer.field.tracks.len() {
-            tracer.fill_track(index);
+    // All of these values are replaced below.
+    let old_tracks = old.tracks.into_iter().chain(std::iter::repeat_with(Grid::default));
+    let mut field = MotionField {
+        vectors: old.vectors.resized(rows, columns, None),
+        tracks: old_tracks.take(count).map(|old| old.resized(rows, columns, None)).collect(),
+        pair,
+    };
+
+    let unit_log2 = if header.superblock_size == 64 || step == 1 { 3 } else { 4 };
+    /// How many rows one thread does at once.
+    const PART: usize = 32;
+    let ends = || (0..rows).step_by(PART).map(|start| (start + PART).min(rows));
+    let vectors = field.vectors.bands(ends());
+    let mut tracks: Vec<_> =
+        field.tracks.iter_mut().map(|tracks| tracks.bands(ends()).into_iter()).collect();
+    let parts = vectors.into_iter().map(|vectors| {
+        let tracks: Vec<_> = tracks.iter_mut().filter_map(Iterator::next).collect();
+        (vectors, tracks)
+    });
+    threads.in_parallel(parts.collect(), |(mut vectors, mut tracks)| {
+        let mut tracer = Tracer::new((rows, columns), (step, unit_log2), count);
+        for start in vectors.rows.clone().step_by(1 << unit_log2) {
+            tracer.move_to(start);
+            tracer.trace(&timeline, &projections, pair);
+            let own_rows = tracer.own_rows.clone();
+            vectors.copy_columns(&tracer.field.vectors, own_rows.clone(), 0..columns);
+            for (tracks, own) in tracks.iter_mut().zip(&tracer.field.tracks) {
+                tracks.copy_columns(own, own_rows.clone(), 0..columns);
+            }
         }
-    }
-    if let (Some(interpolation), Some(pair)) = (inter.interpolation, pair) {
-        tracer.prepare_interpolation(pair, interpolation.fills_holes);
-    }
-    if step == 2 {
-        tracer.fill_gaps();
-    }
-    tracer.field
+    });
+    drop(tracks);
+    field
 }
 
 impl Tracer {
+    /// `count` is the number of references with tracks.
+    fn new((rows, columns): (usize, usize), (step, unit_log2): (usize, u32), count: usize) -> Self {
+        let size = 1 << unit_log2;
+        let empty = || Grid::new(size, columns, None);
+        Tracer {
+            own_rows: 0..0,
+            rows,
+            columns,
+            step,
+            unit_log2,
+            field: MotionField {
+                vectors: Grid::new(size, columns, None),
+                tracks: (0..count).map(|_| Grid::new(size, columns, None)).collect(),
+                pair: None,
+            },
+            crossings: (0..count).map(|_| [empty(), empty(), empty()]).collect(),
+        }
+    }
+
+    /// Forgets everything and goes to other rows.
+    fn move_to(&mut self, start: usize) {
+        fn clear<T: Copy>(grid: &mut Grid<Option<T>>, start: usize) {
+            grid.values_mut().for_each(|value| *value = None);
+            grid.move_to(start);
+        }
+        self.own_rows = start..(start + (1 << self.unit_log2)).min(self.rows);
+        clear(&mut self.field.vectors, start);
+        self.field.tracks.iter_mut().for_each(|tracks| clear(tracks, start));
+        self.crossings.iter_mut().flatten().for_each(|crossings| clear(crossings, start));
+    }
+
+    fn trace(
+        &mut self,
+        timeline: &Timeline,
+        projections: &[Projection],
+        pair: Option<ReferencePair>,
+    ) {
+        for &projection in projections {
+            self.project(timeline, projection);
+        }
+        if self.step == 2 {
+            for index in 0..self.field.tracks.len() {
+                self.fill_track(index);
+            }
+        }
+        if let (Some(interpolation), Some(pair)) = (timeline.inter.interpolation, pair) {
+            self.prepare_interpolation(pair, interpolation.fills_holes);
+        }
+        if self.step == 2 {
+            self.fill_gaps();
+        }
+    }
+
     /// Follows the vectors of a reference.
     fn project(&mut self, timeline: &Timeline, projection: Projection) {
         let Projection { reference, is_backward, target } = projection;
@@ -359,7 +423,7 @@ impl Tracer {
             order.and_then(|_| slots.iter().position(known))
         };
         let ends: Vec<_> = source.frame.references.iter().map(same_reference).collect();
-        for y in (0..self.rows).step_by(self.step) {
+        for y in self.own_rows.clone().step_by(self.step) {
             for x in (0..self.columns).step_by(self.step) {
                 let saved = &source.frame.motion[(y, x)];
                 let list = usize::from(is_backward);
@@ -416,7 +480,8 @@ impl Tracer {
                 self.extend_track(group, (start, end), place, vector);
             }
         }
-        let Some(there) = there else { return };
+        // Those in other rows are never near.
+        let Some(there) = there.filter(|there| self.own_rows.contains(&there.0)) else { return };
         for group in 0..3 {
             if let Some(place) = self.crossings[end][group][there] {
                 if self.is_near((y, x), (usize::from(place.0), usize::from(place.1))) {
@@ -478,7 +543,7 @@ impl Tracer {
 
     /// Fills in the positions that were left out in a track.
     fn fill_track(&mut self, index: usize) {
-        for y in (0..self.rows).step_by(2) {
+        for y in self.own_rows.clone().step_by(2) {
             for x in (0..self.columns).step_by(2) {
                 for (down, right) in [(0, 1), (1, 0), (1, 1)] {
                     let track = &self.field.tracks[index];
@@ -519,7 +584,7 @@ impl Tracer {
     /// Changes the vectors so that they go from one reference of a pair to the other one.
     fn prepare_interpolation(&mut self, pair: ReferencePair, fills_holes: bool) {
         let span = pair.between;
-        for y in (0..self.rows).step_by(self.step) {
+        for y in self.own_rows.clone().step_by(self.step) {
             for x in (0..self.columns).step_by(self.step) {
                 if let Some((vector, from)) = &mut self.field.vectors[(y, x)] {
                     *vector = scale_small(*vector, span, *from);
@@ -551,13 +616,12 @@ impl Tracer {
 
     /// All positions, square by square.
     fn positions(&self) -> impl Iterator<Item = (usize, usize)> {
-        let (rows, columns, step) = (self.rows, self.columns, self.step);
+        let (columns, step) = (self.columns, self.step);
         let size = 1 << self.unit_log2;
-        (0..rows).step_by(size).flat_map(move |top| {
-            (0..columns).step_by(size).flat_map(move |left| {
-                (top..(top + size).min(rows)).step_by(step).flat_map(move |y| {
-                    (left..(left + size).min(columns)).step_by(step).map(move |x| (y, x))
-                })
+        let own_rows = self.own_rows.clone();
+        (0..columns).step_by(size).flat_map(move |left| {
+            own_rows.clone().step_by(step).flat_map(move |y| {
+                (left..(left + size).min(columns)).step_by(step).map(move |x| (y, x))
             })
         })
     }
@@ -596,7 +660,7 @@ impl Tracer {
 
     /// Fills in the positions that were left out.
     fn fill_gaps(&mut self) {
-        for y in (0..self.rows).step_by(2) {
+        for y in self.own_rows.clone().step_by(2) {
             for x in (0..self.columns).step_by(2) {
                 for (down, right) in [(0, 1), (1, 0), (1, 1)] {
                     let vectors = &self.field.vectors;

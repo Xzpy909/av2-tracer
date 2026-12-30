@@ -4,7 +4,7 @@
 //! earlier filters: in a stripe all of them are done, but around it just the deblocking filter.
 
 use super::Area;
-use crate::grid::Grid;
+use crate::grid::{Grid, HasRows};
 
 /// How far filters can look over the edges of a stripe.
 pub(crate) const BORDER: usize = 8;
@@ -21,7 +21,7 @@ impl Stripe {
     /// below the stripe.
     pub fn new(
         deblocked: &Grid<u16>,
-        current: &Grid<u16>,
+        current: &impl HasRows<u16>,
         region: &Area,
         rows: std::ops::Range<usize>,
     ) -> Self {

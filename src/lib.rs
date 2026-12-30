@@ -1,5 +1,4 @@
-//! An AV2 video and AVIF image decoder and encoder in pure Rust, with no dependencies and no unsafe
-//! code.
+//! An AV2 video and AVIF image decoder and encoder in pure Rust, with no dependencies.
 //!
 //! [`Decoder`] takes the packets of a video and gives frames. For files that hold nothing but AV2,
 //! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets. [`Encoder`] makes packets, and
@@ -50,12 +49,14 @@ mod motion;
 mod obu;
 mod output;
 mod predict;
+mod simd;
 mod stream;
 mod stream_decoder;
 mod symbol;
 mod tables;
 mod threads;
 mod tile;
+mod tile_threads;
 mod transform;
 mod warp;
 

@@ -70,7 +70,8 @@ impl Gradients {
         let mut scaled = [[0; SQUARE]; SQUARE];
         for i in 0..height {
             for j in 0..width {
-                let [a, b] = layers.each_ref().map(|l| l[first + i * STRIDE + j].clamp(0, max));
+                let [a, b] =
+                    layers.each_ref().map(|l| i32::from(l[first + i * STRIDE + j]).clamp(0, max));
                 scaled[i][j] = round(distances[0] * a - distances[1] * b);
                 gradients.differences[i][j] = round(a - b);
             }
@@ -160,8 +161,8 @@ mod tests {
         // A slope in one direction, and in the second prediction it is one sample farther.
         let mut layers = [[0; STRIDE * STRIDE]; 2];
         for i in 0..64 {
-            layers[0][i / 8 * STRIDE + i % 8] = 8 * (i % 8) as i32;
-            layers[1][i / 8 * STRIDE + i % 8] = 8 * (i % 8) as i32 + 8;
+            layers[0][i / 8 * STRIDE + i % 8] = 8 * (i % 8) as i16;
+            layers[1][i / 8 * STRIDE + i % 8] = 8 * (i % 8) as i16 + 8;
         }
         let gradients = Gradients::new(&layers, 0, (8, 8), [1, -1], 8);
         let [first, second] = gradients.changes((0, 0), 8).unwrap();

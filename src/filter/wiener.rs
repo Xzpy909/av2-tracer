@@ -2,7 +2,7 @@
 
 use super::stripe::Stripe;
 use super::{Area, Context};
-use crate::grid::Grid;
+use crate::grid::Band;
 use crate::header::WienerFilter;
 use crate::tables::filters::CLASSES;
 use crate::transform::{quantizer_step, round_shift, round_shift_even};
@@ -81,7 +81,7 @@ impl Kernel {
         &self,
         source: &Stripe,
         luma: Option<&Stripe>,
-        output: &mut Grid<u16>,
+        output: &mut Band<u16>,
         block: &Area,
         max: i32,
     ) {
@@ -218,6 +218,7 @@ impl Classifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grid::Grid;
 
     #[test]
     fn flat_areas_stay_the_same() {
@@ -230,7 +231,7 @@ mod tests {
             let filter = std::array::from_fn(|i| i as i8 - 8);
             let kernel = Kernel::new(&filter, is_chroma);
             let luma = is_chroma.then_some(&stripe);
-            kernel.filter(&stripe, luma, &mut output, &area, 255);
+            kernel.filter(&stripe, luma, &mut output.band(), &area, 255);
             assert!(output.row(55, 0..64).iter().all(|&sample| sample == 100));
         }
     }

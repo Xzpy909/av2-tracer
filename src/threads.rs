@@ -1,4 +1,4 @@
-//! Threads that share the work of the encoder.
+//! Threads that share the work of the decoder or the encoder.
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{available_parallelism, scope, Builder};
@@ -22,6 +22,10 @@ pub(crate) struct Threads {
 impl Threads {
     pub fn new(count: usize) -> Self {
         Threads { count: count.max(1) }
+    }
+
+    pub fn count(self) -> usize {
+        self.count
     }
 
     /// Does pieces of work, and gives the results in the same order. A piece may wait for those

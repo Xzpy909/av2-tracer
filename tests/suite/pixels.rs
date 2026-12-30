@@ -1,13 +1,18 @@
 //! Whether the pixels are right.
 
-use crate::videos::{checksum, decode, packets, video, VIDEOS};
-use av2_tracer::{read_info, ChromaLayout};
+use crate::videos::{checksum, decode, decode_with, packets, video, VIDEOS};
+use av2_tracer::{read_info, ChromaLayout, Decoder};
 
 #[test]
 fn same_pixels_as_the_reference_decoder() {
     for &(name, data, expected) in VIDEOS {
-        let frames = decode(data).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(checksum(&frames), expected, "{name}");
+        for threads in [1, 3] {
+            let mut decoder = Decoder::new();
+            decoder.set_threads(threads);
+            let frames = decode_with(decoder, data);
+            let frames = frames.unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(checksum(&frames), expected, "{name} with {threads} threads");
+        }
     }
 }
 

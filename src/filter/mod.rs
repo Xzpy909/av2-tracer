@@ -8,8 +8,9 @@ pub(crate) mod restoration;
 pub(crate) mod stripe;
 pub(crate) mod wiener;
 
-use crate::grid::Grid;
+use crate::grid::{Band, Grid};
 use crate::header::{FrameHeader, InterHeader, SequenceHeader};
+use crate::threads::Threads;
 use crate::tile::Decoded;
 use std::ops::Range;
 
@@ -51,6 +52,12 @@ impl<'a> Context<'a> {
         Context { sequence, header, decoded, bit_depth: sequence.info.bit_depth, regions }
     }
 
+    /// The rows of all stripes in the frame, from the first to the last one.
+    pub fn all_stripes(&self) -> Vec<Range<usize>> {
+        let regions = self.regions.iter().filter(|region| region.x.start == 0);
+        regions.flat_map(restoration::stripes).collect()
+    }
+
     pub fn shifts(&self, plane: usize) -> (usize, usize) {
         if plane > 0 {
             self.sequence.info.layout.shifts()
@@ -84,7 +91,12 @@ pub(crate) fn tiles(header: &FrameHeader) -> Vec<Area> {
 }
 
 /// Runs all filters that a frame uses.
-pub(crate) fn filter_frame(sequence: &SequenceHeader, header: &FrameHeader, decoded: &mut Decoded) {
+pub(crate) fn filter_frame(
+    sequence: &SequenceHeader,
+    header: &FrameHeader,
+    decoded: &mut Decoded,
+    threads: Threads,
+) {
     let filters = &header.filters;
     let mut planes = std::mem::take(&mut decoded.planes);
     let context = Context::new(sequence, header, decoded);
@@ -95,17 +107,32 @@ pub(crate) fn filter_frame(sequence: &SequenceHeader, header: &FrameHeader, deco
         decoded.planes = planes;
         return;
     }
-    deblocking::filter(&context, &mut planes);
+    deblocking::filter(&context, &mut planes, threads);
 
     let restores = filters.restoration.iter().any(Option::is_some) || filters.guided.is_some();
     if filters.cdef.is_some() || filters.sample_offsets.iter().any(Option::is_some) || restores {
-        // The other filters use samples that only went through the first one.
-        let deblocked: Vec<Grid<u16>> = planes.clone();
-        cdef::filter(&context, &deblocked, &mut planes);
-        offset::filter(&context, &deblocked[0], &mut planes);
-        if restores {
-            restoration::filter(&context, &deblocked, &mut planes);
+        // The other filters use samples that only went through the first one. Outside of its own
+        // rows, a stripe needs nothing else, so stripes do not depend on each other.
+        let deblocked = planes;
+        planes = deblocked.iter().map(Grid::empty_like).collect();
+        let stripes = context.all_stripes();
+        let mut bands: Vec<Vec<Band<u16>>> = stripes.iter().map(|_| Vec::new()).collect();
+        for (plane, samples) in planes.iter_mut().enumerate() {
+            let (_, shift) = context.shifts(plane);
+            let ends = stripes.iter().map(|rows| rows.end >> shift);
+            bands.iter_mut().zip(samples.bands(ends)).for_each(|(bands, band)| bands.push(band));
         }
+        let restorer = restores.then(|| restoration::Restorer::new(&context));
+        threads.in_parallel(stripes.into_iter().zip(bands).collect(), |(rows, mut bands)| {
+            for (band, deblocked) in bands.iter_mut().zip(&deblocked) {
+                band.copy_from(deblocked);
+            }
+            cdef::filter(&context, &deblocked, &mut bands, &rows);
+            offset::filter(&context, &deblocked[0], &mut bands, &rows);
+            if let Some(restorer) = &restorer {
+                restorer.filter(&deblocked, &mut bands, &rows);
+            }
+        });
     }
     decoded.planes = planes;
 }

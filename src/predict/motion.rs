@@ -2,12 +2,35 @@
 
 use super::STRIDE;
 use crate::grid::Grid;
+use crate::simd::{dispatch, Ints, Shorts, Simd, LANES};
 use crate::tables::motion::{MOTION_FILTERS, SMALL_WARP_FILTERS, WARP_FILTERS};
 use crate::warp::{self, Shear, Warp};
 
-/// The samples from one reference, in rows of 64. If two of them are put together, they have more
-/// bits than the samples of a frame.
-pub(crate) type Layer = [i32; STRIDE * STRIDE];
+/// The samples from one reference, in rows of 64, see [`Precision`].
+pub(crate) type Layer = [i16; STRIDE * STRIDE];
+
+/// What the values of a layer are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Precision {
+    /// Samples as in a frame, but they can be outside of its range.
+    Single,
+    /// If two layers are put together, their values have [`PAIR_BITS`] more bits. [`PAIR_OFFSET`]
+    /// is subtracted, so that all of them fit.
+    Pair,
+}
+
+pub(crate) const PAIR_BITS: u32 = 4;
+pub(crate) const PAIR_OFFSET: i32 = 1 << 13;
+
+impl Precision {
+    /// How many bits are removed after the second filter.
+    fn shift(self) -> u32 {
+        match self {
+            Precision::Single => 14 - FIRST_SHIFT,
+            Precision::Pair => 14 - FIRST_SHIFT - PAIR_BITS,
+        }
+    }
+}
 
 /// How many bits are removed after the first of two filters.
 const FIRST_SHIFT: u32 = 3;
@@ -77,10 +100,16 @@ impl Source<'_> {
         if column >= first && end <= last + 1 {
             samples.copy_from_slice(self.plane.row(row, column as usize..end as usize));
         } else {
-            let line = self.plane.tail(row, 0);
-            for (at, sample) in (column..).zip(samples) {
-                *sample = line[at.clamp(first, last) as usize];
+            let line = self.plane.row(row, 0..last as usize + 1);
+            // The samples that are before the first column, and those up to the last one.
+            let before = (first - column).clamp(0, samples.len() as i32) as usize;
+            let inside = (last + 1 - column).clamp(before as i32, samples.len() as i32) as usize;
+            samples[..before].fill(line[first as usize]);
+            if before < inside {
+                let start = (column + before as i32) as usize;
+                samples[before..inside].copy_from_slice(&line[start..start + inside - before]);
             }
+            samples[inside..].fill(line[last as usize]);
         }
     }
 }
@@ -146,22 +175,264 @@ fn round_off(value: i32, shift: u32) -> i32 {
 }
 
 /// The most rows that are needed for a block. References can be twice as large.
-pub(crate) const MAX_ROWS: usize = 2 * STRIDE + 8;
+const MAX_ROWS: usize = 2 * STRIDE + 8;
 
-/// Room for the rows between both filters. Clearing it takes longer than filtering a small block,
-/// so it is kept for the next one.
-pub(crate) type Rows = [[i32; STRIDE]; MAX_ROWS];
+/// The rows between both filters.
+type Rows = [[i16; STRIDE]; MAX_ROWS];
 
-/// Gets a block from any place in a reference. `shift` is the number of bits to remove at the
-/// end: 11 for samples as in a frame. What was in `rows` before does not matter.
+/// How to turn the sums after the second filter into the values of a layer.
+#[derive(Clone, Copy)]
+struct Rounding {
+    shift: u32,
+    /// What to add before the shift.
+    add: i32,
+}
+
+impl Rounding {
+    fn new(precision: Precision) -> Self {
+        let shift = precision.shift();
+        let offset = if precision == Precision::Pair { PAIR_OFFSET << shift } else { 0 };
+        Rounding { shift, add: (1 << (shift - 1)) - offset }
+    }
+
+    #[inline(always)]
+    fn round(self, sum: i32) -> i16 {
+        ((sum + self.add) >> self.shift) as i16
+    }
+}
+
+/// A filter without the factors that are zero on both ends.
+#[derive(Clone, Copy)]
+struct Factors {
+    all: &'static [i16; 8],
+    /// The place of the first factor, and how many pairs there are. There are none if the filter
+    /// changes nothing.
+    first: usize,
+    pairs: usize,
+}
+
+impl Factors {
+    #[inline]
+    fn new(all: &'static [i16; 8]) -> Self {
+        let is_used = |&i: &usize| all[i] != 0;
+        let first = (0..8).find(is_used).unwrap_or(0);
+        let last = (0..8).rev().find(is_used).unwrap_or(0);
+        if first == last {
+            return Factors { all, first, pairs: 0 };
+        }
+        let pairs = (last - first) / 2 + 1;
+        Factors { all, first: first.min(8 - 2 * pairs), pairs }
+    }
+
+    /// The places of the first factors of all pairs.
+    #[inline(always)]
+    fn places(self) -> impl Iterator<Item = usize> {
+        // Compilers do not know that these are at most 6.
+        (0..self.pairs).map(move |i| (self.first + 2 * i).min(6))
+    }
+}
+
+/// Samples around a block, with those next to each other in memory for each row.
+struct Lines<'a> {
+    samples: &'a [u16],
+    stride: usize,
+}
+
+impl Lines<'_> {
+    /// The samples from a place on. There are at least as many as large vectors need.
+    #[inline(always)]
+    fn from(&self, row: usize, column: usize) -> &[u16] {
+        &self.samples[row * self.stride + column..]
+    }
+}
+
+/// Samples for blocks at the edges of a reference, in rows of this length: three before the block,
+/// five after it, and as many more as large vectors read.
+const PADDED: usize = STRIDE + 8 + LANES;
+
+/// Room for them, and for the rows between both filters. Clearing it takes longer than filtering a
+/// small block, so it is kept for the next one.
+pub(crate) struct Buffers {
+    padded: [[u16; PADDED]; STRIDE + 8],
+    rows: Rows,
+}
+
+impl Default for Buffers {
+    fn default() -> Self {
+        Buffers { padded: [[0; PADDED]; STRIDE + 8], rows: [[0; STRIDE]; MAX_ROWS] }
+    }
+}
+
+/// Gets a block from any place in a reference. What was in the buffers before does not matter.
+/// More columns than those of the block can change in the output, up to a multiple of 16.
 pub(crate) fn interpolate(
     source: &Source,
     start: (i32, i32),
     step: (i32, i32),
     (width, height): (usize, usize),
     filter: usize,
-    shift: u32,
-    (rows, output): (&mut Rows, &mut Layer),
+    precision: Precision,
+    (buffers, output): (&mut Buffers, &mut Layer),
+) {
+    let rounding = Rounding::new(precision);
+    if step != (1 << PLACE_BITS, 1 << PLACE_BITS) {
+        let size = (width, height);
+        interpolate_scaled(source, start, step, size, filter, rounding, &mut buffers.rows, output);
+        return;
+    }
+    let phase = |place: i32| (place >> 6 & 15) as usize;
+    let whole = |place: i32| place >> PLACE_BITS;
+    let (column, row) = (whole(start.0) - 3, whole(start.1) - 3);
+    let filters = [
+        Factors::new(&filters(filter, width)[phase(start.0)]),
+        Factors::new(&filters(filter, height)[phase(start.1)]),
+    ];
+
+    let Area { columns, rows } = source.area;
+    let stride = source.plane.stride();
+    // The samples that count, for a dimension of the block.
+    let needed = |start: i32, factors: &Factors, length: usize| {
+        let end = start + (factors.first + 2 * factors.pairs + length) as i32 - 2;
+        // Without a filter, only the block itself.
+        match factors.pairs {
+            0 => (start + 3, start + 2 + length as i32),
+            _ => (start + factors.first as i32, end),
+        }
+    };
+    let needed_columns = needed(column, &filters[0], width);
+    let needed_rows = needed(row, &filters[1], height);
+    let is_inside = needed_columns.0 >= columns.0
+        && needed_columns.1 <= columns.1
+        && needed_rows.0 >= rows.0
+        && needed_rows.1 <= rows.1
+        // Vectors also load samples that do not count, but they have to be in memory.
+        && column >= 0
+        && row >= 0
+        && column as usize + PADDED <= stride
+        && row as usize + height + 8 <= source.plane.rows();
+    let lines = if is_inside {
+        Lines { samples: source.plane.tail(row as usize, column as usize), stride }
+    } else {
+        for i in needed_rows.0..=needed_rows.1 {
+            source.read(i, column, &mut buffers.padded[(i - row) as usize][..width + 8]);
+        }
+        Lines { samples: buffers.padded.as_flattened(), stride: PADDED }
+    };
+    filter_block(&lines, (width, height), filters, rounding, &mut buffers.rows, output);
+}
+
+dispatch! {
+    /// Filters a block that starts in the fourth row and column of `lines`.
+    fn filter_block(
+        lines: &Lines,
+        size: (usize, usize),
+        filters: [Factors; 2],
+        rounding: Rounding,
+        rows: &mut Rows,
+        output: &mut Layer,
+    ) = filter_block_with;
+}
+
+/// The bits that samples have more after the first filter.
+const FIRST_BITS: u32 = 7 - FIRST_SHIFT;
+
+#[inline(always)]
+fn filter_block_with<S: Simd>(
+    simd: S,
+    lines: &Lines,
+    (width, height): (usize, usize),
+    [horizontal, vertical]: [Factors; 2],
+    rounding: Rounding,
+    rows: &mut Rows,
+    output: &mut Layer,
+) {
+    // Without a second filter, there is only something to round.
+    let shift = rounding.shift - 7;
+    let add = simd.shorts((rounding.add >> 7) as i16);
+    let first_rounding = Rounding { shift: FIRST_SHIFT, add: 1 << (FIRST_SHIFT - 1) };
+    if vertical.pairs == 0 {
+        for (y, output) in output.chunks_exact_mut(STRIDE).enumerate().take(height) {
+            let output: &mut [i16; STRIDE] = output.try_into().expect("this is the length");
+            for x in (0..width).step_by(LANES) {
+                let values = if horizontal.pairs == 0 {
+                    simd.load(lines.from(y + 3, x + 3)).shift_left(FIRST_BITS)
+                } else {
+                    let samples = &lines.from(y + 3, x)[..LANES + 7];
+                    weigh_columns(simd, horizontal, samples, first_rounding)
+                };
+                (values + add).shift_right(shift).store(&mut output[x..]);
+            }
+        }
+        return;
+    }
+    let needed = vertical.first..vertical.first + 2 * vertical.pairs + height - 1;
+    for (y, row) in needed.clone().zip(&mut rows[needed]) {
+        for x in (0..width).step_by(LANES) {
+            let values = if horizontal.pairs == 0 {
+                simd.load(lines.from(y, x + 3)).shift_left(FIRST_BITS)
+            } else {
+                let samples = &lines.from(y, x)[..LANES + 7];
+                weigh_columns(simd, horizontal, samples, first_rounding)
+            };
+            values.store(&mut row[x..]);
+        }
+    }
+    for (y, output) in output.chunks_exact_mut(STRIDE).enumerate().take(height) {
+        let output: &mut [i16; STRIDE] = output.try_into().expect("this is the length");
+        let rows: &[[i16; STRIDE]; 8] = rows[y..].first_chunk().expect("there are enough rows");
+        for x in (0..width).step_by(LANES) {
+            let mut sums = [simd.ints(rounding.add); 2];
+            for i in vertical.places() {
+                let values = [simd.load(&rows[i][x..]), simd.load(&rows[i + 1][x..])];
+                add_products(simd, &mut sums, values, [vertical.all[i], vertical.all[i + 1]]);
+            }
+            let [first, second] = sums;
+            let values = first.shift_right(rounding.shift).pack(second.shift_right(rounding.shift));
+            values.store(&mut output[x..]);
+        }
+    }
+}
+
+#[inline(always)]
+fn add_products<S: Simd>(
+    simd: S,
+    sums: &mut [S::Ints; 2],
+    [first, second]: [S::Shorts; 2],
+    factors: [i16; 2],
+) {
+    let factors = simd.pairs(factors[0], factors[1]);
+    let [first, second] = first.interleave(second);
+    sums[0] = sums[0] + first.multiply_pairs(factors);
+    sums[1] = sums[1] + second.multiply_pairs(factors);
+}
+
+/// Filters samples of a row.
+#[inline(always)]
+fn weigh_columns<S: Simd>(
+    simd: S,
+    filter: Factors,
+    samples: &[u16],
+    rounding: Rounding,
+) -> S::Shorts {
+    let mut sums = [simd.ints(rounding.add); 2];
+    for i in filter.places() {
+        let values = [simd.load(&samples[i..]), simd.load(&samples[i + 1..])];
+        add_products(simd, &mut sums, values, [filter.all[i], filter.all[i + 1]]);
+    }
+    sums[0].shift_right(rounding.shift).pack(sums[1].shift_right(rounding.shift))
+}
+
+/// Gets a block from a reference with another size.
+#[allow(clippy::too_many_arguments)]
+fn interpolate_scaled(
+    source: &Source,
+    start: (i32, i32),
+    step: (i32, i32),
+    (width, height): (usize, usize),
+    filter: usize,
+    rounding: Rounding,
+    rows: &mut Rows,
+    output: &mut Layer,
 ) {
     const ONE: i32 = 1 << PLACE_BITS;
     let phase = |place: i32| (place >> 6 & 15) as usize;
@@ -174,22 +445,10 @@ pub(crate) fn interpolate(
     let horizontal = filters(filter, width);
     for (i, output) in rows.iter_mut().enumerate().take(last_row + 8) {
         source.read(row + i as i32, column, &mut samples[..count]);
-        if step.0 != ONE {
-            for (j, output) in output[..width].iter_mut().enumerate() {
-                let place = (start.0 & (ONE - 1)) + j as i32 * step.0;
-                let filter = &horizontal[phase(place)];
-                let sum = weigh(filter, &samples[whole(place) as usize..]);
-                *output = round_off(sum, FIRST_SHIFT);
-            }
-        } else if phase(start.0) == 0 {
-            for (output, &sample) in output[..width].iter_mut().zip(&samples[3..]) {
-                *output = i32::from(sample) << (7 - FIRST_SHIFT);
-            }
-        } else {
-            let filter = &horizontal[phase(start.0)];
-            for (output, samples) in output[..width].iter_mut().zip(samples.windows(8)) {
-                *output = round_off(weigh(filter, samples), FIRST_SHIFT);
-            }
+        for (j, output) in output[..width].iter_mut().enumerate() {
+            let place = (start.0 & (ONE - 1)) + j as i32 * step.0;
+            let sum = weigh(&horizontal[phase(place)], &samples[whole(place) as usize..]);
+            *output = round_off(sum, FIRST_SHIFT) as i16;
         }
     }
     let vertical = filters(filter, height);
@@ -197,20 +456,11 @@ pub(crate) fn interpolate(
         let place = (start.1 & (ONE - 1)) + i as i32 * step.1;
         let filter = &vertical[phase(place)];
         let rows = &rows[whole(place) as usize..][..8];
-        let output = &mut output[..width];
-        if phase(place) == 0 {
-            for (output, &value) in output.iter_mut().zip(&rows[3]) {
-                *output = round_off(value << 7, shift);
-            }
-            continue;
+        for (j, output) in output[..width].iter_mut().enumerate() {
+            let sum = filter.iter().zip(rows);
+            let sum = sum.map(|(&factor, row)| i32::from(factor) * i32::from(row[j])).sum();
+            *output = rounding.round(sum);
         }
-        output.fill(1 << (shift - 1));
-        for (row, &factor) in rows.iter().zip(filter).filter(|(_, &factor)| factor != 0) {
-            for (output, &value) in output.iter_mut().zip(row) {
-                *output += value * i32::from(factor);
-            }
-        }
-        output.iter_mut().for_each(|value| *value >>= shift);
     }
 }
 
@@ -221,8 +471,8 @@ pub(crate) fn warp_square(
     (warp, shear): (&Warp, &Shear),
     place: (usize, usize),
     shifts: (usize, usize),
-    shift: u32,
-    output: &mut [i32],
+    precision: Precision,
+    output: &mut [i16],
 ) {
     const MASK: i64 = (1 << warp::BITS) - 1;
     let center = |place: usize, shift: usize| ((place + 4) << shift) as i64;
@@ -232,13 +482,14 @@ pub(crate) fn warp_square(
     let (part_x, part_y) = ((x & MASK) as i32, (y & MASK) as i32);
     let filter = |place: i32| &WARP_FILTERS[(round_off(place, 10) + 3 * 64) as usize];
 
-    let mut rows = [[0i32; 8]; 15];
+    let rounding = Rounding::new(precision);
+    let mut rows = [[0i16; 8]; 15];
     let mut samples = [0u16; 15];
     for (i, output) in (-7..8).zip(&mut rows) {
         source.read(row + i, column - 7, &mut samples);
         for (j, output) in output.iter_mut().enumerate() {
             let place = part_x + shear.horizontal[0] * (j as i32 - 4) + shear.horizontal[1] * i;
-            *output = round_off(weigh(filter(place), &samples[j..]), FIRST_SHIFT);
+            *output = round_off(weigh(filter(place), &samples[j..]), FIRST_SHIFT) as i16;
         }
     }
     for (i, output) in output.chunks_mut(STRIDE).enumerate().take(8) {
@@ -246,8 +497,8 @@ pub(crate) fn warp_square(
             let place =
                 part_y + shear.vertical[0] * (j as i32 - 4) + shear.vertical[1] * (i as i32 - 4);
             let sum = filter(place).iter().zip(&rows[i..]);
-            let sum = sum.map(|(&factor, row)| i32::from(factor) * row[j]).sum();
-            *output = round_off(sum, shift);
+            let sum = sum.map(|(&factor, row)| i32::from(factor) * i32::from(row[j])).sum();
+            *output = rounding.round(sum);
         }
     }
 }
@@ -259,8 +510,8 @@ pub(crate) fn warp_small_square(
     scale: Scale,
     place: (usize, usize),
     shifts: (usize, usize),
-    shift: u32,
-    output: &mut [i32],
+    precision: Precision,
+    output: &mut [i16],
 ) {
     const ONE: i64 = 1 << warp::BITS;
     let center = |place: usize, shift: usize| ((place + 2) << shift) as i64;
@@ -275,7 +526,8 @@ pub(crate) fn warp_small_square(
     let filter =
         |place: i64| &SMALL_WARP_FILTERS[round_off((place & (ONE - 1)) as i32, 10) as usize];
     let whole = |place: i64| (place >> warp::BITS) as i32;
-    let mut rows = [[0i32; 4]; 14];
+    let rounding = Rounding::new(precision);
+    let mut rows = [[0i16; 4]; 14];
     let first = whole(y);
     let count = (whole(y + 3 * step_y) - first) as usize + 6;
     for (i, output) in (0..count).zip(&mut rows) {
@@ -283,7 +535,7 @@ pub(crate) fn warp_small_square(
             let mut samples = [0u16; 6];
             let place = x + j * step_x;
             source.read(first + i as i32 - 2, whole(place) - 2, &mut samples);
-            *output = round_off(weigh(filter(place), &samples), FIRST_SHIFT);
+            *output = round_off(weigh(filter(place), &samples), FIRST_SHIFT) as i16;
         }
     }
     for (i, output) in (0..4).zip(output.chunks_mut(STRIDE)) {
@@ -291,8 +543,8 @@ pub(crate) fn warp_small_square(
         let rows = &rows[(whole(place) - first) as usize..];
         for (j, output) in output[..4].iter_mut().enumerate() {
             let sum = filter(place).iter().zip(rows);
-            let sum = sum.map(|(&factor, row)| i32::from(factor) * row[j]).sum();
-            *output = round_off(sum, shift);
+            let sum = sum.map(|(&factor, row)| i32::from(factor) * i32::from(row[j])).sum();
+            *output = rounding.round(sum);
         }
     }
 }

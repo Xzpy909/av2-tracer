@@ -37,7 +37,8 @@ impl FilterSearch<'_> {
         let has_chroma = planes.len() > 1;
         let usual = has_chroma.then_some(0);
         header.filters.deblocking = [Some(0), Some(0), usual, usual];
-        deblocking::filter(&Context::new(self.sequence, header, decoded), &mut planes);
+        let context = Context::new(self.sequence, header, decoded);
+        deblocking::filter(&context, &mut planes, self.threads);
 
         let deblocked = planes.clone();
         let Effort { cdef_blocks, sample_offsets, guided, restoration, .. } = *self.effort;

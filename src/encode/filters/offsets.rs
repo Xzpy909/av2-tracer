@@ -76,7 +76,9 @@ impl FilterSearch<'_> {
                 decoded.filters.offsets[plane] = choices;
             }
         }
-        offset::filter(&Context::new(self.sequence, header, decoded), luma, planes);
+        let context = Context::new(self.sequence, header, decoded);
+        let mut bands: Vec<_> = planes.iter_mut().map(Grid::band).collect();
+        offset::filter(&context, luma, &mut bands, &(0..4 * header.size.rows));
     }
 
     /// Calls a function for every second row of a plane: with the errors, and the luma samples at the

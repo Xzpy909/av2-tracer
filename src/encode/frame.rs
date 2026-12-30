@@ -200,7 +200,7 @@ impl Task<'_> {
         let payload = headers::write_frame(&sequence, &header, &references, &tiles)?;
         let what = (Layer::default(), frame.color());
         let stored =
-            StoredFrame::new(&sequence, &header, &references, what, (cdfs, &ends), decoded);
+            StoredFrame::new(&sequence, &header, &references, what, (cdfs, &ends), &mut decoded);
         let more_steps = max_index(bit_depth) as i32 - 255;
         let quantizer = header.quantization.base_index as i32 - more_steps;
         let is_reference = !sequence.single_picture && header.refreshes != 0;

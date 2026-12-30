@@ -4,9 +4,11 @@ use super::candidates::MAX_CANDIDATES;
 use super::{Block, Coder, Tile, Tree};
 use crate::block::{reference, BlockSize, InterpolationFilter, Precision, Vector};
 use crate::cdf::VectorCdfs;
+use crate::error::{DecodeError, Result};
 use crate::header::BlockCopy;
 use crate::predict::{adapt_brightness, copy_block, Copy, Surroundings};
 use crate::symbol::Symbols;
+use std::ops::Range;
 
 /// How far vectors can go in any direction, in eighths of a sample.
 const MAX_DISTANCE: i32 = 1 << 16;
@@ -200,6 +202,33 @@ impl<S: Coder> Tile<'_, S> {
                 }
             }
             expected.plus(difference)
+        }
+    }
+
+    /// Blocks can only be copied from the same tile, and in frames with references only from the same
+    /// row of superblocks. Threads that draw have nothing else.
+    pub(super) fn check_block_copy(&self, block: &Block) -> Result<()> {
+        if S::IS_ENCODER {
+            return Ok(());
+        }
+        let units = self.header.superblock_size / 4;
+        let rows = if self.header.is_intra() {
+            self.rows.clone()
+        } else {
+            let start = block.row - block.row % units;
+            start..start + units
+        };
+        let is_inside = |place: usize, length: usize, distance: i32, limits: &Range<usize>| {
+            let start = 32 * place as i64 + i64::from(distance);
+            start >= 32 * limits.start as i64
+                && start + 32 * length as i64 <= 32 * limits.end as i64
+        };
+        let (vector, size) = (block.motion.vectors[0], block.size);
+        let is_allowed = is_inside(block.row, size.rows(), vector.y, &rows)
+            && is_inside(block.column, size.columns(), vector.x, &self.columns);
+        match is_allowed {
+            true => Ok(()),
+            false => Err(DecodeError::Invalid("a block is copied from outside the tile")),
         }
     }
 

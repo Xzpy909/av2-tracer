@@ -4,20 +4,25 @@ use crate::bits::BitReader;
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::filter::filter_frame;
-use crate::frame::Frame;
+use crate::frame::Picture;
 use crate::header::{
-    parse_models, ColorInfo, ExistingFrame, FrameHeader, FrameKind, InterHeader, KnownHeaders,
-    MultiFrameHeader, SequenceHeader, Slot, Slots, StoredFrame,
+    parse_models, ColorInfo, ExistingFrame, FrameHeader, FrameKind, Grain, InterHeader,
+    KnownHeaders, MultiFrameHeader, SequenceHeader, Slot, Slots, StoredFrame,
 };
 use crate::matrices::OwnMatrices;
 use crate::motion::{self, MotionField, SavedVectors};
 use crate::obu::{Layer, Obu, ObuKind};
+use crate::output::Shown;
 use crate::symbol::SymbolDecoder;
+use crate::threads::Threads;
 use crate::tile::{keeps_cdfs, start_cdfs, Decoded, FrameContext, Tile};
+use crate::tile_threads::{self, Canvases, TileData};
 use std::sync::Arc;
 
 /// Decodes one of the videos of a stream. Usually there is only one.
 pub(crate) struct StreamDecoder {
+    /// How many threads work on a frame.
+    pub threads: Threads,
     headers: KnownHeaders,
     /// The quantization matrices of the video.
     matrices: OwnMatrices,
@@ -32,10 +37,21 @@ pub(crate) struct StreamDecoder {
     is_first: bool,
     /// A frame of which some tiles are still missing.
     current: Option<Current>,
+    /// Memory of earlier frames.
+    memory: Memory,
     /// The frames to give out.
-    pub shown: Vec<Frame>,
+    pub shown: Shown,
     /// How many frames of this packet were decoded, or shown again.
     pub frame_count: usize,
+}
+
+/// What is left of earlier frames. Getting new memory from the system for each of them would take
+/// longer.
+#[derive(Default)]
+struct Memory {
+    decoded: Option<Decoded>,
+    motion_field: MotionField,
+    canvases: Canvases,
 }
 
 /// An open key frame: a key frame followed by some that are shown before it and can still use
@@ -66,9 +82,10 @@ struct Current {
     next_tile: usize,
 }
 
-impl Default for StreamDecoder {
-    fn default() -> Self {
+impl StreamDecoder {
+    pub fn new(threads: Threads) -> Self {
         StreamDecoder {
+            threads,
             headers: KnownHeaders::default(),
             matrices: OwnMatrices::default(),
             slots: Slots::default(),
@@ -77,13 +94,12 @@ impl Default for StreamDecoder {
             open_key: None,
             is_first: true,
             current: None,
-            shown: Vec::new(),
+            memory: Memory::default(),
+            shown: Shown { frames: Vec::new(), threads },
             frame_count: 0,
         }
     }
-}
 
-impl StreamDecoder {
     /// Notes that a new packet starts.
     pub fn start_packet(&mut self) {
         self.is_first = true;
@@ -182,8 +198,8 @@ impl StreamDecoder {
             // The frame is shown again later, if it is still waiting.
             Some(order) => {
                 let version = obu.layer.version;
-                let frame = Frame::shown(&slot.frame.picture, existing.grain.as_ref(), version);
-                self.show_now(frame, sequence.layers.place(order, obu.layer));
+                let place = sequence.layers.place(order, obu.layer);
+                self.show_now(&slot.frame.picture, existing.grain.as_ref(), version, place);
             }
             None => {
                 self.slots.slots[existing.slot] = Some(Slot { grain: existing.grain, ..slot });
@@ -193,9 +209,9 @@ impl StreamDecoder {
         Ok(())
     }
 
-    fn show_now(&mut self, frame: Frame, place: i64) {
+    fn show_now(&mut self, picture: &Arc<Picture>, grain: Option<&Grain>, version: u8, place: i64) {
         self.slots.show_before(Some(place), &mut self.shown);
-        self.shown.push(frame);
+        self.shown.add(picture, grain, version);
         self.slots.show_after(place, &mut self.shown);
     }
 
@@ -215,7 +231,7 @@ impl StreamDecoder {
         let current = self.current.as_mut();
         let current = current.ok_or(DecodeError::Invalid("tiles without a frame header"))?;
         if !current.header.has_no_blocks() {
-            current.decode_tiles(r)?;
+            current.decode_tiles(r, self.threads, &self.memory.canvases)?;
             if current.next_tile < current.header.tiles.count() {
                 return Ok(());
             }
@@ -274,12 +290,19 @@ impl StreamDecoder {
             }
         }
         let cdfs = start_cdfs(&sequence, &header, &references);
-        let motion_field = motion::estimate(&sequence, &header, &references);
+        let motion_field = motion::estimate(
+            &sequence,
+            &header,
+            &references,
+            std::mem::take(&mut self.memory.motion_field),
+            self.threads,
+        );
         let interpolation = header.inter.as_ref().and_then(|inter| inter.interpolation);
         if interpolation.is_some() && motion_field.pair.is_none() {
             return Err(DecodeError::Invalid("there are no frames to interpolate between"));
         }
-        let decoded = Decoded::new(&sequence, &header, &references);
+        let old = self.memory.decoded.take().unwrap_or_else(Decoded::empty);
+        let decoded = Decoded::with_memory(&sequence, &header, &references, old, self.threads);
         if is_first && matches!(kind, ObuKind::ClosedLoopKey | ObuKind::OpenLoopKey) {
             // Nothing from before a key frame counts.
             for (i, color) in self.colors.iter_mut().enumerate() {
@@ -318,7 +341,9 @@ impl StreamDecoder {
         let (is_shown_now, is_waiting) = (header.is_shown_now, header.is_shown_later);
         let grain = header.grain.clone();
         let only_first = matches!(header.kind, FrameKind::Key | FrameKind::Switch);
-        let frame = Arc::new(current.finish()?);
+        let (frame, memory) = current.finish(self.threads)?;
+        (self.memory.decoded, self.memory.motion_field) = (Some(memory.0), memory.1);
+        let frame = Arc::new(frame);
         let picture = frame.picture.clone();
         let mut slot =
             Some(Slot { frame, order: stored_order, place, is_waiting, grain: grain.clone() });
@@ -335,7 +360,7 @@ impl StreamDecoder {
             previous = Some(index);
         }
         if is_shown_now {
-            self.show_now(Frame::shown(&picture, grain.as_ref(), version), place);
+            self.show_now(&picture, grain.as_ref(), version, place);
         }
         Ok(())
     }
@@ -385,7 +410,12 @@ impl Current {
         self.decoded.motion.fill(0..size.rows / 2, 0..size.columns / 2, motion);
     }
 
-    fn decode_tiles(&mut self, mut r: BitReader) -> Result<()> {
+    fn decode_tiles(
+        &mut self,
+        mut r: BitReader,
+        threads: Threads,
+        canvases: &Canvases,
+    ) -> Result<()> {
         let tiles = &self.header.tiles;
         let (mut first, mut last) = (0, tiles.count() - 1);
         if tiles.count() > 1 && r.flag()? {
@@ -410,6 +440,7 @@ impl Current {
             (&self.cdfs, &self.matrices),
             &self.decoded.blocks,
         );
+        let mut waiting = Vec::new();
         for number in first..=last {
             let mut size = data.len();
             if number < last {
@@ -429,6 +460,10 @@ impl Current {
             let columns = tiles.column_starts[column]..tiles.column_starts[column + 1];
             let symbols = SymbolDecoder::new(tile, self.header.adapt_cdfs);
             let has_changes = has_changes[number - first];
+            if threads.count() > 1 {
+                waiting.push(TileData { symbols, rows, columns, has_changes });
+                continue;
+            }
             let (end, symbols) = Tile::new(&context, &mut self.decoded, rows, columns, symbols)
                 .decode(has_changes)?;
             if has_changes && symbols.is_exhausted() {
@@ -438,12 +473,26 @@ impl Current {
                 self.ends.push(*end);
             }
         }
+        if threads.count() > 1 {
+            let ends = tile_threads::decode_tiles(
+                &context,
+                &mut self.decoded,
+                waiting,
+                canvases,
+                threads,
+            )?;
+            if ends.iter().any(|&(_, is_too_short)| is_too_short) {
+                return Err(DecodeError::Invalid("a tile is cut off"));
+            }
+            let kept = (first..).zip(ends).filter(|&(tile, _)| keeps_cdfs(&self.header, tile));
+            self.ends.extend(kept.map(|(_, (end, _))| *end));
+        }
         self.next_tile = last + 1;
         Ok(())
     }
 
-    /// Runs the filters and puts together what later frames need.
-    fn finish(mut self) -> Result<StoredFrame> {
+    /// Runs the filters and puts together what later frames need. This also gives back memory.
+    fn finish(mut self, threads: Threads) -> Result<(StoredFrame, (Decoded, MotionField))> {
         if self.header.inter.as_ref().is_some_and(InterHeader::is_interpolated) {
             self.interpolate();
         }
@@ -452,14 +501,15 @@ impl Current {
         }
         self.copy_unchanged();
         let header = &self.header;
-        filter_frame(&self.sequence, header, &mut self.decoded);
-        Ok(StoredFrame::new(
+        filter_frame(&self.sequence, header, &mut self.decoded, threads);
+        let stored = StoredFrame::new(
             &self.sequence,
             header,
             &self.references,
             (self.layer, self.color),
             (self.cdfs, &self.ends),
-            self.decoded,
-        ))
+            &mut self.decoded,
+        );
+        Ok((stored, (self.decoded, self.motion_field)))
     }
 }

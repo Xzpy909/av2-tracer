@@ -4,6 +4,7 @@ use crate::error::EncodeError;
 use crate::grain::add_grain;
 use crate::grid::Grid;
 use crate::header::{ChromaLayout, ColorInfo, FrameSize, Grain};
+use crate::threads::Threads;
 use std::sync::Arc;
 
 /// The samples of a frame.
@@ -71,9 +72,14 @@ impl Frame {
     }
 
     /// A frame that shows a picture that other frames may need too.
-    pub(crate) fn shown(picture: &Arc<Picture>, grain: Option<&Grain>, version: u8) -> Self {
+    pub(crate) fn shown(
+        picture: &Arc<Picture>,
+        grain: Option<&Grain>,
+        version: u8,
+        threads: Threads,
+    ) -> Self {
         let picture = match grain {
-            Some(grain) => Arc::new(add_grain(picture, grain)),
+            Some(grain) => Arc::new(add_grain(picture, grain, threads)),
             None => picture.clone(),
         };
         Frame { picture, version, stream: 0 }

@@ -7,7 +7,8 @@
 
 # av2-tracer
 
-An AV2 video and AVIF image decoder and encoder in pure Rust, with no dependencies and no unsafe code.
+An AV2 video and AVIF image decoder and encoder in pure Rust, with no dependencies. The only unsafe code
+is for vector instructions, in one small module.
 
 It is still in development.
 

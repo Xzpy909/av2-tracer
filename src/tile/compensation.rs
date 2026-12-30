@@ -9,9 +9,9 @@ use crate::block::{
 use crate::header::{distance, InterHeader, OpticalFlow};
 use crate::motion::{compress, scale, SavedVectors, MAX_SAVED};
 use crate::predict::{
-    self, adapt_brightness, fill_difference, fill_wedge, interpolate, intra_weight,
-    warp_small_square, warp_square, weight_at, Area, Changes, Gradients, Source, Surroundings,
-    MASK_STRIDE,
+    self, adapt_brightness, fill_difference, fill_wedge, interpolate, intra_weight, mix_layers,
+    mix_samples, store_layer, warp_small_square, warp_square, weight_at, Area, Changes, Gradients,
+    Output, Precision, Source, Surroundings, MASK_STRIDE, PAIR_BITS, PAIR_OFFSET,
 };
 use crate::warp::Warp;
 
@@ -23,12 +23,6 @@ const REFINED: usize = 16;
 
 /// The number of the bilinear filter.
 const BILINEAR: usize = InterpolationFilter::Bilinear as usize;
-
-/// The number of bits that are removed from the samples of one reference: enough to get the
-/// range of the frame, or fewer if there are two references.
-const SINGLE: u32 = 11;
-const PAIR: u32 = 7;
-const PAIR_REST: u32 = SINGLE - PAIR;
 
 /// The weights of the first reference for interpolated pictures. The sum of both is 16.
 const INTERPOLATION_WEIGHTS: [i32; 8] = [8, 12, 16, 18, 20, 4, 6, -4];
@@ -501,13 +495,21 @@ impl<'a, S: Coder> Tile<'a, S> {
         let source = self.source(number, plane);
         let step = self.scales[number].step();
         let start = self.start(number, part, vector, false);
-        let buffers = (&mut *self.filtered_rows, &mut self.layers[0]);
-        interpolate(&source, start, step, (width, height), filter as usize, SINGLE, buffers);
+        let buffers = (&mut *self.buffers, &mut self.layers[0]);
+        interpolate(
+            &source,
+            start,
+            step,
+            (width, height),
+            filter as usize,
+            Precision::Single,
+            buffers,
+        );
         let max = (1 << self.sequence.info.bit_depth) - 1;
         let rows = output.chunks_mut(STRIDE).zip(self.layers[0].chunks_exact(STRIDE));
         for (output, layer) in rows.take(height) {
             for (sample, &value) in output[..width].iter_mut().zip(layer) {
-                *sample = value.clamp(0, max) as u16;
+                *sample = i32::from(value).clamp(0, max) as u16;
             }
         }
     }
@@ -538,8 +540,16 @@ impl<'a, S: Coder> Tile<'a, S> {
             let start = self.start(number, part, expected[list], false);
             let start = (start.0 - (4 << 10), start.1 - (4 << 10));
             let size = (width + 2 * RANGE, height + 2 * RANGE);
-            let buffers = (&mut *self.filtered_rows, &mut self.layers[list]);
-            interpolate(&source, start, (1 << 10, 1 << 10), size, BILINEAR, SINGLE, buffers);
+            let buffers = (&mut *self.buffers, &mut self.layers[list]);
+            interpolate(
+                &source,
+                start,
+                (1 << 10, 1 << 10),
+                size,
+                BILINEAR,
+                Precision::Single,
+                buffers,
+            );
         }
         let [first, second] = &*self.layers;
         let difference = |y: i32, x: i32| {
@@ -550,7 +560,7 @@ impl<'a, S: Coder> Tile<'a, S> {
             let rows = first.zip(second).take(height / 2);
             let sum = rows.map(|(first, second)| {
                 let pairs = first[..width].iter().zip(&second[..width]);
-                pairs.map(|(&first, &second)| first.abs_diff(second)).sum::<u32>()
+                pairs.map(|(&first, &second)| u32::from(first.abs_diff(second))).sum::<u32>()
             });
             sum.sum::<u32>() >> (bit_depth - 8)
         };
@@ -629,14 +639,14 @@ impl<'a, S: Coder> Tile<'a, S> {
                     source.area = areas[list];
                 }
                 let start = self.start(number, part, given.vectors[list], false);
-                let buffers = (&mut *self.filtered_rows, &mut self.layers[list]);
+                let buffers = (&mut *self.buffers, &mut self.layers[list]);
                 interpolate(
                     &source,
                     start,
                     (1 << 10, 1 << 10),
                     (width, height),
                     BILINEAR,
-                    SINGLE,
+                    Precision::Single,
                     buffers,
                 );
             }
@@ -671,7 +681,7 @@ impl<'a, S: Coder> Tile<'a, S> {
         let [first, second] = self.layers.each_ref().map(|layer| layer.chunks(STRIDE).take(height));
         let sum = first.zip(second).map(|(first, second)| {
             let pairs = first[..width].iter().zip(second);
-            pairs.map(|(&first, &second)| first.abs_diff(second)).sum::<u32>()
+            pairs.map(|(&first, &second)| u32::from(first.abs_diff(second))).sum::<u32>()
         });
         let is_whole = self.header.inter.as_ref().is_some_and(InterHeader::is_interpolated);
         let limit = if is_whole { 15 } else { 6 };
@@ -735,7 +745,7 @@ impl<'a, S: Coder> Tile<'a, S> {
             self.store_part(part.plane, (part.y / 4, part.x / 4), (part.width, part.height));
         }
         let bit_depth = self.sequence.info.bit_depth;
-        let shift = if plan.is_pair { PAIR } else { SINGLE };
+        let precision = if plan.is_pair { Precision::Pair } else { Precision::Single };
         let count = if plan.is_pair { 2 } else { 1 };
         let mut starts = [(0, 0); 2];
         for i in (0..part.height).step_by(STRIDE) {
@@ -749,7 +759,7 @@ impl<'a, S: Coder> Tile<'a, S> {
                 };
                 for list in 0..count {
                     let Ok(number) = usize::try_from(plan.references[list]) else {
-                        self.layers[list].fill(0);
+                        self.layers[list].fill(-PAIR_OFFSET as i16);
                         continue;
                     };
                     let mut source = self.source(number, part.plane);
@@ -763,24 +773,22 @@ impl<'a, S: Coder> Tile<'a, S> {
                     starts[list] = (first.0 >> 10, first.1 >> 10);
                     if let Some(warp) = &plan.warps[list] {
                         let is_large = part.width >= 8 && part.height >= 8;
-                        self.warp_part(plan, inner, list, warp, (number, is_large, shift));
+                        self.warp_part(plan, inner, list, warp, (number, is_large, precision));
                         continue;
                     }
                     let start = (first.0 + j as i32 * step.0, first.1 + i as i32 * step.1);
                     let size = (inner.width, inner.height);
-                    let buffers = (&mut *self.filtered_rows, &mut self.layers[list]);
-                    interpolate(&source, start, step, size, plan.filter, shift, buffers);
+                    let buffers = (&mut *self.buffers, &mut self.layers[list]);
+                    interpolate(&source, start, step, size, plan.filter, precision, buffers);
                 }
 
                 let max = (1 << bit_depth) - 1;
-                let limit = |value: i32| value.clamp(0, max) as u16;
                 let columns = inner.x..inner.x + inner.width;
-                let [first, second] = &*self.layers;
                 if part.plane == 0 {
                     if let Blend::Difference { is_swapped } = plan.blend {
                         let mask = &mut self.mask[i * MASK_STRIDE + j..];
                         let size = (inner.width, inner.height);
-                        let shift = u32::from(bit_depth) - 8 + PAIR_REST;
+                        let shift = u32::from(bit_depth) - 8 + PAIR_BITS;
                         fill_difference(mask, &self.layers, size, is_swapped, shift);
                     }
                 }
@@ -798,42 +806,44 @@ impl<'a, S: Coder> Tile<'a, S> {
                         is_outside(list, 0, 0)
                             || is_outside(list, inner.width - 1, inner.height - 1)
                     });
-                let output = &mut self.output.planes[part.plane];
-                for y in 0..inner.height {
-                    let row = output.row_mut(inner.y + y, columns.clone());
-                    let first = &first[y * STRIDE..][..inner.width];
-                    let second = &second[y * STRIDE..][..inner.width];
-                    let values = first.iter().zip(second);
-                    if !plan.is_pair {
-                        for (sample, &value) in row.iter_mut().zip(first) {
-                            *sample = limit(value);
-                        }
-                    } else if plan.blend != Blend::Average {
-                        for (x, (sample, (&first, &second))) in
-                            row.iter_mut().zip(values).enumerate()
-                        {
-                            let weight = weight_at(mask, x, y, (shift_x, shift_y));
-                            let sum = weight * first + (64 - weight) * second;
-                            *sample = limit((sum + (1 << (5 + PAIR_REST))) >> (6 + PAIR_REST));
-                        }
-                    } else if can_be_outside {
-                        for (x, (sample, (&first, &second))) in
-                            row.iter_mut().zip(values).enumerate()
-                        {
-                            let sum = match (is_outside(0, x, y), is_outside(1, x, y)) {
-                                (false, true) => 2 * first,
-                                (true, false) => 2 * second,
-                                _ => first + second,
-                            };
-                            *sample = limit((sum + (1 << PAIR_REST)) >> (1 + PAIR_REST));
-                        }
+                let has_weights = plan.blend != Blend::Average || can_be_outside;
+                let plane = &mut self.output.planes[part.plane];
+                if !plan.is_pair || !has_weights {
+                    let stride = plane.stride();
+                    let samples = plane.tail_mut(inner.y, inner.x);
+                    let Part { width, height, .. } = inner;
+                    let output = Output { samples, stride, width, height };
+                    if plan.is_pair {
+                        let weights = (plan.weight as i16, 16 - plan.weight as i16);
+                        mix_layers(&self.layers, weights, max, output);
                     } else {
-                        let weights = (plan.weight, 16 - plan.weight);
-                        for (sample, (&first, &second)) in row.iter_mut().zip(values) {
-                            let sum = weights.0 * first + weights.1 * second;
-                            *sample = limit((sum + (1 << (3 + PAIR_REST))) >> (4 + PAIR_REST));
-                        }
+                        store_layer(&self.layers[0], max, output);
                     }
+                    continue;
+                }
+                let mut weights = [0; STRIDE];
+                for y in 0..inner.height {
+                    let bits = if plan.blend != Blend::Average {
+                        for (x, weight) in weights[..inner.width].iter_mut().enumerate() {
+                            *weight = weight_at(mask, x, y, (shift_x, shift_y)) as i16;
+                        }
+                        6
+                    } else {
+                        for (x, weight) in weights[..inner.width].iter_mut().enumerate() {
+                            *weight = match (is_outside(0, x, y), is_outside(1, x, y)) {
+                                (false, true) => 2,
+                                (true, false) => 0,
+                                _ => 1,
+                            };
+                        }
+                        1
+                    };
+                    let [first, second] = &*self.layers;
+                    let layers = [first, second].map(|layer| {
+                        layer[y * STRIDE..].first_chunk().expect("layers have that many rows")
+                    });
+                    let row = plane.row_mut(inner.y + y, columns.clone());
+                    mix_samples(layers, &weights, bits, max, row);
                 }
             }
         }
@@ -846,7 +856,7 @@ impl<'a, S: Coder> Tile<'a, S> {
         part: Part,
         list: usize,
         warp: &Warp,
-        (number, is_large, shift): (usize, bool, u32),
+        (number, is_large, precision): (usize, bool, Precision),
     ) {
         let shifts = self.shifts(part.plane);
         let source = self.source(number, part.plane);
@@ -857,7 +867,7 @@ impl<'a, S: Coder> Tile<'a, S> {
                 let place = (part.x + j, part.y + i);
                 if let Some(shear) = &shear {
                     let output = &mut self.layers[list][i * STRIDE + j..];
-                    warp_square(&source, (warp, shear), place, shifts, shift, output);
+                    warp_square(&source, (warp, shear), place, shifts, precision, output);
                     continue;
                 }
                 let (width, height) = (part.width.min(8), part.height.min(8));
@@ -875,7 +885,7 @@ impl<'a, S: Coder> Tile<'a, S> {
                     for x in (0..width).step_by(4) {
                         let output = &mut self.layers[list][(i + y) * STRIDE + j + x..];
                         let place = (place.0 + x, place.1 + y);
-                        warp_small_square(&source, warp, scale, place, shifts, shift, output);
+                        warp_small_square(&source, warp, scale, place, shifts, precision, output);
                     }
                 }
             }

@@ -54,7 +54,9 @@ impl FilterSearch<'_> {
             decoded.filters.cdef[unit] = Some(best_pair(costs, &pairs).0 as u8);
         }
         let source = planes.to_vec();
-        cdef::filter(&Context::new(self.sequence, header, decoded), &source, planes);
+        let context = Context::new(self.sequence, header, decoded);
+        let mut bands: Vec<_> = planes.iter_mut().map(Grid::band).collect();
+        cdef::filter(&context, &source, &mut bands, &(0..4 * header.size.rows));
     }
 
     /// Finds out how much each strength costs in a part of the frame.
