@@ -7,7 +7,7 @@ use crate::block::{
     EQUAL_WEIGHT,
 };
 use crate::header::{distance, InterHeader, OpticalFlow};
-use crate::motion::{compress, scale, SavedVectors, MAX_SAVED};
+use crate::motion::{scale, SavedVectors, MAX_SAVED};
 use crate::predict::{
     self, adapt_brightness, fill_difference, fill_wedge, interpolate, intra_weight, mix_layers,
     mix_samples, store_layer, warp_small_square, warp_square, weight_at, Area, Changes, Gradients,
@@ -227,7 +227,7 @@ impl<'a, S: Coder> Tile<'a, S> {
         let (shift_x, shift_y) = self.layout.shifts();
         for row in (0..self.header.size.rows).step_by(length / 4) {
             for column in (0..self.header.size.columns).step_by(length / 4) {
-                let vectors = match self.motion_field.vectors[(row / 2, column / 2)] {
+                let vectors = match self.motion_field.vectors[(row / 2, column / 2)].get() {
                     Some((vector, _)) => pair.distances.map(|distance| {
                         scale(vector, distance, pair.between) + interpolation.vector
                     }),
@@ -1064,10 +1064,8 @@ impl<'a, S: Coder> Tile<'a, S> {
                         }
                     }
                 }
-                self.output.motion[(start.0 / 2 + i, start.1 / 2 + j)] = SavedVectors {
-                    references: saved,
-                    vectors: vectors.map(|vector| vector.map(compress)),
-                };
+                self.output.motion[(start.0 / 2 + i, start.1 / 2 + j)] =
+                    SavedVectors::new(saved, vectors);
             }
         }
     }

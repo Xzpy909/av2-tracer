@@ -14,13 +14,74 @@ use std::ops::Range;
 /// vectors to them. Large vectors are stored with less precision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SavedVectors {
-    pub references: [i8; 2],
-    pub vectors: [Vector; 2],
+    references: [i8; 2],
+    /// Each of them as `y` and `x`.
+    vectors: [[i8; 2]; 2],
+}
+
+impl SavedVectors {
+    /// The vectors must not be larger than [`MAX_SAVED`].
+    pub fn new(references: [i8; 2], vectors: [Vector; 2]) -> Self {
+        let vectors = vectors.map(|vector| [compress(vector.y), compress(vector.x)]);
+        SavedVectors { references, vectors }
+    }
 }
 
 impl Default for SavedVectors {
     fn default() -> Self {
-        SavedVectors { references: [-1; 2], vectors: [Vector::default(); 2] }
+        SavedVectors { references: [-1; 2], vectors: [[0; 2]; 2] }
+    }
+}
+
+/// Room for a vector that is not larger than [`MAX_SAVED`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Track {
+    y: i16,
+    x: i16,
+}
+
+impl Track {
+    const NONE: Self = Track { y: i16::MIN, x: 0 };
+
+    fn new(vector: Vector) -> Self {
+        Track { y: vector.y as i16, x: vector.x as i16 }
+    }
+
+    #[inline]
+    pub fn get(self) -> Option<Vector> {
+        (self != Self::NONE).then(|| Vector { y: self.y.into(), x: self.x.into() })
+    }
+}
+
+impl Default for Track {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+/// Room for a small vector and the number of frames that it spans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Traced {
+    vector: Track,
+    span: i16,
+}
+
+impl Default for Traced {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl Traced {
+    const NONE: Self = Traced { vector: Track::NONE, span: 0 };
+
+    fn new(vector: Vector, span: i32) -> Self {
+        Traced { vector: Track::new(vector), span: span as i16 }
+    }
+
+    #[inline]
+    pub fn get(self) -> Option<(Vector, i32)> {
+        self.vector.get().map(|vector| (vector, self.span.into()))
     }
 }
 
@@ -45,21 +106,16 @@ pub(crate) struct ReferencePair {
 /// The motion of a frame, as far as it is known before its blocks are.
 #[derive(Default)]
 pub(crate) struct MotionField {
-    /// The vector at each position, with the number of frames that it spans.
-    pub vectors: Grid<Option<(Vector, i32)>>,
+    /// The vector at each position.
+    pub vectors: Grid<Traced>,
     /// The vectors to each of the references.
-    pub tracks: Vec<Grid<Option<Vector>>>,
+    pub tracks: Vec<Grid<Track>>,
     pub pair: Option<ReferencePair>,
 }
 
 /// The vector for another number of frames.
 pub(crate) fn scale(vector: Vector, to: i32, from: i32) -> Vector {
-    /// 2^14 divided by each distance.
-    const FACTORS: [i32; 32] = [
-        0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170,
-        1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
-    ];
-    let factor = to.clamp(-MAX_DISTANCE, MAX_DISTANCE) * FACTORS[from.min(MAX_DISTANCE) as usize];
+    let factor = factor(to, from);
     vector
         .map(|value| {
             let product = i64::from(value) * i64::from(factor);
@@ -69,9 +125,27 @@ pub(crate) fn scale(vector: Vector, to: i32, from: i32) -> Vector {
         .limited()
 }
 
-/// Like `scale`, but the result is small enough to be saved.
-fn scale_small(vector: Vector, to: i32, from: i32) -> Vector {
-    small(scale(vector, to, from))
+/// `to` divided by `from`, with 14 fractional bits.
+fn factor(to: i32, from: i32) -> i32 {
+    /// 2^14 divided by each distance.
+    const FACTORS: [i32; 32] = [
+        0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170,
+        1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
+    ];
+    to.clamp(-MAX_DISTANCE, MAX_DISTANCE) * FACTORS[from.min(MAX_DISTANCE) as usize]
+}
+
+/// Like `scale`, but with the result of `factor`, and only for vectors up to [`MAX_SAVED`].
+#[inline(always)]
+fn scale_saved(vector: Vector, factor: i32) -> Vector {
+    vector.map(|value| round_off(value * factor, 14)).limited()
+}
+
+/// Divides by a power of two, and rounds to the nearest number. Halves go away from zero.
+#[inline(always)]
+fn round_off(value: i32, bits: u32) -> i32 {
+    // For negative numbers, the smallest step less makes halves go down.
+    (value + (1 << bits >> 1) + (value >> 31)) >> bits
 }
 
 fn small(vector: Vector) -> Vector {
@@ -80,23 +154,24 @@ fn small(vector: Vector) -> Vector {
 
 /// The average of up to four vectors, given their sum.
 fn average(sum: Vector, count: i32) -> Vector {
-    let round = |value: i32, bits: u32| value.signum() * ((value.abs() + (1 << bits >> 1)) >> bits);
     sum.map(|value| match count {
         1 => value,
-        2 => round(value, 1),
-        3 => round(value * 85, 8),
-        _ => round(value, 2),
+        2 => round_off(value, 1),
+        3 => round_off(value * 85, 8),
+        _ => round_off(value, 2),
     })
 }
 
 /// Makes a part of a vector shorter by storing only the first bits and how many there are.
-pub(crate) fn compress(value: i32) -> i32 {
+fn compress(value: i32) -> i8 {
     let size = value.abs();
-    let shift = size.checked_ilog2().unwrap_or(0).saturating_sub(4);
-    value.signum() * ((size >> shift) + (shift << 4) as i32)
+    let shift = (size | 1).ilog2().saturating_sub(4);
+    (value.signum() * ((size >> shift) + (shift << 4) as i32)) as i8
 }
 
-fn decompress(value: i32) -> i32 {
+#[inline(always)]
+fn decompress(value: i8) -> i32 {
+    let value = i32::from(value);
     let size = value.abs();
     let shift = ((size >> 4) - 1).max(0);
     value.signum() * ((size - (shift << 4)) << shift)
@@ -285,9 +360,41 @@ impl<'a> Timeline<'a> {
     }
 }
 
-/// Where the vectors of a reference cross the current frame. There can be one place for each of
-/// three groups of columns, so that columns do not depend on each other.
-type Crossings = [Grid<Option<(u16, u16)>>; 3];
+/// Where a vector crosses the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Crossing {
+    y: u16,
+    x: u16,
+}
+
+impl Crossing {
+    const NONE: Self = Crossing { y: u16::MAX, x: u16::MAX };
+
+    fn new((y, x): (usize, usize)) -> Self {
+        Crossing { y: y as u16, x: x as u16 }
+    }
+
+    #[inline(always)]
+    fn get(self) -> Option<(usize, usize)> {
+        (self != Self::NONE).then(|| (self.y.into(), self.x.into()))
+    }
+}
+
+/// The crossings of the vectors that lead to each position of a reference. There can be one for
+/// each of three groups of columns, so that columns do not depend on each other.
+type Crossings = Grid<[Crossing; 3]>;
+
+/// What can be at the other end of the vectors of a reference.
+struct End {
+    /// The reference of the current frame that is the same as this one, if there are tracks.
+    reference: Option<usize>,
+    is_target: bool,
+    /// How many frames are between both ends, if the vectors can be used.
+    span: Option<i32>,
+    /// What to multiply vectors with for the part before the current frame, and for the rest.
+    to_current: i32,
+    from_current: i32,
+}
 
 /// The state of following vectors in a few rows, which vectors never leave.
 struct Tracer {
@@ -300,6 +407,8 @@ struct Tracer {
     /// The size of the squares that vectors must not leave, except to the sides.
     unit_log2: u32,
     field: MotionField,
+    /// The vectors before they are made smooth.
+    known: Grid<Traced>,
     /// For each reference. This is empty if there are no tracks.
     crossings: Vec<Crossings>,
 }
@@ -324,8 +433,8 @@ pub(crate) fn estimate(
     // All of these values are replaced below.
     let old_tracks = old.tracks.into_iter().chain(std::iter::repeat_with(Grid::default));
     let mut field = MotionField {
-        vectors: old.vectors.resized(rows, columns, None),
-        tracks: old_tracks.take(count).map(|old| old.resized(rows, columns, None)).collect(),
+        vectors: old.vectors.resized(rows, columns, Traced::NONE),
+        tracks: old_tracks.take(count).map(|old| old.resized(rows, columns, Track::NONE)).collect(),
         pair,
     };
 
@@ -360,7 +469,6 @@ impl Tracer {
     /// `count` is the number of references with tracks.
     fn new((rows, columns): (usize, usize), (step, unit_log2): (usize, u32), count: usize) -> Self {
         let size = 1 << unit_log2;
-        let empty = || Grid::new(size, columns, None);
         Tracer {
             own_rows: 0..0,
             rows,
@@ -368,24 +476,26 @@ impl Tracer {
             step,
             unit_log2,
             field: MotionField {
-                vectors: Grid::new(size, columns, None),
-                tracks: (0..count).map(|_| Grid::new(size, columns, None)).collect(),
+                vectors: Grid::new(size, columns, Traced::NONE),
+                tracks: (0..count).map(|_| Grid::new(size, columns, Track::NONE)).collect(),
                 pair: None,
             },
-            crossings: (0..count).map(|_| [empty(), empty(), empty()]).collect(),
+            known: Grid::new(size, columns, Traced::NONE),
+            crossings: (0..count).map(|_| Grid::new(size, columns, [Crossing::NONE; 3])).collect(),
         }
     }
 
     /// Forgets everything and goes to other rows.
     fn move_to(&mut self, start: usize) {
-        fn clear<T: Copy>(grid: &mut Grid<Option<T>>, start: usize) {
-            grid.values_mut().for_each(|value| *value = None);
+        fn clear<T: Copy>(grid: &mut Grid<T>, start: usize, nothing: T) {
             grid.move_to(start);
+            grid.tail_mut(start, 0).fill(nothing);
         }
         self.own_rows = start..(start + (1 << self.unit_log2)).min(self.rows);
-        clear(&mut self.field.vectors, start);
-        self.field.tracks.iter_mut().for_each(|tracks| clear(tracks, start));
-        self.crossings.iter_mut().flatten().for_each(|crossings| clear(crossings, start));
+        clear(&mut self.field.vectors, start, Traced::NONE);
+        self.field.tracks.iter_mut().for_each(|tracks| clear(tracks, start, Track::NONE));
+        let crossings = self.crossings.iter_mut();
+        crossings.for_each(|crossings| clear(crossings, start, [Crossing::NONE; 3]));
     }
 
     fn trace(
@@ -422,71 +532,87 @@ impl Tracer {
             let known = |slot: &Slot| slot.order == *order && slot.order != source.order;
             order.and_then(|_| slots.iter().position(known))
         };
-        let ends: Vec<_> = source.frame.references.iter().map(same_reference).collect();
+        let list = usize::from(is_backward);
+        let ends: Vec<_> = source
+            .frame
+            .references
+            .iter()
+            .map(|order| {
+                let span = order.map_or(0, |_| sign * distance(source.order, *order));
+                let is_used = (0..=MAX_DISTANCE).contains(&span);
+                End {
+                    reference: same_reference(order).filter(|_| !self.crossings.is_empty()),
+                    is_target: target.is_some() && target == same_reference(order),
+                    span: is_used.then_some(span),
+                    to_current: if is_used { factor(to_current, span) } else { 0 },
+                    from_current: if is_used { factor(span - to_current, span) } else { 0 },
+                }
+            })
+            .collect();
         for y in self.own_rows.clone().step_by(self.step) {
-            for x in (0..self.columns).step_by(self.step) {
-                let saved = &source.frame.motion[(y, x)];
-                let list = usize::from(is_backward);
-                let Ok(index) = usize::try_from(saved.references[list]) else { continue };
-                let (Some(&end), Some(&order)) =
-                    (ends.get(index), source.frame.references.get(index))
-                else {
-                    continue;
-                };
-                let vector = saved.vectors[list].map(decompress);
-                if let Some(end) = end.filter(|_| !self.crossings.is_empty()) {
-                    self.extend_tracks(reference, (y, x), end, vector);
+            let row = source.frame.motion.row(y, 0..self.columns);
+            for (x, saved) in row.iter().enumerate().step_by(self.step) {
+                // Most of those without a reference have -1.
+                let Some(end) = ends.get(saved.references[list] as usize) else { continue };
+                let [vector_y, vector_x] = saved.vectors[list].map(decompress);
+                let vector = Vector { y: vector_y, x: vector_x };
+                let there = self.place((y, x), vector);
+                if let Some(other) = end.reference {
+                    self.extend_tracks(reference, (y, x), other, vector, there);
                 }
-                let span = order.map_or(0, |_| sign * distance(source.order, order));
-                if !(0..=MAX_DISTANCE).contains(&span) {
-                    continue;
-                }
-                let projected = scale(vector, to_current, span);
+                let Some(span) = end.span else { continue };
+                let projected = scale_saved(vector, end.to_current);
                 let place = self.place((y, x), projected);
-                let Some(place) = place.filter(|&place| self.is_near((y, x), place)) else {
+                let Some(place) = place.filter(|place| self.own_rows.contains(&place.0)) else {
                     continue;
                 };
-                let is_better = match self.field.vectors[place] {
-                    None => true,
-                    Some((_, known)) => target.is_some() && target == end && known != span,
-                };
-                if !is_better {
+                if !self.is_near((y, x), place) {
                     continue;
+                }
+                if let Some((_, known)) = self.field.vectors[place].get() {
+                    if !end.is_target || known == span {
+                        continue;
+                    }
                 }
                 if !self.crossings.is_empty() {
                     let group = self.group(place.1);
-                    let crossing = Some((place.0 as u16, place.1 as u16));
-                    self.crossings[reference][group][(y, x)] = crossing;
-                    self.field.tracks[reference][place] = Some(small(-projected));
-                    if let Some(end) = end {
-                        let rest = scale(vector, span - to_current, span);
-                        self.field.tracks[end][place] = Some(small(rest));
-                        let there = self.place((y, x), vector);
+                    let crossing = Crossing::new(place);
+                    self.crossings[reference][(y, x)][group] = crossing;
+                    self.field.tracks[reference][place] = Track::new(small(-projected));
+                    if let Some(end_reference) = end.reference {
+                        let rest = scale_saved(vector, end.from_current);
+                        self.field.tracks[end_reference][place] = Track::new(small(rest));
                         if let Some(there) = there.filter(|&there| self.is_near(there, place)) {
-                            self.crossings[end][group][there] = crossing;
+                            self.crossings[end_reference][there][group] = crossing;
                         }
                     }
                 }
-                self.field.vectors[place] = Some((vector.map(|value| sign * value), span));
+                self.field.vectors[place] = Traced::new(vector.map(|value| sign * value), span);
             }
         }
     }
 
-    /// Continues known tracks with a vector from one reference to another.
-    fn extend_tracks(&mut self, start: usize, (y, x): (usize, usize), end: usize, vector: Vector) {
-        let there = self.place((y, x), vector);
-        for group in 0..3 {
-            if let Some(place) = self.crossings[start][group][(y, x)] {
+    /// Continues known tracks with a vector from one reference to another. `there` is where it
+    /// ends.
+    #[inline(always)]
+    fn extend_tracks(
+        &mut self,
+        start: usize,
+        here: (usize, usize),
+        end: usize,
+        vector: Vector,
+        there: Option<(usize, usize)>,
+    ) {
+        for (group, crossing) in self.crossings[start][here].into_iter().enumerate() {
+            if let Some(place) = crossing.get() {
                 self.extend_track(group, (start, end), place, vector);
             }
         }
         // Those in other rows are never near.
         let Some(there) = there.filter(|there| self.own_rows.contains(&there.0)) else { return };
-        for group in 0..3 {
-            if let Some(place) = self.crossings[end][group][there] {
-                if self.is_near((y, x), (usize::from(place.0), usize::from(place.1))) {
-                    self.extend_track(group, (end, start), place, -vector);
-                }
+        for (group, crossing) in self.crossings[end][there].into_iter().enumerate() {
+            if let Some(place) = crossing.get().filter(|&place| self.is_near(here, place)) {
+                self.extend_track(group, (end, start), place, -vector);
             }
         }
     }
@@ -495,41 +621,40 @@ impl Tracer {
         &mut self,
         group: usize,
         (from, to): (usize, usize),
-        crossing: (u16, u16),
+        place: (usize, usize),
         vector: Vector,
     ) {
-        let place = (usize::from(crossing.0), usize::from(crossing.1));
         let tracks = &mut self.field.tracks;
-        if tracks[to][place].is_some() {
+        if tracks[to][place] != Track::NONE {
             return;
         }
-        let known = tracks[from][place].unwrap_or_default();
+        let known = tracks[from][place].get().unwrap_or_default();
         let whole = small(known + vector);
-        tracks[to][place] = Some(whole);
+        tracks[to][place] = Track::new(whole);
         let there = self.place(place, whole);
         if let Some(there) = there.filter(|&there| self.is_near(there, place)) {
-            self.crossings[to][group][there] = Some(crossing);
+            self.crossings[to][there][group] = Crossing::new(place);
         }
     }
 
     /// The position that a vector leads to, if it is inside the frame.
+    #[inline(always)]
     fn place(&self, (y, x): (usize, usize), vector: Vector) -> Option<(usize, usize)> {
-        let moved = |start: usize, distance: i32, end: usize| {
-            let position = start as i32 + distance / 64;
-            usize::try_from(position).ok().filter(|&position| position < end)
-        };
-        let (y, x) = (moved(y, vector.y, self.rows)?, moved(x, vector.x, self.columns)?);
+        // Negative positions become huge ones.
+        let moved = |start: usize, distance: i32| start.wrapping_add_signed(distance as isize / 64);
+        let (y, x) = (moved(y, vector.y), moved(x, vector.x));
         let mask = !(self.step - 1);
-        Some((y & mask, x & mask))
+        (y < self.rows && x < self.columns).then_some((y & mask, x & mask))
     }
 
-    /// Whether a position is close enough to another one that comes from the same vectors.
+    /// Whether a position is close enough to another one that comes from the same vectors. That
+    /// one is in the rows that this is about.
+    #[inline(always)]
     fn is_near(&self, (y, x): (usize, usize), base: (usize, usize)) -> bool {
         let size = 1 << self.unit_log2;
         let margin = if self.step > 1 { size } else { size / 2 };
-        let start = |base: usize| base >> self.unit_log2 << self.unit_log2;
-        let (top, left) = (start(base.0), start(base.1));
-        (top..top + size).contains(&y) && (left..left + size + 2 * margin).contains(&(x + margin))
+        let left = base.1 >> self.unit_log2 << self.unit_log2;
+        self.own_rows.contains(&y) && (x + margin).wrapping_sub(left) < size + 2 * margin
     }
 
     fn group(&self, x: usize) -> usize {
@@ -547,19 +672,20 @@ impl Tracer {
             for x in (0..self.columns).step_by(2) {
                 for (down, right) in [(0, 1), (1, 0), (1, 1)] {
                     let track = &self.field.tracks[index];
-                    let Some(first) = track[(y, x)] else { continue };
+                    let Some(first) = track[(y, x)].get() else { continue };
                     if y + down == self.rows || x + right == self.columns {
                         continue;
                     }
                     let mut sum = first;
                     let mut count = 1;
                     for (y, x) in self.positions_around((y, x), (down, right)) {
-                        if let Some(vector) = track[(y, x)] {
+                        if let Some(vector) = track[(y, x)].get() {
                             sum = sum + vector;
                             count += 1;
                         }
                     }
-                    self.field.tracks[index][(y + down, x + right)] = Some(average(sum, count));
+                    self.field.tracks[index][(y + down, x + right)] =
+                        Track::new(average(sum, count));
                 }
             }
         }
@@ -583,78 +709,98 @@ impl Tracer {
 
     /// Changes the vectors so that they go from one reference of a pair to the other one.
     fn prepare_interpolation(&mut self, pair: ReferencePair, fills_holes: bool) {
-        let span = pair.between;
+        let factors: [i32; MAX_DISTANCE as usize + 1] =
+            std::array::from_fn(|from| factor(pair.between, from as i32));
         for y in self.own_rows.clone().step_by(self.step) {
-            for x in (0..self.columns).step_by(self.step) {
-                if let Some((vector, from)) = &mut self.field.vectors[(y, x)] {
-                    *vector = scale_small(*vector, span, *from);
-                    *from = span;
+            let row = self.field.vectors.row_mut(y, 0..self.columns);
+            for traced in row.iter_mut().step_by(self.step) {
+                if let Some((vector, from)) = traced.get() {
+                    let scaled = small(scale_saved(vector, factors[from as usize]));
+                    *traced = Traced::new(scaled, pair.between);
                 }
             }
         }
         if fills_holes {
             self.fill_holes();
-            self.smooth();
+            self.smooth(pair.between);
         }
     }
 
-    /// The positions next to another one, in the same square.
-    fn neighbors(&self, (y, x): (usize, usize)) -> impl Iterator<Item = (usize, usize)> {
-        let step = self.step;
-        let is_inside = |base: usize, other: usize, end| self.is_in_unit(base, other, end);
-        let (rows, columns) = (self.rows, self.columns);
-        let above = y.checked_sub(step).filter(|&other| is_inside(y, other, rows));
-        let left = x.checked_sub(step).filter(|&other| is_inside(x, other, columns));
-        let positions = [
-            above.map(|y| (y, x)),
-            left.map(|x| (y, x)),
-            is_inside(y, y + step, rows).then_some((y + step, x)),
-            is_inside(x, x + step, columns).then_some((y, x + step)),
-        ];
-        positions.into_iter().flatten()
-    }
-
-    /// All positions, square by square.
-    fn positions(&self) -> impl Iterator<Item = (usize, usize)> {
-        let (columns, step) = (self.columns, self.step);
-        let size = 1 << self.unit_log2;
-        let own_rows = self.own_rows.clone();
-        (0..columns).step_by(size).flat_map(move |left| {
-            own_rows.clone().step_by(step).flat_map(move |y| {
-                (left..(left + size).min(columns)).step_by(step).map(move |x| (y, x))
-            })
-        })
+    /// Tells for a row or column, and the number of them in the frame, whether there are others in
+    /// the same square: before and after it.
+    fn neighbors(&self) -> impl Fn(usize, usize) -> (bool, bool) {
+        let (step, size) = (self.step, 1 << self.unit_log2);
+        move |place, end| {
+            let inside = place & (size - 1);
+            (inside != 0, inside + step < size && place + step < end)
+        }
     }
 
     fn fill_holes(&mut self) {
-        for place in self.positions() {
-            if let Some(vector) = self.field.vectors[place] {
-                for other in self.neighbors(place) {
-                    self.field.vectors[other].get_or_insert(vector);
+        let (step, columns) = (self.step, self.columns);
+        let has_neighbors = self.neighbors();
+        for y in self.own_rows.clone().step_by(step) {
+            let (has_above, has_below) = has_neighbors(y, self.rows);
+            for x in (0..columns).step_by(step) {
+                let traced = self.field.vectors[(y, x)];
+                if traced == Traced::NONE {
+                    continue;
                 }
+                let (has_left, has_right) = has_neighbors(x, columns);
+                let mut fill = |is_there: bool, y: usize, x: usize| {
+                    if is_there && self.field.vectors[(y, x)] == Traced::NONE {
+                        self.field.vectors[(y, x)] = traced;
+                    }
+                };
+                fill(has_above, y.wrapping_sub(step), x);
+                fill(has_left, y, x.wrapping_sub(step));
+                fill(has_below, y + step, x);
+                fill(has_right, y, x + step);
             }
         }
     }
 
-    fn smooth(&mut self) {
+    /// Replaces each vector with the mean of those next to it and itself. All of them have the same
+    /// span.
+    fn smooth(&mut self, span: i32) {
         /// 2^16 divided by the number of vectors.
-        const FACTORS: [i64; 6] = [0, 65536, 32768, 21845, 16384, 13107];
-        let known = self.field.vectors.clone();
-        for place in self.positions() {
-            let mut sum = Vector::default();
-            let mut span = 0;
-            let mut count = 0;
-            for other in self.neighbors(place).chain([place]) {
-                if let Some((vector, from)) = known[other] {
-                    sum = sum + vector;
-                    (span, count) = (from, count + 1);
-                }
+        const FACTORS: [i32; 6] = [0, 65536, 32768, 21845, 16384, 13107];
+        let (step, columns) = (self.step, self.columns);
+        let has_neighbors = self.neighbors();
+        std::mem::swap(&mut self.field.vectors, &mut self.known);
+        self.field.vectors.move_to(self.own_rows.start);
+        for y in self.own_rows.clone().step_by(step) {
+            let (has_above, has_below) = has_neighbors(y, self.rows);
+            let row = |is_there: bool, y: usize| {
+                let y = if is_there { y } else { self.own_rows.start };
+                self.known.row(y, 0..columns)
+            };
+            let above = row(has_above, y.wrapping_sub(step));
+            let here = row(true, y);
+            let below = row(has_below, y + step);
+            let output = self.field.vectors.row_mut(y, 0..columns);
+            for x in (0..columns).step_by(step) {
+                let (has_left, has_right) = has_neighbors(x, columns);
+                let (mut y, mut x_sum, mut count) = (0, 0, 0);
+                let mut add = |is_there: bool, traced: Traced| {
+                    if is_there && traced != Traced::NONE {
+                        y += i32::from(traced.vector.y);
+                        x_sum += i32::from(traced.vector.x);
+                        count += 1;
+                    }
+                };
+                add(has_above, above[x]);
+                add(has_left, here[x.saturating_sub(step)]);
+                add(true, here[x]);
+                add(has_right, here[(x + step).min(columns - 1)]);
+                add(has_below, below[x]);
+                output[x] = if count > 0 {
+                    let average = |sum: i32| round_off(sum * FACTORS[count], 16);
+                    Traced::new(Vector { y: average(y), x: average(x_sum) }, span)
+                } else {
+                    Traced::NONE
+                };
             }
-            let average = sum.map(|value| {
-                let product = i64::from(value) * FACTORS[count];
-                (product.signum() * ((product.abs() + (1 << 15)) >> 16)) as i32
-            });
-            self.field.vectors[place] = (count > 0).then_some((average, span));
         }
     }
 
@@ -664,19 +810,19 @@ impl Tracer {
             for x in (0..self.columns).step_by(2) {
                 for (down, right) in [(0, 1), (1, 0), (1, 1)] {
                     let vectors = &self.field.vectors;
-                    let Some((mut sum, span)) = vectors[(y, x)] else { continue };
+                    let Some((mut sum, span)) = vectors[(y, x)].get() else { continue };
                     if y + down == self.rows || x + right == self.columns {
                         continue;
                     }
                     let mut count = 1;
                     for place in self.positions_around((y, x), (down, right)) {
-                        if let Some((vector, from)) = vectors[place] {
-                            let vector = scale_small(vector, span, from);
+                        if let Some((vector, from)) = vectors[place].get() {
+                            let vector = small(scale_saved(vector, factor(span, from)));
                             sum = sum + vector;
                             count += 1;
                         }
                     }
-                    let filled = Some((average(sum, count), span));
+                    let filled = Traced::new(average(sum, count), span);
                     self.field.vectors[(y + down, x + right)] = filled;
                 }
             }

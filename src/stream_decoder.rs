@@ -404,8 +404,7 @@ impl Current {
         let Some(update) = update.filter(|update| update.is_empty) else { return };
         let reference = &self.references[update.reference].frame;
         self.decoded.planes.clone_from(&reference.picture.planes);
-        let motion =
-            SavedVectors { references: [update.reference as i8; 2], vectors: Default::default() };
+        let motion = SavedVectors::new([update.reference as i8; 2], Default::default());
         let size = &self.header.size;
         self.decoded.motion.fill(0..size.rows / 2, 0..size.columns / 2, motion);
     }
