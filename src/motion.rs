@@ -22,7 +22,9 @@ pub(crate) struct SavedVectors {
 impl SavedVectors {
     /// The vectors must not be larger than [`MAX_SAVED`].
     pub fn new(references: [i8; 2], vectors: [Vector; 2]) -> Self {
-        let vectors = vectors.map(|vector| [compress(vector.y), compress(vector.x)]);
+        let [first, second] = vectors;
+        let vectors =
+            [[compress(first.y), compress(first.x)], [compress(second.y), compress(second.x)]];
         SavedVectors { references, vectors }
     }
 }

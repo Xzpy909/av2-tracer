@@ -651,7 +651,8 @@ impl<'a, S: Coder> Tile<'a, S> {
         let counts = (part.height / height, part.width / width);
         loop {
             let is_same = |first, other| {
-                let [first, other] = [first, other].map(|place| self.refined_at(plan, at(place)));
+                let first = self.refined_at(plan, at(first));
+                let other = self.refined_at(plan, at(other));
                 first.precise == other.precise && first.is_unchanged() && other.is_unchanged()
             };
             let Some((rows, columns)) = next_region(done, counts, is_same) else { break };
@@ -716,14 +717,15 @@ impl<'a, S: Coder> Tile<'a, S> {
 
     /// The parts of both references that are near a block.
     fn areas(&self, plan: &Plan, part: Part, vectors: [Vector; 2]) -> [Area; 2] {
-        [0, 1].map(|list| {
+        let area = |list: usize| {
             let Ok(number) = usize::try_from(plan.references[list]) else {
                 return Area { columns: (0, 0), rows: (0, 0) };
             };
             let area = self.source(number, part.plane).area;
             let start = self.start(number, part, vectors[list], false);
             area.around(start, self.scales[number].step(), (part.width, part.height))
-        })
+        };
+        [area(0), area(1)]
     }
 
     fn source(&self, number: usize, plane: usize) -> Source<'a> {
@@ -1414,7 +1416,7 @@ impl<'a, S: Coder> Tile<'a, S> {
         if !plan.has_luma_flow {
             return vectors;
         }
-        [0, 1].map(|list| {
+        let changed = |list: usize| {
             let change = if is_small {
                 let squares = [(0, 0), (0, 1), (1, 0), (1, 1)];
                 let changes = squares.map(|(i, j)| self.refined[i][j].changes[list]);
@@ -1424,6 +1426,7 @@ impl<'a, S: Coder> Tile<'a, S> {
                 refined.changes[list].map(|value| round(value, 1))
             };
             vectors[list] + change
-        })
+        };
+        [changed(0), changed(1)]
     }
 }

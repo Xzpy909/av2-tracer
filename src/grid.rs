@@ -127,8 +127,25 @@ impl<T: Copy> Grid<T> {
     }
 
     pub fn fill(&mut self, rows: Range<usize>, columns: Range<usize>, value: T) {
+        // Most areas are small, and a loop with a fixed length is much faster for them.
+        match columns.len() {
+            1 => self.fill_columns::<1>(rows, columns.start, value),
+            2 => self.fill_columns::<2>(rows, columns.start, value),
+            4 => self.fill_columns::<4>(rows, columns.start, value),
+            8 => self.fill_columns::<8>(rows, columns.start, value),
+            _ => {
+                for row in rows {
+                    self.row_mut(row, columns.clone()).fill(value);
+                }
+            }
+        }
+    }
+
+    /// Fills `N` columns.
+    #[inline(always)]
+    fn fill_columns<const N: usize>(&mut self, rows: Range<usize>, column: usize, value: T) {
         for row in rows {
-            self.row_mut(row, columns.clone()).fill(value);
+            self.row_mut(row, column..column + N).copy_from_slice(&[value; N]);
         }
     }
 }
