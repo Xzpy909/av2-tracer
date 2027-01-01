@@ -12,7 +12,7 @@ use super::estimate::{cost_of_coefficients, cost_of_visible, LOG_FACTOR};
 use super::inter::MovedBlock;
 use super::lossless::Squares;
 use super::transforms::{choose_type, Types};
-use super::{chroma, copies, lossless, palettes, Search};
+use super::{chroma, copies, estimate, lossless, palettes, Search};
 use crate::block::{BlockSize, Partition, TxSize, TxType};
 use crate::encode::copies::Offset;
 use crate::encode::plan::Modes;
@@ -834,7 +834,8 @@ fn lowest<const N: usize>(costs: &[f32; N]) -> usize {
     best
 }
 
-/// The differences between samples and their prediction.
+/// The differences between samples and their prediction, which has rows of 64. The place is a column
+/// and a row.
 pub fn subtract(
     source: &Grid<u16>,
     (x, y): (usize, usize),
@@ -842,14 +843,9 @@ pub fn subtract(
     size: TxSize,
     output: &mut [f32],
 ) {
-    let width = size.width();
-    let rows = output.chunks_exact_mut(width).zip(prediction.chunks(64));
-    for (i, (output, prediction)) in rows.enumerate().take(size.height()) {
-        let source = source.row(y + i, x..x + width);
-        for ((output, &source), &predicted) in output.iter_mut().zip(source).zip(prediction) {
-            *output = f32::from(source as i16 - predicted as i16);
-        }
-    }
+    let (width, height) = (size.width(), size.height());
+    let source = (source.tail(y, x), source.stride());
+    estimate::subtract(source, (prediction, 64), width, &mut output[..width * height]);
 }
 
 /// Makes a plane similar to what decoders get, by transforming and rounding squares of 8x8 samples.

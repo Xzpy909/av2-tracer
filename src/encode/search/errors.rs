@@ -6,7 +6,7 @@
 //! because errors in letters are easy to see next to smooth areas.
 
 use super::copies::{planes_of, squared_error};
-use super::estimate::energy;
+use super::estimate::add_energies;
 use super::Search;
 use crate::block::BlockSize;
 use crate::encode::headers::SUPERBLOCK;
@@ -62,12 +62,7 @@ impl Parts {
         let mut sum = 0.0;
         for (row, lines) in self.rows.clone().zip(differences.chunks_exact(self.height * stride)) {
             let mut errors = [0.0; MOST_PARTS];
-            for line in lines.chunks_exact(stride) {
-                match self.width {
-                    WEIGHT_SIZE => add_energy::<WEIGHT_SIZE>(&mut errors, line),
-                    _ => add_energy::<{ WEIGHT_SIZE / 2 }>(&mut errors, line),
-                }
-            }
+            add_energies(lines, stride, self.width, &mut errors);
             sum += self.weigh(weights, row, errors);
         }
         sum
@@ -101,14 +96,7 @@ impl Parts {
     }
 }
 
-/// Adds the squares of a row of differences, for each part with a width of `N`.
-#[inline(always)]
-fn add_energy<const N: usize>(errors: &mut [f32; MOST_PARTS], line: &[f32]) {
-    for (error, part) in errors.iter_mut().zip(line.chunks_exact(N)) {
-        *error += energy(part);
-    }
-}
-
+/// Adds the squares of the differences in a row, for each part with a width of `N`.
 #[inline(always)]
 fn add_errors<const N: usize>(errors: &mut [u32; MOST_PARTS], source: &[u16], decoded: &[u16]) {
     let parts = source.chunks_exact(N).zip(decoded.chunks_exact(N));

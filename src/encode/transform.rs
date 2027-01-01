@@ -1,60 +1,21 @@
 //! Turns differences between samples into coefficients.
 
 use crate::block::{TxSize, TxType};
+use crate::simd::{dispatch, FloatSimd, Floats, Quads, Simd};
 use crate::transform::Line;
-use std::ops::{Add, Mul, Sub};
 use std::sync::LazyLock;
 
 /// The most samples that a transform works with. Those of 64 samples in a direction only have
 /// coefficients for the averages of two samples each.
 pub(super) const MAX_AREA: usize = 32 * 32;
 
-/// Four values that are computed together. Compilers turn this into vector instructions.
-#[derive(Clone, Copy)]
-#[repr(align(16))]
-struct Lanes([f32; 4]);
-
-impl Lanes {
-    const ZERO: Lanes = Lanes([0.0; 4]);
-}
-
-impl Add for Lanes {
-    type Output = Lanes;
-
-    #[inline(always)]
-    fn add(self, other: Lanes) -> Lanes {
-        let (a, b) = (self.0, other.0);
-        Lanes([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]])
-    }
-}
-
-impl Sub for Lanes {
-    type Output = Lanes;
-
-    #[inline(always)]
-    fn sub(self, other: Lanes) -> Lanes {
-        let (a, b) = (self.0, other.0);
-        Lanes([a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]])
-    }
-}
-
-impl Mul for Lanes {
-    type Output = Lanes;
-
-    #[inline(always)]
-    fn mul(self, other: Lanes) -> Lanes {
-        let (a, b) = (self.0, other.0);
-        Lanes([a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]])
-    }
-}
-
 /// A square matrix with one row for each coefficient.
-type Matrix<const N: usize> = [[Lanes; N]; N];
+type Matrix<const N: usize> = [[f32; N]; N];
 
 /// Takes over the rows of a matrix. They do not change the size of a signal.
 fn scaled<const N: usize>(length: usize, factor: impl Fn(usize, usize) -> i8) -> Matrix<N> {
     let scale = 1.0 / (64.0 * (length as f32).sqrt());
-    std::array::from_fn(|i| std::array::from_fn(|j| Lanes([f32::from(factor(i, j)) * scale; 4])))
+    std::array::from_fn(|i| std::array::from_fn(|j| f32::from(factor(i, j)) * scale))
 }
 
 /// The factors of a cosine transform.
@@ -63,7 +24,7 @@ fn scaled<const N: usize>(length: usize, factor: impl Fn(usize, usize) -> i8) ->
 /// only need the sums of samples at the same distance from both ends, and the other half their
 /// differences. This works again for the sums, down to four of them.
 struct Cosine {
-    four: [Lanes; 3],
+    four: [f32; 3],
     eight: Matrix<4>,
     sixteen: Matrix<8>,
     thirty_two: Matrix<16>,
@@ -121,25 +82,34 @@ static FACTORS: LazyLock<Factors> = LazyLock::new(|| {
 /// Each output is a sum of all rows, with the factors in a row of the matrix. The outputs start at
 /// `first` and have the distance `step`.
 #[inline(always)]
-fn multiply<const N: usize>(
+fn multiply<V: Floats, const N: usize>(
     matrix: &Matrix<N>,
-    rows: &[Lanes; N],
-    output: &mut [Lanes],
+    rows: &[V; N],
+    output: &mut [V],
     (first, step): (usize, usize),
 ) {
-    for (factors, output) in matrix.iter().zip(output.iter_mut().skip(first).step_by(step)) {
-        let mut sum = Lanes::ZERO;
-        for i in 0..N {
-            sum = sum + rows[i] * factors[i];
+    // Four outputs at once, so that the processor does not have to wait for each sum.
+    for (i, factors) in matrix.chunks_exact(4).enumerate() {
+        let factors: &[[f32; N]; 4] = factors.try_into().expect("there are four rows");
+        let mut sums = [rows[0]; 4];
+        for k in 0..4 {
+            sums[k] = rows[0].times(factors[k][0]);
         }
-        *output = sum;
+        for j in 1..N {
+            for k in 0..4 {
+                sums[k] = sums[k] + rows[j].times(factors[k][j]);
+            }
+        }
+        for k in 0..4 {
+            output[first + (4 * i + k) * step] = sums[k];
+        }
     }
 }
 
 /// The sums and differences of samples at the same distance from both ends.
 #[inline(always)]
-fn fold<const N: usize, const HALF: usize>(rows: &[Lanes; N]) -> ([Lanes; HALF], [Lanes; HALF]) {
-    let (mut sums, mut differences) = ([Lanes::ZERO; HALF], [Lanes::ZERO; HALF]);
+fn fold<V: Floats, const N: usize, const HALF: usize>(rows: &[V; N]) -> ([V; HALF], [V; HALF]) {
+    let (mut sums, mut differences) = ([rows[0]; HALF], [rows[0]; HALF]);
     for i in 0..HALF {
         sums[i] = rows[i] + rows[N - 1 - i];
         differences[i] = rows[i] - rows[N - 1 - i];
@@ -148,102 +118,101 @@ fn fold<const N: usize, const HALF: usize>(rows: &[Lanes; N]) -> ([Lanes; HALF],
 }
 
 #[inline(always)]
-fn cosine_4(cosine: &Cosine, rows: &[Lanes; 4], output: &mut [Lanes], step: usize) {
+fn cosine_4<V: Floats>(cosine: &Cosine, rows: &[V; 4], output: &mut [V], step: usize) {
     let [first, second, third] = cosine.four;
-    let ([a, b], [c, d]) = fold::<4, 2>(rows);
-    output[0] = (a + b) * first;
-    output[step] = c * second + d * third;
-    output[2 * step] = (a - b) * first;
-    output[3 * step] = c * third - d * second;
+    let ([a, b], [c, d]) = fold::<V, 4, 2>(rows);
+    output[0] = (a + b).times(first);
+    output[step] = c.times(second) + d.times(third);
+    output[2 * step] = (a - b).times(first);
+    output[3 * step] = c.times(third) - d.times(second);
 }
 
 #[inline(always)]
-fn cosine_8(cosine: &Cosine, rows: &[Lanes; 8], output: &mut [Lanes], step: usize) {
-    let (sums, differences) = fold::<8, 4>(rows);
+fn cosine_8<V: Floats>(cosine: &Cosine, rows: &[V; 8], output: &mut [V], step: usize) {
+    let (sums, differences) = fold::<V, 8, 4>(rows);
     cosine_4(cosine, &sums, output, 2 * step);
     multiply(&cosine.eight, &differences, output, (step, 2 * step));
 }
 
 /// Turns the coefficients of `cosine_8` back into samples.
 #[inline(always)]
-fn inverse_cosine_8(cosine: &Cosine, rows: &[Lanes; 8]) -> [Lanes; 8] {
+fn inverse_cosine_8<V: Floats>(cosine: &Cosine, rows: &[V; 8]) -> [V; 8] {
     let [first, second, third] = cosine.four;
-    let (a, b) = ((rows[0] + rows[4]) * first, (rows[0] - rows[4]) * first);
-    let (c, d) = (rows[2] * second + rows[6] * third, rows[2] * third - rows[6] * second);
+    let (a, b) = ((rows[0] + rows[4]).times(first), (rows[0] - rows[4]).times(first));
+    let c = rows[2].times(second) + rows[6].times(third);
+    let d = rows[2].times(third) - rows[6].times(second);
     let sums = [a + c, b + d, b - d, a - c];
-    let mut differences = [Lanes::ZERO; 4];
-    for (factors, row) in cosine.eight.iter().zip(rows.iter().skip(1).step_by(2)) {
-        for i in 0..4 {
-            differences[i] = differences[i] + *row * factors[i];
-        }
-    }
-    let mut output = [Lanes::ZERO; 8];
+    let mut output = *rows;
     for i in 0..4 {
-        output[i] = sums[i] + differences[i];
-        output[7 - i] = sums[i] - differences[i];
+        let mut difference = rows[1].times(cosine.eight[0][i]);
+        for j in 1..4 {
+            difference = difference + rows[2 * j + 1].times(cosine.eight[j][i]);
+        }
+        output[i] = sums[i] + difference;
+        output[7 - i] = sums[i] - difference;
     }
     output
 }
 
 #[inline(always)]
-fn cosine_16(cosine: &Cosine, rows: &[Lanes; 16], output: &mut [Lanes], step: usize) {
-    let (sums, differences) = fold::<16, 8>(rows);
+fn cosine_16<V: Floats>(cosine: &Cosine, rows: &[V; 16], output: &mut [V], step: usize) {
+    let (sums, differences) = fold::<V, 16, 8>(rows);
     cosine_8(cosine, &sums, output, 2 * step);
     multiply(&cosine.sixteen, &differences, output, (step, 2 * step));
 }
 
-/// A transform of columns with `N` samples, four columns at a time. These functions are not
-/// inlined because compilers only find good instructions for them alone.
+/// A transform of columns, as many at a time as a vector has numbers.
 trait Columns: Sized {
     fn cosine(&self, output: &mut Self);
     fn sine(&self, is_flipped: bool, output: &mut Self);
 }
 
-impl Columns for [Lanes; 4] {
-    #[inline(never)]
+impl<V: Floats> Columns for [V; 4] {
+    #[inline(always)]
     fn cosine(&self, output: &mut Self) {
         cosine_4(&FACTORS.cosine[0], self, output, 1);
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn sine(&self, is_flipped: bool, output: &mut Self) {
         multiply(&FACTORS.sine_4[usize::from(is_flipped)], self, output, (0, 1));
     }
 }
 
-impl Columns for [Lanes; 8] {
-    #[inline(never)]
+impl<V: Floats> Columns for [V; 8] {
+    #[inline(always)]
     fn cosine(&self, output: &mut Self) {
         cosine_8(&FACTORS.cosine[1], self, output, 1);
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn sine(&self, is_flipped: bool, output: &mut Self) {
         multiply(&FACTORS.sine_8[usize::from(is_flipped)], self, output, (0, 1));
     }
 }
 
-impl Columns for [Lanes; 16] {
-    #[inline(never)]
+impl<V: Floats> Columns for [V; 16] {
+    #[inline(always)]
     fn cosine(&self, output: &mut Self) {
         cosine_16(&FACTORS.cosine[2], self, output, 1);
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn sine(&self, is_flipped: bool, output: &mut Self) {
         multiply(&FACTORS.sine_16[usize::from(is_flipped)], self, output, (0, 1));
     }
 }
 
-impl Columns for [Lanes; 32] {
-    #[inline(never)]
+impl<V: Floats> Columns for [V; 32] {
+    #[inline(always)]
     fn cosine(&self, output: &mut Self) {
         let cosine = &FACTORS.cosine[3];
-        let (sums, differences) = fold::<32, 16>(self);
+        let (sums, differences) = fold::<V, 32, 16>(self);
         cosine_16(cosine, &sums, output, 2);
         multiply(&cosine.thirty_two, &differences, output, (1, 2));
     }
 
+    #[inline(always)]
     fn sine(&self, _: bool, output: &mut Self) {
         // There are no sine transforms of this length.
         *output = *self;
@@ -251,26 +220,35 @@ impl Columns for [Lanes; 32] {
 }
 
 /// Transforms the columns, and then swaps rows and columns. The input has rows of `width`, and the
-/// output has rows of `N`.
-fn transform_columns<const N: usize>(line: Line, width: usize, input: &[f32], output: &mut [f32])
-where
-    [Lanes; N]: Columns,
+/// output has rows of `N`. Both are at least as long as a vector.
+#[inline(always)]
+fn transform_columns<S: FloatSimd, const N: usize>(
+    simd: S,
+    line: Line,
+    width: usize,
+    input: &[f32],
+    output: &mut [f32],
+) where
+    [S::Floats; N]: Columns,
 {
-    let (mut columns, mut result) = ([Lanes::ZERO; N], [Lanes::ZERO; N]);
-    for (x, output) in output.chunks_exact_mut(4 * N).enumerate().take(width / 4) {
-        for (column, row) in columns.iter_mut().zip(input.chunks_exact(width)) {
-            column.0.copy_from_slice(&row[4 * x..4 * x + 4]);
+    let count = S::Floats::COUNT;
+    let (input, output) = (&input[..N * width], &mut output[..N * width]);
+    for x in (0..width).step_by(count) {
+        let mut columns = [simd.floats(0.0); N];
+        for (y, column) in columns.iter_mut().enumerate() {
+            *column = simd.load_floats(&input[y * width + x..]);
         }
+        let mut result = columns;
         match line {
             Line::Dct => columns.cosine(&mut result),
             Line::Adst => columns.sine(false, &mut result),
             Line::Flip => columns.sine(true, &mut result),
-            _ => result = columns,
+            _ => {}
         }
-        for (y, rows) in result.chunks_exact(4).enumerate() {
-            for i in 0..4 {
-                let row = [rows[0].0[i], rows[1].0[i], rows[2].0[i], rows[3].0[i]];
-                output[i * N + 4 * y..][..4].copy_from_slice(&row);
+        for (y, rows) in result.chunks_exact_mut(count).enumerate() {
+            S::Floats::transpose(rows);
+            for (i, row) in rows.iter().enumerate() {
+                row.store(&mut output[(x + i) * N + y * count..]);
             }
         }
     }
@@ -297,36 +275,52 @@ pub(super) fn transform(
 ) {
     let coded = size.coded();
     let (width, height) = (coded.width(), coded.height());
-    let area = width * height;
-    let middle = &mut buffers.0[..area];
-    let transform_columns = |length: usize| match length {
-        4 => transform_columns::<4>,
-        8 => transform_columns::<8>,
-        16 => transform_columns::<16>,
-        _ => transform_columns::<32>,
-    };
     let (columns, rows) = kind.lines();
-    transform_columns(height)(columns, width, &differences[..area], middle);
-    transform_columns(width)(rows, height, middle, &mut output[..area]);
+    transform_lines(columns, (width, height), differences, &mut buffers.0);
+    transform_lines(rows, (height, width), &buffers.0, output);
 }
 
-/// Turns the coefficients of a cosine transform of 8x8 samples back into samples.
-pub(super) fn invert_square(values: &mut [f32; 64]) {
+dispatch! {
+    /// Transforms the columns, and then swaps rows and columns. The size has a width and a height.
+    fn transform_lines(line: Line, size: (usize, usize), input: &[f32], output: &mut [f32])
+        = transform_lines_with;
+    /// Turns the coefficients of a cosine transform of 8x8 samples back into samples.
+    pub(super) fn invert_square(values: &mut [f32; 64]) = invert_square_with;
+}
+
+#[inline(always)]
+fn transform_lines_with<S: Simd>(
+    simd: S,
+    line: Line,
+    (width, height): (usize, usize),
+    input: &[f32],
+    output: &mut [f32],
+) {
+    match (height, width) {
+        (4, _) => transform_columns::<_, 4>(Quads, line, width, input, output),
+        (8, 4) => transform_columns::<_, 8>(Quads, line, width, input, output),
+        (8, _) => transform_columns::<_, 8>(simd, line, width, input, output),
+        (16, 4) => transform_columns::<_, 16>(Quads, line, width, input, output),
+        (16, _) => transform_columns::<_, 16>(simd, line, width, input, output),
+        (_, 4) => transform_columns::<_, 32>(Quads, line, width, input, output),
+        _ => transform_columns::<_, 32>(simd, line, width, input, output),
+    }
+}
+
+#[inline(always)]
+fn invert_square_with<S: Simd>(simd: S, values: &mut [f32; 64]) {
     let cosine = &FACTORS.cosine[1];
+    let count = S::Floats::COUNT;
     for _ in 0..2 {
         // The first time gives the columns, and the second time the rows.
-        let input = *values;
-        for (x, output) in values.chunks_exact_mut(32).enumerate() {
-            let mut rows = [Lanes::ZERO; 8];
-            for (row, input) in rows.iter_mut().zip(input.chunks_exact(8)) {
-                row.0.copy_from_slice(&input[4 * x..4 * x + 4]);
-            }
-            let result = inverse_cosine_8(cosine, &rows);
-            for (i, output) in output.chunks_exact_mut(8).enumerate() {
-                for (output, row) in output.iter_mut().zip(&result) {
-                    *output = row.0[i];
-                }
-            }
+        let mut rows = [simd.floats(0.0); 8];
+        for (row, values) in rows.iter_mut().zip(values.chunks_exact(count)) {
+            *row = simd.load_floats(values);
+        }
+        let mut result = inverse_cosine_8(cosine, &rows);
+        S::Floats::transpose(&mut result);
+        for (row, values) in result.iter().zip(values.chunks_exact_mut(count)) {
+            row.store(values);
         }
     }
 }

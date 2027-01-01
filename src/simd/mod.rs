@@ -12,8 +12,8 @@ mod portable;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
-pub(crate) use portable::Portable;
-use std::ops::{Add, BitAnd, Sub};
+pub(crate) use portable::{Portable, Quads};
+use std::ops::{Add, BitAnd, Mul, Sub};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::Avx2;
 
@@ -24,9 +24,10 @@ pub(crate) const LANES: usize = 16;
 ///
 /// Functions that load or store something need slices that are long enough, and leave the rest
 /// alone.
-pub(crate) trait Simd: Copy {
+pub(crate) trait Simd: FloatSimd {
     type Shorts: Shorts<Ints = Self::Ints>;
     type Ints: Ints<Shorts = Self::Shorts>;
+    type Bytes: Bytes<Ints = Self::Ints>;
 
     /// Repeats two numbers in turns.
     fn pairs(self, first: i16, second: i16) -> Self::Shorts;
@@ -40,6 +41,22 @@ pub(crate) trait Simd: Copy {
     fn load<T: Short>(self, values: &[T]) -> Self::Shorts;
     /// Loads 8 numbers from each of two places.
     fn load_two<T: Short>(self, first: &[T], second: &[T]) -> Self::Shorts;
+    /// Loads 32 numbers in rows of `WIDTH`, which is 8, 16 or 32. The rows have the distance
+    /// `stride`.
+    fn load_rows<const WIDTH: usize>(self, values: &[u8], stride: usize) -> Self::Bytes;
+    /// Turns whole numbers into others: the first 8, and then the rest.
+    fn to_floats(self, values: Self::Shorts) -> [Self::Floats; 2];
+    /// The bits that numbers have in memory.
+    fn bits_of(self, values: Self::Floats) -> Self::Ints;
+}
+
+/// Makes vectors of numbers with a fraction.
+pub(crate) trait FloatSimd: Copy {
+    type Floats: Floats;
+
+    /// Repeats a number.
+    fn floats(self, value: f32) -> Self::Floats;
+    fn load_floats(self, values: &[f32]) -> Self::Floats;
 }
 
 /// Whole numbers with 16 bits. If a result is too large, its upper bits are lost.
@@ -86,6 +103,7 @@ pub(crate) trait Shorts:
 pub(crate) trait Ints: Copy + Add<Output = Self> + Sub<Output = Self> {
     type Shorts;
 
+    fn store(self, output: &mut [i32]);
     fn shift_left(self, bits: u32) -> Self;
     fn shift_right(self, bits: u32) -> Self;
     /// Multiplies the numbers of both vectors. The upper bits of the products are lost.
@@ -97,6 +115,33 @@ pub(crate) trait Ints: Copy + Add<Output = Self> + Sub<Output = Self> {
     /// Turns the results for both vectors of [`Shorts::interleave`] into one vector with the usual
     /// order. Numbers that need more than 16 bits become the closest one that does not.
     fn pack(self, other: Self) -> Self::Shorts;
+}
+
+/// Whole numbers from 0 to 255, twice as many as [`Shorts`].
+pub(crate) trait Bytes: Copy {
+    type Ints;
+
+    /// The averages of both vectors, rounded up.
+    fn average(self, other: Self) -> Self;
+    /// Adds up the absolute differences of 8 neighbors each. Every second result is zero.
+    fn differences(self, other: Self) -> Self::Ints;
+}
+
+/// Numbers with a fraction. All processors round results in the same way.
+pub(crate) trait Floats:
+    Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self>
+{
+    /// How many there are.
+    const COUNT: usize;
+
+    fn store(self, output: &mut [f32]);
+    /// Multiplies all numbers with another one.
+    fn times(self, factor: f32) -> Self;
+    /// Takes the second number if the first one is not lower.
+    fn min(self, other: Self) -> Self;
+    fn sum(self) -> f32;
+    /// Swaps rows and columns. There are as many vectors as numbers in each of them.
+    fn transpose(rows: &mut [Self]);
 }
 
 /// Numbers in memory with 16 bits.
@@ -217,10 +262,44 @@ mod tests {
         add(first.abs().shift_right(9).pack(second.shift_left(3).with_sign_of(first)));
         add(first.multiply(second).shift_right(12).pack(first));
         add(simd.shorts((first.sum() >> 8) as i16));
+
+        // Numbers with a fraction
+        let [first, second] = simd.to_floats(a);
+        let [third, fourth] = simd.to_floats(b).map(|vector| vector.times(0.3));
+        let mut rows = [first, second, third, fourth, first + third, first - fourth, first, third];
+        rows[6] = (second * third).min(simd.floats(1000.0));
+        rows[7] = simd.floats(first.sum());
+        S::Floats::transpose(&mut rows);
+        let mut output = [0.0; 8];
+        for row in rows {
+            row.store(&mut output);
+            let bits = simd.bits_of(simd.load_floats(&output));
+            add(bits.pack(bits.shift_right(16)));
+            add(bits.shift_left(16).shift_right(16).pack(bits));
+        }
+    }
+
+    /// The same for functions that work with bytes.
+    #[inline(always)]
+    fn use_bytes<S: Simd>(simd: S, a: &[u8], b: &[u8], results: &mut Vec<i32>) {
+        let rows = |values: &[u8]| {
+            [
+                simd.load_rows::<8>(values, 9),
+                simd.load_rows::<16>(values, 20),
+                simd.load_rows::<32>(values, 0),
+            ]
+        };
+        let ([a, b, c], [d, e, f]) = (rows(a), rows(b));
+        for (one, other) in [(a, d), (b, e), (c, f), (a.average(d), b), (c.average(a), f)] {
+            let mut output = [0; 8];
+            one.differences(other).store(&mut output);
+            results.extend(output);
+        }
     }
 
     dispatch! {
         fn with_best(a: &[i16], b: &[i16], results: &mut Vec<i16>) = use_everything;
+        fn bytes_with_best(a: &[u8], b: &[u8], results: &mut Vec<i32>) = use_bytes;
     }
 
     #[test]
@@ -237,6 +316,16 @@ mod tests {
             with_best(&a, &b, &mut best);
             use_everything(Portable, &a, &b, &mut portable);
             assert_eq!(best, portable);
+
+            let bytes = |factor: i32| -> [u8; 36] {
+                std::array::from_fn(|i| ((i as i32 + 1) * factor >> 3) as u8)
+            };
+            let (a, b) = (bytes(factors.0), bytes(factors.1));
+            let (mut best, mut portable) = (Vec::new(), Vec::new());
+            bytes_with_best(&a, &b, &mut best);
+            use_bytes(Portable, &a, &b, &mut portable);
+            assert_eq!(best, portable);
+            assert!(best.iter().any(|&sum| sum > 0));
         }
     }
 }

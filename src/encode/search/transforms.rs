@@ -2,7 +2,7 @@
 
 use super::estimate::{cost_of_coefficients, cost_of_visible, energy, visible_energy};
 use super::levels::Task;
-use super::{lossless, samples, secondary, Search};
+use super::{estimate, lossless, samples, secondary, Search};
 use crate::block::{Mode, TxClass, TxSize, TxType};
 use crate::encode::symbol::bits_of;
 use crate::encode::transform::{transform, transform_lossless};
@@ -15,16 +15,11 @@ use crate::transform::{secondary_limit, Secondary};
 /// Puts the differences between the source and the prediction in a plane into `whole`.
 fn subtract(tile: &mut Tile<Search>, plane: usize, place: (usize, usize), size: TxSize) {
     let search = &mut tile.symbols;
-    let columns = 4 * place.0..4 * place.0 + size.width();
-    let rows = search.whole.chunks_exact_mut(size.width()).take(size.height());
-    for (y, row) in rows.enumerate() {
-        let y = 4 * place.1 + y;
-        let source = search.source[plane].row(y, columns.clone());
-        let predicted = tile.output.planes[plane].row(y, columns.clone());
-        for ((difference, &source), &predicted) in row.iter_mut().zip(source).zip(predicted) {
-            *difference = f32::from(source as i16 - predicted as i16);
-        }
-    }
+    let (x, y) = (4 * place.0, 4 * place.1);
+    let (width, height) = (size.width(), size.height());
+    let [source, predicted] = [&search.source[plane], &tile.output.planes[plane]]
+        .map(|grid| (grid.tail(y, x), grid.stride()));
+    estimate::subtract(source, predicted, width, &mut search.whole[..width * height]);
 }
 
 /// The bits for whether there are coefficients, first for no and then for yes.
