@@ -233,9 +233,9 @@ impl<'a, S: Simd> Block<'a, S> {
             return;
         }
         let mut prices = [u16::MAX; 8];
-        for i in 0..COUNT {
+        for (i, price) in prices.iter_mut().enumerate().take(COUNT) {
             // Without a clear difference, things do not move.
-            prices[i] = (y.abs() + (x + i as i32).abs()).min(16) as u16;
+            *price = (y.abs() + (x + i as i32).abs()).min(16) as u16;
         }
         let others = self.reference.tail(row, column);
         let (cost, i) = simd.find_closest(self.samples, others, self.reference.stride, &prices);

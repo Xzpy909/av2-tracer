@@ -152,9 +152,9 @@ impl Simd for Portable {
             }
         }
         let mut best = (sums[0], 0);
-        for i in 1..8 {
-            if sums[i] < best.0 {
-                best = (sums[i], i);
+        for (i, &sum) in sums.iter().enumerate().skip(1) {
+            if sum < best.0 {
+                best = (sum, i);
             }
         }
         best

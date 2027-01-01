@@ -649,13 +649,13 @@ fn add_cells<const W: usize>(
                 squares[x] += difference * difference;
             }
         }
-        for j in 0..columns {
-            let mut square = 0;
-            for x in CELL * j..CELL * (j + 1) {
-                square += squares[x];
+        for (j, error) in errors.iter_mut().enumerate().take(columns) {
+            let mut sum = 0;
+            for &square in &squares[CELL * j..CELL * (j + 1)] {
+                sum += square;
             }
-            errors[j] = luma.scale / (CELL * CELL) as f32 * square as f32;
-            total += errors[j];
+            *error = luma.scale / (CELL * CELL) as f32 * sum as f32;
+            total += *error;
         }
     }
     if !is_color {
@@ -670,17 +670,15 @@ fn add_cells<const W: usize>(
     }
     for (i, errors) in errors.iter().enumerate().take(rows) {
         let mut factors = [0.0; W];
-        for j in 0..columns {
-            let mut error = errors[j];
+        for (j, &error) in errors.iter().enumerate().take(columns) {
+            let mut error = error;
             if is_color {
                 // Color follows luma.
                 let luma = luma.cells[i * CELLS / rows][j * CELLS / columns];
                 error = 25.0 / 29.0 * error + 4.0 / 29.0 * luma;
             }
             let weight = luma.factor * weight(error, luma.average);
-            for x in CELL * j..CELL * (j + 1) {
-                factors[x] = weight;
-            }
+            factors[CELL * j..CELL * (j + 1)].fill(weight);
         }
         for y in CELL * i..CELL * (i + 1) {
             let found = row_of::<_, W>(found, y);
