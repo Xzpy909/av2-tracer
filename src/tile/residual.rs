@@ -601,6 +601,10 @@ impl<S: Coder> Tile<'_, S> {
         for i in 0..size.height() {
             let row = output.row_mut(4 * y + i, 4 * x..4 * x + size.width());
             let differences = &residual[i / repeat_y * stride..][..stride];
+            if repeat_x == 1 {
+                transform::add_differences(differences, max, row);
+                continue;
+            }
             for (samples, &difference) in row.chunks_exact_mut(repeat_x).zip(differences) {
                 for sample in samples {
                     *sample = (i32::from(*sample) + difference).clamp(0, max) as u16;

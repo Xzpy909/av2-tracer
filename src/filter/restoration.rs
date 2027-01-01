@@ -37,11 +37,13 @@ pub(crate) struct Restorer<'a> {
 }
 
 /// The samples of a stripe in all planes.
+#[derive(Default)]
 pub(crate) struct Source {
     pub luma: Stripe,
-    pub chroma: Vec<Stripe>,
+    /// There are none if they are not needed.
+    pub chroma: [Stripe; 2],
     /// Luma samples at the places of those in the chroma planes.
-    pub luma_for_chroma: Option<Stripe>,
+    pub luma_for_chroma: Stripe,
 }
 
 /// The rows of all stripes in a region.
@@ -100,13 +102,14 @@ pub(crate) fn guided_unit_of(part: &Area, tile: &Area, unit_size: usize) -> (usi
 pub(crate) fn filter(context: &Context, deblocked: &[Grid<u16>], planes: &mut [Grid<u16>]) {
     let restorer = Restorer::new(context);
     let mut planes: Vec<_> = planes.iter_mut().map(Grid::band).collect();
+    let mut source = Source::default();
     for rows in context.all_stripes() {
-        restorer.filter(deblocked, &mut planes, &rows);
+        restorer.filter(deblocked, &mut planes, &rows, &mut source);
     }
 }
 
 impl Source {
-    /// Takes the samples of a stripe with these rows.
+    /// Takes the samples of a stripe with these rows. This uses the memory of an old one.
     pub fn new(
         context: &Context,
         deblocked: &[Grid<u16>],
@@ -114,18 +117,20 @@ impl Source {
         region: &Area,
         rows: &Range<usize>,
         has_chroma: bool,
+        old: Source,
     ) -> Self {
-        let luma = Stripe::new(&deblocked[0], &planes[0], region, rows.clone());
-        let mut source = Source { luma, chroma: Vec::new(), luma_for_chroma: None };
+        let luma = Stripe::new(&deblocked[0], &planes[0], region, rows.clone(), old.luma);
         if !has_chroma {
-            return source;
+            return Source { luma, ..old };
         }
         let shifts = context.shifts(1);
         let region = region.shifted(shifts);
         let rows = rows.start >> shifts.1..rows.end >> shifts.1;
-        for (deblocked, current) in deblocked.iter().zip(planes).skip(1) {
-            source.chroma.push(Stripe::new(deblocked, current, &region, rows.clone()));
-        }
+        let [first, second] = old.chroma;
+        let stripe = |plane: usize, old| {
+            Stripe::new(&deblocked[plane], &planes[plane], &region, rows.clone(), old)
+        };
+        let chroma = [stripe(1, first), stripe(2, second)];
         // The same choice as when chroma is predicted from luma.
         let places = match context.sequence.intra.luma_filter {
             _ if shifts != (1, 1) => [(0, 0); 4],
@@ -135,8 +140,8 @@ impl Source {
         };
         let height = 4 * context.header.size.rows;
         let area = Area { x: region.x, y: rows };
-        source.luma_for_chroma = Some(source.luma.subsampled(&area, shifts, places, height));
-        source
+        let luma_for_chroma = luma.subsampled(&area, shifts, places, height, old.luma_for_chroma);
+        Source { luma, chroma, luma_for_chroma }
     }
 }
 
@@ -169,18 +174,26 @@ impl<'a> Restorer<'a> {
     }
 
     /// Filters the stripes with these rows. `deblocked` has the samples before all other filters.
-    pub fn filter(&self, deblocked: &[Grid<u16>], planes: &mut [Band<u16>], rows: &Range<usize>) {
+    /// The memory of `source` is used, and what is in it does not matter.
+    pub fn filter(
+        &self,
+        deblocked: &[Grid<u16>],
+        planes: &mut [Band<u16>],
+        rows: &Range<usize>,
+        source: &mut Source,
+    ) {
         let context = self.context;
         let has_chroma = self.planes[1..].iter().any(Option::is_some);
         let is_inside = |region: &&Area| region.y.contains(&rows.start);
         for region in context.regions.iter().filter(is_inside) {
             // The planes change while the stripe is filtered, so it needs its own samples.
-            let source = Source::new(context, deblocked, planes, region, rows, has_chroma);
+            let old = std::mem::take(source);
+            *source = Source::new(context, deblocked, planes, region, rows, has_chroma, old);
             for (tile, part) in parts_of_stripe(&self.tiles, region, rows) {
                 let tile = &self.tiles[tile];
                 let place = (main_row(&part).min(tile.y.end - 1) / 4, part.x.start / 4);
                 if context.decoded.is_active(context.header, place) {
-                    self.filter_part(&source, planes, tile, &part);
+                    self.filter_part(source, planes, tile, &part);
                 }
             }
         }
@@ -196,7 +209,7 @@ impl<'a> Restorer<'a> {
             } else if let UnitFilter::Wiener(filter) = unit {
                 let own = Kernel::new(&filter, true);
                 let kernel = filters.frame.as_ref().map_or(&own, |(kernels, _)| &kernels[0]);
-                let luma = source.luma_for_chroma.as_ref();
+                let luma = Some(&source.luma_for_chroma);
                 for block in self.blocks(plane, part) {
                     let block = block.shifted(self.context.shifts(plane));
                     kernel.filter(&source.chroma[plane - 1], luma, output, &block, self.max);

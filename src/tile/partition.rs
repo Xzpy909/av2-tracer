@@ -347,7 +347,10 @@ impl<S: Coder> Tile<'_, S> {
 
     /// Which partitions a part can have, by their numbers.
     pub fn allowed_partitions(&self, part: &Part, tree: Tree) -> [bool; 10] {
-        let mut allowed = Partition::ALL.map(|partition| self.is_allowed(part, tree, partition));
+        let mut allowed = [false; 10];
+        for (is_allowed, partition) in allowed.iter_mut().zip(Partition::ALL) {
+            *is_allowed = self.is_allowed(part, tree, partition);
+        }
         if !allowed.contains(&true) {
             allowed[Partition::None as usize] = true;
         }

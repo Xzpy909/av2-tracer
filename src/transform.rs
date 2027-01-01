@@ -1,6 +1,7 @@
 //! Turns coefficients into the difference between the samples and their prediction.
 
 use crate::block::{Mode, TxSize, TxType};
+use crate::simd::{dispatch, Simd};
 use crate::tables::quantizer::MATRICES;
 use crate::tables::transforms::*;
 
@@ -339,10 +340,38 @@ fn shifts(size: TxSize) -> (u32, u32) {
     }
 }
 
-/// Turns coefficients into differences between samples, in rows of `size.coded().width()`.
-/// Larger transforms repeat each value. `has_motion_sines` is for the blocks that use the special
-/// sine transforms of inter frames.
-pub(crate) fn invert(
+dispatch! {
+    /// Turns coefficients into differences between samples, in rows of `size.coded().width()`.
+    /// Larger transforms repeat each value. `has_motion_sines` is for the blocks that use the
+    /// special sine transforms of inter frames.
+    pub(crate) fn invert(
+        size: TxSize,
+        kind: TxType,
+        has_motion_sines: bool,
+        lossless: bool,
+        bit_depth: u8,
+        values: &[i32],
+        output: &mut [i32],
+    ) = invert_with;
+
+    /// Adds differences to a row of samples.
+    pub(crate) fn add_differences(differences: &[i32], max: i32, samples: &mut [u16])
+        = add_differences_with;
+}
+
+#[inline(always)]
+fn add_differences_with<S: Simd>(_: S, differences: &[i32], max: i32, samples: &mut [u16]) {
+    for (sample, &difference) in samples.iter_mut().zip(differences) {
+        *sample = (i32::from(*sample) + difference).clamp(0, max) as u16;
+    }
+}
+
+/// This is for the compiler, which makes good vectors from such simple loops if it may use all
+/// instructions.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn invert_with<S: Simd>(
+    _: S,
     size: TxSize,
     kind: TxType,
     has_motion_sines: bool,
@@ -365,68 +394,92 @@ pub(crate) fn invert(
         return;
     }
 
+    match width {
+        4 => invert_rows::<4>(size, kind, has_motion_sines, bit_depth, values, output),
+        8 => invert_rows::<8>(size, kind, has_motion_sines, bit_depth, values, output),
+        16 => invert_rows::<16>(size, kind, has_motion_sines, bit_depth, values, output),
+        _ => invert_rows::<32>(size, kind, has_motion_sines, bit_depth, values, output),
+    }
+}
+
+/// Does this for rows of `N` coefficients.
+#[inline(always)]
+fn invert_rows<const N: usize>(
+    size: TxSize,
+    kind: TxType,
+    has_motion_sines: bool,
+    bit_depth: u8,
+    values: &[i32],
+    output: &mut [i32],
+) {
+    let height = size.coded().height();
     let (mut column_line, mut row_line) = kind.lines();
     if has_motion_sines {
-        (column_line, row_line) = (column_line.for_motion(height), row_line.for_motion(width));
+        (column_line, row_line) = (column_line.for_motion(height), row_line.for_motion(N));
     }
     let (row_shift, column_shift) = shifts(size);
     let is_uneven = (size.width_log2() + size.height_log2()) % 2 == 1;
     let bits = coefficient_bits(bit_depth);
-    let matrix = row_line.matrix(width);
+    let matrix = row_line.matrix(N);
+    let mut rows = [[0; N]; 32];
     let mut used_rows = 0;
-    for (i, (row, output)) in
-        values.chunks_exact(width).zip(output.chunks_exact_mut(width)).enumerate().take(height)
-    {
-        output.fill(0);
-        if row.iter().all(|&value| value == 0) {
+    for (i, (row, sums)) in values.chunks_exact(N).zip(&mut rows[..height]).enumerate() {
+        let mut all = 0;
+        for &value in row {
+            all |= value;
+        }
+        if all == 0 {
             continue;
         }
         used_rows = i + 1;
-        let prepare = |value: i32| if is_uneven { round_shift(value * 181, 8) } else { value };
-        if row_line == Line::Identity {
-            let factor = Line::identity_scale(coded.width_log2());
-            output.iter_mut().zip(row).for_each(|(sum, &value)| *sum = prepare(value) * factor);
-        } else {
-            for (&value, factors) in row.iter().zip(matrix.chunks_exact(width)) {
-                if value != 0 {
-                    let value = prepare(value);
-                    add_scaled(output, factors, value);
+        for (&value, factors) in row.iter().zip(matrix.chunks_exact(N)) {
+            if value == 0 {
+                continue;
+            }
+            let value = if is_uneven { round_shift(value * 181, 8) } else { value };
+            if row_line != Line::Identity {
+                let factors: &[i8; N] = factors.try_into().expect("this is the length");
+                for x in 0..N {
+                    sums[x] += value * i32::from(factors[x]);
                 }
             }
         }
-        for value in output {
+        if row_line == Line::Identity {
+            let factor = Line::identity_scale(N.ilog2() as usize);
+            for x in 0..N {
+                let value = row[x];
+                let value = if is_uneven { round_shift(value * 181, 8) } else { value };
+                sums[x] = value * factor;
+            }
+        }
+        for value in sums {
             *value = clamp_bits(round_shift(*value, row_shift), bits);
         }
     }
 
     let bits = u32::from(bit_depth);
-    if column_line == Line::Identity {
-        let factor = Line::identity_scale(coded.height_log2());
-        for value in &mut output[..used_rows * width] {
-            *value = clamp_bits(round_shift(*value * factor, column_shift), bits);
-        }
-        return;
-    }
-    // All columns go at once, one row after the other.
-    let mut rows = [0; 32 * 32];
-    let rows = &mut rows[..area];
-    rows.copy_from_slice(output);
     let matrix = column_line.matrix(height);
-    for (i, output) in output.chunks_exact_mut(width).enumerate() {
-        output.fill(0);
-        for (j, row) in rows[..used_rows * width].chunks_exact(width).enumerate() {
-            let factor = i32::from(matrix[j * height + i]);
-            output.iter_mut().zip(row).for_each(|(sum, &value)| *sum += value * factor);
+    let identity = Line::identity_scale(height.ilog2() as usize);
+    for (i, output) in output.chunks_exact_mut(N).enumerate() {
+        let output: &mut [i32; N] = output.try_into().expect("this is the length");
+        // All columns go at once.
+        let mut sums = [0; N];
+        if column_line == Line::Identity {
+            for x in 0..N {
+                sums[x] = rows[i][x] * identity;
+            }
+        } else {
+            for (row, factors) in rows[..used_rows].iter().zip(matrix.chunks_exact(height)) {
+                let factor = i32::from(factors[i]);
+                for x in 0..N {
+                    sums[x] += row[x] * factor;
+                }
+            }
         }
-        for value in output {
-            *value = clamp_bits(round_shift(*value, column_shift), bits);
+        for x in 0..N {
+            output[x] = clamp_bits(round_shift(sums[x], column_shift), bits);
         }
     }
-}
-
-#[inline(always)]
-fn add_scaled(sums: &mut [i32], factors: &[i8], value: i32) {
-    sums.iter_mut().zip(factors).for_each(|(sum, &factor)| *sum += value * i32::from(factor));
 }
 
 /// Undoes the Walsh-Hadamard transform, which loses nothing.

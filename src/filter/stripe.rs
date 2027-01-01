@@ -10,25 +10,33 @@ use crate::grid::{Grid, HasRows};
 pub(crate) const BORDER: usize = 8;
 
 /// A stripe and the samples around it.
+#[derive(Clone, Debug)]
 pub(crate) struct Stripe {
     samples: Grid<u16>,
     /// The place of the stripe in the plane.
     pub area: Area,
 }
 
+impl Default for Stripe {
+    fn default() -> Self {
+        Stripe { samples: Grid::default(), area: Area { x: 0..0, y: 0..0 } }
+    }
+}
+
 impl Stripe {
     /// Behind the edges of `region` its last samples repeat, and so does the second row above and
-    /// below the stripe.
+    /// below the stripe. This uses the memory of an old stripe.
     pub fn new(
         deblocked: &Grid<u16>,
         current: &impl HasRows<u16>,
         region: &Area,
         rows: std::ops::Range<usize>,
+        old: Stripe,
     ) -> Self {
         let width = region.x.len();
         // Each part of 64 columns is complete, so that filters can work with rows of a fixed size.
         let stride = width.next_multiple_of(64) + 2 * BORDER;
-        let mut samples = Grid::new(rows.len() + 2 * BORDER, stride, 0);
+        let mut samples = old.samples.resized(rows.len() + 2 * BORDER, stride, 0);
         for i in 0..rows.len() + 2 * BORDER {
             let y = (rows.start + i).saturating_sub(BORDER).clamp(region.y.start, region.y.end - 1);
             let source = if rows.contains(&y) {
@@ -53,11 +61,12 @@ impl Stripe {
         (shift_x, shift_y): (usize, usize),
         places: [(usize, usize); 4],
         frame_height: usize,
+        old: Stripe,
     ) -> Stripe {
         // Chroma filters do not look further than this.
         const REACH: usize = 2;
         let (width, height) = (area.x.len(), area.y.len());
-        let mut samples = Grid::new(height + 2 * BORDER, width + 2 * BORDER, 0);
+        let mut samples = old.samples.resized(height + 2 * BORDER, width + 2 * BORDER, 0);
         // Where a luma sample is in `self.samples`.
         let last_x = self.area.x.len() - 1 - shift_x;
         let columns: Vec<usize> = (0..width + 2 * REACH)
@@ -104,12 +113,12 @@ mod tests {
         let mut current = deblocked.clone();
         current.fill(0..200, 0..4, 1000);
         let region = Area { x: 0..4, y: 0..200 };
-        let stripe = Stripe::new(&deblocked, &current, &region, 56..120);
+        let stripe = Stripe::new(&deblocked, &current, &region, 56..120, Stripe::default());
         let at = |y, down| stripe.row((0, y), (down, -8), 20)[19];
         assert_eq!([-6, -2, -1, 0].map(|down| at(56, down)), [54, 54, 55, 1000]);
         assert_eq!([0, 1, 2, 6].map(|down| at(119, down)), [1000, 120, 121, 121]);
         // The last stripe
-        let stripe = Stripe::new(&deblocked, &current, &region, 184..200);
+        let stripe = Stripe::new(&deblocked, &current, &region, 184..200, stripe);
         assert_eq!(stripe.row((0, 199), (6, 0), 1), [1000]);
     }
 }

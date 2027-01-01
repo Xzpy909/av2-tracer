@@ -486,7 +486,7 @@ impl<S: Coder> Tile<'_, S> {
         let size = &self.header.size;
         let place = ((row / 2).min(size.rows / 2 - 1), (column / 2).min(size.columns / 2 - 1));
         let field = &self.motion_field.vectors;
-        match field[place] {
+        match field[place].get() {
             Some((vector, _)) => pair.distances.map(|distance| {
                 (scale(vector, distance, pair.between) + motion.vectors[0]).limited()
             }),
@@ -698,7 +698,7 @@ impl<S: Coder> Search<'_, S> {
     /// frames.
     fn track(&self, number: i8) -> Option<Vector> {
         let track = self.tile.motion_field.tracks.get(usize::try_from(number).ok()?)?;
-        track[(self.block.row / 2, self.block.column / 2)]
+        track[(self.block.row / 2, self.block.column / 2)].get()
     }
 
     /// Derives a vector from the one to another reference.
@@ -796,10 +796,10 @@ impl<S: Coder> Search<'_, S> {
             return;
         }
         let place = (row / 2, column / 2);
-        let Some((vector, span)) = tile.motion_field.vectors[place] else { return };
+        let Some((vector, span)) = tile.motion_field.vectors[place].get() else { return };
         let to = |number: i8| {
             let tracks = tile.motion_field.tracks.get(number as usize);
-            let track = tracks.and_then(|track| track[place]);
+            let track = tracks.and_then(|track| track[place].get());
             track.unwrap_or_else(|| scale(vector, self.distance_to(number), span))
         };
         let candidate = if self.is_pair {

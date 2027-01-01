@@ -3,6 +3,7 @@
 use super::motion::Layer;
 use super::STRIDE;
 use crate::block::Vector;
+use crate::simd::{dispatch, Ints, Shorts, Simd};
 use crate::warp;
 
 /// Differences are only compared inside squares of this size.
@@ -17,11 +18,16 @@ const MAX_BITS: u32 = 26;
 /// How much the vectors to the two references should change, in sixteenths of a sample.
 pub(crate) type Changes = [Vector; 2];
 
+/// Numbers for each sample of a square.
+type Square = [[i16; SQUARE]; SQUARE];
+
 /// How the predictions of a square of up to 16x16 samples differ.
 pub(crate) struct Gradients {
-    differences: [[i32; SQUARE]; SQUARE],
-    horizontal: [[i32; SQUARE]; SQUARE],
-    vertical: [[i32; SQUARE]; SQUARE],
+    /// The differences between the samples, and how much both predictions change to the right and
+    /// down. In narrow squares, the columns after the last one can have anything.
+    differences: Square,
+    horizontal: Square,
+    vertical: Square,
     distances: [i32; 2],
 }
 
@@ -32,77 +38,162 @@ fn reduce([first, second]: [i32; 2]) -> [i32; 2] {
     [sign(first) * is_farther(first, second), sign(second) * is_farther(second, first)]
 }
 
-/// The difference between the values on both sides of a value.
-fn slope(values: [i32; SQUARE], length: usize) -> [i32; SQUARE] {
-    let mut slopes = [0; SQUARE];
-    let last = length - 1;
-    for (i, slope) in slopes[..length].iter_mut().enumerate() {
-        let at = |i: usize| values[i.min(last)];
-        let near = at(i + 1) - at(i.saturating_sub(1));
-        let far = at(i + 2) - at(i.saturating_sub(2));
-        let sum = 42 * near - 5 * far;
-        let sum = if i == 0 || i == last { 2 * sum } else { sum };
-        *slope = warp::round(i64::from(sum), 7) as i32;
+/// The sums of products of two numbers for some samples: those of `u` and `v` with each other, and
+/// with the differences `w`.
+struct Sums {
+    uu: i32,
+    uv: i32,
+    vv: i32,
+    uw: i32,
+    vw: i32,
+}
+
+dispatch! {
+    fn find_gradients(
+        layers: [&[i16]; 2],
+        size: (usize, usize),
+        bit_depth: u8,
+        gradients: &mut Gradients,
+    ) = find_gradients_with;
+
+    /// Sums for a square of 8x8 samples in the gradients.
+    fn sum_products(gradients: &Gradients, place: (usize, usize)) -> Sums = sum_products_with;
+}
+
+/// Divides by a power of two, and rounds to the nearest number.
+#[inline(always)]
+fn round<S: Simd>(simd: S, values: S::Shorts, bits: u32) -> S::Shorts {
+    (values.abs() + simd.shorts(1 << bits >> 1)).shift_right(bits).with_sign_of(values)
+}
+
+/// The slope at some values, given the differences between those next to them on both sides, and
+/// between those after that.
+#[inline(always)]
+fn slope<S: Simd>(simd: S, near: S::Shorts, far: S::Shorts, factor: S::Shorts) -> S::Shorts {
+    let weights = simd.pairs(42, -5);
+    let [low, high] = near.multiply(factor).interleave(far.multiply(factor));
+    let (low, high) = (low.multiply_pairs(weights), high.multiply_pairs(weights));
+    let half = simd.ints(1 << 6);
+    let low = (low.abs() + half).shift_right(7).with_sign_of(low);
+    let high = (high.abs() + half).shift_right(7).with_sign_of(high);
+    low.pack(high)
+}
+
+#[inline(always)]
+fn find_gradients_with<S: Simd>(
+    simd: S,
+    [first, second]: [&[i16]; 2],
+    (width, height): (usize, usize),
+    bit_depth: u8,
+    gradients: &mut Gradients,
+) {
+    /// Places before a row, for the two values that repeat.
+    const BEFORE: usize = 2;
+    let (zero, max) = (simd.shorts(0), simd.shorts((1 << bit_depth) - 1));
+    let bits = u32::from(bit_depth) - 8;
+    let distances = gradients.distances.map(|distance| distance as i16);
+    let distances = [simd.shorts(distances[0]), simd.shorts(distances[1])];
+    // At the ends there is a neighbor on one side only, so the slope is twice as steep.
+    let mut factors = [1i16; SQUARE];
+    factors[0] = 2;
+    factors[width - 1] = 2;
+    let factors = simd.load(&factors);
+    let mut scaled = [zero; SQUARE];
+    for y in 0..height {
+        let (a, b) = (&first[y * STRIDE..], &second[y * STRIDE..]);
+        // There are only 8 samples in the last row of narrow squares.
+        let (a, b) = match width {
+            8 => (simd.load_two(a, a), simd.load_two(b, b)),
+            _ => (simd.load(a), simd.load(b)),
+        };
+        let (a, b) = (a.clamp(zero, max), b.clamp(zero, max));
+        round(simd, a - b, bits).store(&mut gradients.differences[y]);
+        scaled[y] = round(simd, a.multiply(distances[0]) - b.multiply(distances[1]), bits);
+        let mut row = [0i16; SQUARE + 2 * BEFORE];
+        scaled[y].store(&mut row[BEFORE..]);
+        let start = row[BEFORE];
+        row[..BEFORE].fill(start);
+        let last = BEFORE + width;
+        let end = row[last - 1];
+        row[last..last + BEFORE].fill(end);
+        let near = simd.load(&row[BEFORE + 1..]) - simd.load(&row[BEFORE - 1..]);
+        let far = simd.load(&row[BEFORE + 2..]) - simd.load(&row[BEFORE - 2..]);
+        slope(simd, near, far, factors).store(&mut gradients.horizontal[y]);
     }
-    slopes
+    let last = height - 1;
+    for y in 0..height {
+        let near = scaled[(y + 1).min(last)] - scaled[y.saturating_sub(1)];
+        let far = scaled[(y + 2).min(last)] - scaled[y.saturating_sub(2)];
+        let factor = simd.shorts(if y == 0 || y == last { 2 } else { 1 });
+        slope(simd, near, far, factor).store(&mut gradients.vertical[y]);
+    }
+}
+
+#[inline(always)]
+fn sum_products_with<S: Simd>(simd: S, gradients: &Gradients, (x, y): (usize, usize)) -> Sums {
+    let mut sums = [simd.ints(0); 5];
+    for y in (y..y + 8).step_by(2) {
+        let rows = [&gradients.horizontal, &gradients.vertical, &gradients.differences];
+        let mut values = [simd.shorts(0); 3];
+        for (values, rows) in values.iter_mut().zip(rows) {
+            *values = simd.load_two(&rows[y][x..], &rows[y + 1][x..]);
+        }
+        let [u, v, w] = values;
+        sums[0] = sums[0] + u.multiply_pairs(u);
+        sums[1] = sums[1] + u.multiply_pairs(v);
+        sums[2] = sums[2] + v.multiply_pairs(v);
+        sums[3] = sums[3] + u.multiply_pairs(w);
+        sums[4] = sums[4] + v.multiply_pairs(w);
+    }
+    let [uu, uv, vv, uw, vw] = sums;
+    Sums { uu: uu.sum(), uv: uv.sum(), vv: vv.sum(), uw: uw.sum(), vw: vw.sum() }
 }
 
 impl Gradients {
-    /// Compares two predictions. `first` is the place of the square in them, and `distances` say
+    /// Compares two predictions. `first` are the places of the square in them, and `distances` say
     /// how many frames the current one is after each reference.
     pub fn new(
         layers: &[Layer; 2],
-        first: usize,
-        (width, height): (usize, usize),
+        first: [usize; 2],
+        size: (usize, usize),
         distances: [i32; 2],
         bit_depth: u8,
     ) -> Self {
-        let distances = reduce(distances);
-        let max = (1 << bit_depth) - 1;
-        let shift = u32::from(bit_depth) - 8;
-        let round = |value: i32| warp::round(i64::from(value), shift) as i32;
         let mut gradients = Gradients {
             differences: [[0; SQUARE]; SQUARE],
             horizontal: [[0; SQUARE]; SQUARE],
             vertical: [[0; SQUARE]; SQUARE],
-            distances,
+            distances: reduce(distances),
         };
-        let mut scaled = [[0; SQUARE]; SQUARE];
-        for i in 0..height {
-            for j in 0..width {
-                let [a, b] =
-                    layers.each_ref().map(|l| i32::from(l[first + i * STRIDE + j]).clamp(0, max));
-                scaled[i][j] = round(distances[0] * a - distances[1] * b);
-                gradients.differences[i][j] = round(a - b);
-            }
-        }
-        for i in 0..height {
-            gradients.horizontal[i] = slope(scaled[i], width);
-        }
-        for j in 0..width {
-            let slopes = slope(scaled.map(|row| row[j]), height);
-            for i in 0..height {
-                gradients.vertical[i][j] = slopes[i];
-            }
-        }
+        let layers = [&layers[0][first[0]..], &layers[1][first[1]..]];
+        find_gradients(layers, size, bit_depth, &mut gradients);
         gradients
     }
 
-    /// The best changes of the vectors for a small square, if there are some.
-    pub fn changes(&self, (x, y): (usize, usize), length: usize) -> Option<Changes> {
-        let (mut uu, mut uv, mut vv, mut uw, mut vw) = (0i64, 0i64, 0i64, 0i64, 0i64);
+    fn sums(&self, (x, y): (usize, usize), length: usize) -> Sums {
+        if length == 8 {
+            return sum_products(self, (x, y));
+        }
+        let mut sums = Sums { uu: 0, uv: 0, vv: 0, uw: 0, vw: 0 };
         for i in y..y + length {
             for j in x..x + length {
-                let u = i64::from(self.horizontal[i][j]);
-                let v = i64::from(self.vertical[i][j]);
-                let w = i64::from(self.differences[i][j]);
-                uu += u * u;
-                uv += u * v;
-                vv += v * v;
-                uw += u * w;
-                vw += v * w;
+                let u = i32::from(self.horizontal[i][j]);
+                let v = i32::from(self.vertical[i][j]);
+                let w = i32::from(self.differences[i][j]);
+                sums.uu += u * u;
+                sums.uv += u * v;
+                sums.vv += v * v;
+                sums.uw += u * w;
+                sums.vw += v * w;
             }
         }
+        sums
+    }
+
+    /// The best changes of the vectors for a small square, if there are some.
+    pub fn changes(&self, place: (usize, usize), length: usize) -> Option<Changes> {
+        let Sums { uu, uv, vv, uw, vw } = self.sums(place, length);
+        let [mut uu, uv, mut vv, uw, vw] = [uu, uv, vv, uw, vw].map(i64::from);
         uu += (length * length) as i64;
         vv += (length * length) as i64;
         let bits = |value: i64| 64 - value.abs().max(1).leading_zeros();
@@ -164,7 +255,7 @@ mod tests {
             layers[0][i / 8 * STRIDE + i % 8] = 8 * (i % 8) as i16;
             layers[1][i / 8 * STRIDE + i % 8] = 8 * (i % 8) as i16 + 8;
         }
-        let gradients = Gradients::new(&layers, 0, (8, 8), [1, -1], 8);
+        let gradients = Gradients::new(&layers, [0; 2], (8, 8), [1, -1], 8);
         let [first, second] = gradients.changes((0, 0), 8).unwrap();
         assert_eq!((first.y, second.y), (0, 0));
         assert_eq!(first.x, -second.x);

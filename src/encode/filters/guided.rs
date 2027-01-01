@@ -120,7 +120,7 @@ impl FilterSearch<'_> {
         let (unit_size, _) =
             GuidedFilter::units(self.sequence, header.superblock_size, &header.tiles);
         let results = self.for_each_stripe(context, |region, rows| {
-            let source = Stripe::new(deblocked, luma, region, rows.clone());
+            let source = Stripe::new(deblocked, luma, region, rows.clone(), Stripe::default());
             let parts = parts_of_stripe(&tiles, region, rows);
             let results = parts.map(|(tile, part)| {
                 work(&source, guided_unit_of(&part, &tiles[tile], unit_size), &part)

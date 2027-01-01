@@ -88,6 +88,7 @@ impl Area {
 pub(crate) struct Source<'a> {
     pub plane: &'a Grid<u16>,
     pub area: Area,
+    pub bit_depth: u8,
 }
 
 impl Source<'_> {
@@ -111,6 +112,26 @@ impl Source<'_> {
             }
             samples[inside..].fill(line[last as usize]);
         }
+    }
+}
+
+impl<'a> Source<'a> {
+    /// The samples from a place on, row after row, if a block there needs nothing but its own
+    /// samples. At least 16 follow after the start of each row.
+    pub fn block(&self, start: (i32, i32), size: (usize, usize)) -> Option<&'a [u16]> {
+        const FRACTION: i32 = 15 << 6;
+        if (start.0 | start.1) & FRACTION != 0 {
+            return None;
+        }
+        let (column, row) = (start.0 >> PLACE_BITS, start.1 >> PLACE_BITS);
+        let Area { columns, rows } = self.area;
+        let is_inside = column >= columns.0
+            && column + size.0 as i32 <= columns.1 + 1
+            && row >= rows.0
+            && row + size.1 as i32 <= rows.1 + 1
+            && self.plane.stride() >= LANES
+            && row as usize + size.1 < self.plane.rows();
+        is_inside.then(|| self.plane.tail(row as usize, column as usize))
     }
 }
 
@@ -195,6 +216,12 @@ impl Rounding {
         Rounding { shift, add: (1 << (shift - 1)) - offset }
     }
 
+    /// One step that does the same as this one and then another one.
+    #[inline(always)]
+    fn before(self, next: Self) -> Self {
+        Rounding { shift: self.shift + next.shift, add: self.add + (next.add << self.shift) }
+    }
+
     #[inline(always)]
     fn round(self, sum: i32) -> i16 {
         ((sum + self.add) >> self.shift) as i16
@@ -224,25 +251,35 @@ impl Factors {
         Factors { all, first: first.min(8 - 2 * pairs), pairs }
     }
 
-    /// The places of the first factors of all pairs.
+    /// The factors of `N` pairs.
     #[inline(always)]
-    fn places(self) -> impl Iterator<Item = usize> {
-        // Compilers do not know that these are at most 6.
-        (0..self.pairs).map(move |i| (self.first + 2 * i).min(6))
+    fn used<const N: usize>(self) -> [[i16; 2]; N] {
+        let mut used = [[0; 2]; N];
+        for (i, pair) in used.iter_mut().enumerate() {
+            // Compilers do not know that these are at most 6.
+            let place = (self.first + 2 * i).min(6);
+            *pair = [self.all[place], self.all[place + 1]];
+        }
+        used
     }
 }
 
 /// Samples around a block, with those next to each other in memory for each row.
 struct Lines<'a> {
     samples: &'a [u16],
+    /// Where the samples start that are three rows above the block and three columns before it. For
+    /// blocks at the edges, that can be before the first sample, and then it is a huge number.
+    start: usize,
     stride: usize,
+    /// Whether samples have 8 bits.
+    has_bytes: bool,
 }
 
 impl Lines<'_> {
     /// The samples from a place on. There are at least as many as large vectors need.
     #[inline(always)]
     fn from(&self, row: usize, column: usize) -> &[u16] {
-        &self.samples[row * self.stride + column..]
+        &self.samples[self.start.wrapping_add(row * self.stride + column)..]
     }
 }
 
@@ -263,6 +300,15 @@ impl Default for Buffers {
     }
 }
 
+/// How to get samples between those of a reference.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Filter {
+    pub number: usize,
+    /// The width and the height of the parts that a block consists of. There are shorter filters for
+    /// small ones.
+    pub lengths: (usize, usize),
+}
+
 /// Gets a block from any place in a reference. What was in the buffers before does not matter.
 /// More columns than those of the block can change in the output, up to a multiple of 16.
 pub(crate) fn interpolate(
@@ -270,22 +316,31 @@ pub(crate) fn interpolate(
     start: (i32, i32),
     step: (i32, i32),
     (width, height): (usize, usize),
-    filter: usize,
+    filter: Filter,
     precision: Precision,
     (buffers, output): (&mut Buffers, &mut Layer),
 ) {
     let rounding = Rounding::new(precision);
     if step != (1 << PLACE_BITS, 1 << PLACE_BITS) {
         let size = (width, height);
-        interpolate_scaled(source, start, step, size, filter, rounding, &mut buffers.rows, output);
+        interpolate_scaled(
+            source,
+            start,
+            step,
+            size,
+            filter.number,
+            rounding,
+            &mut buffers.rows,
+            output,
+        );
         return;
     }
     let phase = |place: i32| (place >> 6 & 15) as usize;
     let whole = |place: i32| place >> PLACE_BITS;
     let (column, row) = (whole(start.0) - 3, whole(start.1) - 3);
     let filters = [
-        Factors::new(&filters(filter, width)[phase(start.0)]),
-        Factors::new(&filters(filter, height)[phase(start.1)]),
+        Factors::new(&filters(filter.number, filter.lengths.0)[phase(start.0)]),
+        Factors::new(&filters(filter.number, filter.lengths.1)[phase(start.1)]),
     ];
 
     let Area { columns, rows } = source.area;
@@ -306,17 +361,17 @@ pub(crate) fn interpolate(
         && needed_rows.0 >= rows.0
         && needed_rows.1 <= rows.1
         // Vectors also load samples that do not count, but they have to be in memory.
-        && column >= 0
-        && row >= 0
-        && column as usize + PADDED <= stride
-        && row as usize + height + 8 <= source.plane.rows();
+        && PADDED <= stride
+        && needed_rows.1 as usize + 1 < source.plane.rows();
+    let has_bytes = source.bit_depth == 8;
     let lines = if is_inside {
-        Lines { samples: source.plane.tail(row as usize, column as usize), stride }
+        let start = (row as isize * stride as isize + column as isize) as usize;
+        Lines { samples: source.plane.tail(0, 0), start, stride, has_bytes }
     } else {
         for i in needed_rows.0..=needed_rows.1 {
             source.read(i, column, &mut buffers.padded[(i - row) as usize][..width + 8]);
         }
-        Lines { samples: buffers.padded.as_flattened(), stride: PADDED }
+        Lines { samples: buffers.padded.as_flattened(), start: 0, stride: PADDED, has_bytes }
     };
     filter_block(&lines, (width, height), filters, rounding, &mut buffers.rows, output);
 }
@@ -336,59 +391,200 @@ dispatch! {
 /// The bits that samples have more after the first filter.
 const FIRST_BITS: u32 = 7 - FIRST_SHIFT;
 
+/// Calls a function with the number of pairs that a filter has.
+macro_rules! with_pairs {
+    ($pairs:expr, $function:ident($($argument:expr),* $(,)?)) => {
+        match $pairs {
+            1 => $function::<S, 1>($($argument),*),
+            2 => $function::<S, 2>($($argument),*),
+            3 => $function::<S, 3>($($argument),*),
+            _ => $function::<S, 4>($($argument),*),
+        }
+    };
+}
+
 #[inline(always)]
 fn filter_block_with<S: Simd>(
     simd: S,
     lines: &Lines,
-    (width, height): (usize, usize),
+    size: (usize, usize),
     [horizontal, vertical]: [Factors; 2],
     rounding: Rounding,
     rows: &mut Rows,
     output: &mut Layer,
 ) {
-    // Without a second filter, there is only something to round.
-    let shift = rounding.shift - 7;
-    let add = simd.shorts((rounding.add >> 7) as i16);
-    let first_rounding = Rounding { shift: FIRST_SHIFT, add: 1 << (FIRST_SHIFT - 1) };
+    let first = Rounding { shift: FIRST_SHIFT, add: 1 << (FIRST_SHIFT - 1) };
+    let (width, height) = size;
+    let has_bytes = lines.has_bytes;
     if vertical.pairs == 0 {
-        for (y, output) in output.chunks_exact_mut(STRIDE).enumerate().take(height) {
-            let output: &mut [i16; STRIDE] = output.try_into().expect("this is the length");
-            for x in (0..width).step_by(LANES) {
-                let values = if horizontal.pairs == 0 {
-                    simd.load(lines.from(y + 3, x + 3)).shift_left(FIRST_BITS)
-                } else {
-                    let samples = &lines.from(y + 3, x)[..LANES + 7];
-                    weigh_columns(simd, horizontal, samples, first_rounding)
-                };
-                (values + add).shift_right(shift).store(&mut output[x..]);
-            }
+        // Without a second filter, there is only something to round.
+        let last = Rounding { shift: rounding.shift - 7, add: rounding.add >> 7 };
+        let place = (3, horizontal.first);
+        if horizontal.pairs == 0 {
+            widen(simd, lines, 3, size, last, output);
+        } else if has_bytes {
+            let rounding = first.before(last);
+            let work = Work { lines, place, step: 1, size, factors: horizontal, rounding };
+            with_pairs!(horizontal.pairs, filter_bytes(simd, work, output));
+        } else {
+            let work = Work { lines, place, step: 1, size, factors: horizontal, rounding: first };
+            with_pairs!(horizontal.pairs, filter_rows(simd, work, last, output));
         }
         return;
     }
-    let needed = vertical.first..vertical.first + 2 * vertical.pairs + height - 1;
-    for (y, row) in needed.clone().zip(&mut rows[needed]) {
+    if horizontal.pairs == 0 && has_bytes {
+        let place = (vertical.first, 3);
+        // The samples are not made larger first, which has no effect on the result.
+        let rounding =
+            Rounding { shift: rounding.shift - FIRST_BITS, add: rounding.add >> FIRST_BITS };
+        let step = lines.stride;
+        let work = Work { lines, place, step, size, factors: vertical, rounding };
+        with_pairs!(vertical.pairs, filter_bytes(simd, work, output));
+        return;
+    }
+    let size = (width, height + 2 * vertical.pairs - 1);
+    let place = (vertical.first, horizontal.first);
+    let rows = rows.as_flattened_mut();
+    let nothing = Rounding { shift: 0, add: 0 };
+    let work = Work { lines, place, step: 1, size, factors: horizontal, rounding: first };
+    if horizontal.pairs == 0 {
+        widen(simd, lines, vertical.first, size, nothing, rows);
+    } else if has_bytes {
+        with_pairs!(horizontal.pairs, filter_bytes(simd, work, rows));
+    } else {
+        with_pairs!(horizontal.pairs, filter_rows(simd, work, nothing, rows));
+    }
+    let size = (width, height);
+    with_pairs!(vertical.pairs, filter_columns(simd, rows, size, vertical, rounding, output));
+}
+
+/// What to filter, and how.
+#[derive(Clone, Copy)]
+struct Work<'a> {
+    lines: &'a Lines<'a>,
+    /// The row and column of the first sample that counts.
+    place: (usize, usize),
+    /// How far samples for the same result are apart in memory.
+    step: usize,
+    size: (usize, usize),
+    factors: Factors,
+    rounding: Rounding,
+}
+
+/// The same length as that of each row in a [`Layer`].
+#[inline(always)]
+fn rows_of(values: &mut [i16]) -> impl Iterator<Item = &mut [i16; STRIDE]> {
+    values.chunks_exact_mut(STRIDE).map(|row| row.try_into().expect("this is the length"))
+}
+
+/// Gets samples without a filter. They become as large as after the first one.
+#[inline(always)]
+fn widen<S: Simd>(
+    simd: S,
+    lines: &Lines,
+    first_row: usize,
+    (width, height): (usize, usize),
+    rounding: Rounding,
+    output: &mut [i16],
+) {
+    let add = simd.shorts(rounding.add as i16);
+    for (y, output) in rows_of(output).enumerate().take(height) {
         for x in (0..width).step_by(LANES) {
-            let values = if horizontal.pairs == 0 {
-                simd.load(lines.from(y, x + 3)).shift_left(FIRST_BITS)
-            } else {
-                let samples = &lines.from(y, x)[..LANES + 7];
-                weigh_columns(simd, horizontal, samples, first_rounding)
-            };
-            values.store(&mut row[x..]);
+            let values = simd.load(lines.from(first_row + y, x + 3)).shift_left(FIRST_BITS);
+            (values + add).shift_right(rounding.shift).store(&mut output[x..]);
         }
     }
-    for (y, output) in output.chunks_exact_mut(STRIDE).enumerate().take(height) {
-        let output: &mut [i16; STRIDE] = output.try_into().expect("this is the length");
-        let rows: &[[i16; STRIDE]; 8] = rows[y..].first_chunk().expect("there are enough rows");
+}
+
+/// Filters samples with 8 bits in one direction. The sums fit in 16 bits, because all factors are
+/// even and only half of each is used.
+#[inline(always)]
+fn filter_bytes<S: Simd, const N: usize>(simd: S, work: Work, output: &mut [i16]) {
+    let Work { lines, place, step, size: (width, height), factors, rounding } = work;
+    let mut all = [[simd.shorts(0); 2]; N];
+    for (all, pair) in all.iter_mut().zip(factors.used::<N>()) {
+        *all = [simd.shorts(pair[0] / 2), simd.shorts(pair[1] / 2)];
+    }
+    // What is added is divided into a part before the shift, and one after it that can be large.
+    let shift = rounding.shift;
+    let before = simd.shorts(((rounding.add & ((1 << shift) - 1)) / 2) as i16);
+    let after = simd.shorts((rounding.add >> shift) as i16);
+    for (y, output) in rows_of(output).enumerate().take(height) {
         for x in (0..width).step_by(LANES) {
-            let mut sums = [simd.ints(rounding.add); 2];
-            for i in vertical.places() {
-                let values = [simd.load(&rows[i][x..]), simd.load(&rows[i + 1][x..])];
-                add_products(simd, &mut sums, values, [vertical.all[i], vertical.all[i + 1]]);
+            let samples = &lines.from(place.0 + y, place.1 + x)[..(2 * N - 1) * step + LANES];
+            let mut sum = before;
+            for (i, pair) in all.iter().enumerate() {
+                sum = sum + simd.load::<u16>(&samples[2 * i * step..]).multiply(pair[0]);
+                sum = sum + simd.load::<u16>(&samples[(2 * i + 1) * step..]).multiply(pair[1]);
             }
-            let [first, second] = sums;
-            let values = first.shift_right(rounding.shift).pack(second.shift_right(rounding.shift));
-            values.store(&mut output[x..]);
+            (sum.shift_right(shift - 1) + after).store(&mut output[x..]);
+        }
+    }
+}
+
+/// Filters samples with any number of bits in each row, and rounds twice.
+#[inline(always)]
+fn filter_rows<S: Simd, const N: usize>(simd: S, work: Work, last: Rounding, output: &mut [i16]) {
+    let Work { lines, place, size: (width, height), factors, rounding, .. } = work;
+    let factors = factors.used::<N>();
+    let add = simd.shorts(last.add as i16);
+    for (y, output) in rows_of(output).enumerate().take(height) {
+        for x in (0..width).step_by(LANES) {
+            let samples = &lines.from(place.0 + y, place.1 + x)[..2 * N - 1 + LANES];
+            let mut sums = [simd.ints(rounding.add); 2];
+            for (i, pair) in factors.iter().enumerate() {
+                let values = [simd.load(&samples[2 * i..]), simd.load(&samples[2 * i + 1..])];
+                add_products(simd, &mut sums, values, *pair);
+            }
+            let [low, high] = sums;
+            let values = low.shift_right(rounding.shift).pack(high.shift_right(rounding.shift));
+            (values + add).shift_right(last.shift).store(&mut output[x..]);
+        }
+    }
+}
+
+/// The second filter, for the results of the first one.
+#[inline(always)]
+fn filter_columns<S: Simd, const N: usize>(
+    simd: S,
+    rows: &[i16],
+    (width, height): (usize, usize),
+    factors: Factors,
+    rounding: Rounding,
+    output: &mut [i16],
+) {
+    let mut all = [simd.shorts(0); N];
+    for (all, pair) in all.iter_mut().zip(factors.used::<N>()) {
+        *all = simd.pairs(pair[0], pair[1]);
+    }
+    let add = simd.ints(rounding.add);
+    let rows = &rows[..(height + 2 * N - 1) * STRIDE];
+    let output = &mut output[..height * STRIDE];
+    for x in (0..width).step_by(LANES) {
+        // Each row is next to the one below it. Most of these pairs are needed again two rows
+        // later.
+        let mut pairs = [[simd.shorts(0); 2]; 7];
+        let mut above = simd.load(&rows[x..]);
+        for i in 0..2 * N - 2 {
+            let below = simd.load(&rows[(i + 1) * STRIDE + x..]);
+            pairs[i] = above.interleave(below);
+            above = below;
+        }
+        for y in 0..height {
+            let below = simd.load(&rows[(y + 2 * N - 1) * STRIDE + x..]);
+            pairs[2 * N - 2] = above.interleave(below);
+            above = below;
+            let mut sums = [add; 2];
+            for (i, factors) in all.iter().enumerate() {
+                sums[0] = sums[0] + pairs[2 * i][0].multiply_pairs(*factors);
+                sums[1] = sums[1] + pairs[2 * i][1].multiply_pairs(*factors);
+            }
+            for i in 0..2 * N - 2 {
+                pairs[i] = pairs[i + 1];
+            }
+            let [low, high] = sums;
+            let values = low.shift_right(rounding.shift).pack(high.shift_right(rounding.shift));
+            values.store(&mut output[y * STRIDE + x..]);
         }
     }
 }
@@ -404,22 +600,6 @@ fn add_products<S: Simd>(
     let [first, second] = first.interleave(second);
     sums[0] = sums[0] + first.multiply_pairs(factors);
     sums[1] = sums[1] + second.multiply_pairs(factors);
-}
-
-/// Filters samples of a row.
-#[inline(always)]
-fn weigh_columns<S: Simd>(
-    simd: S,
-    filter: Factors,
-    samples: &[u16],
-    rounding: Rounding,
-) -> S::Shorts {
-    let mut sums = [simd.ints(rounding.add); 2];
-    for i in filter.places() {
-        let values = [simd.load(&samples[i..]), simd.load(&samples[i + 1..])];
-        add_products(simd, &mut sums, values, [filter.all[i], filter.all[i + 1]]);
-    }
-    sums[0].shift_right(rounding.shift).pack(sums[1].shift_right(rounding.shift))
 }
 
 /// Gets a block from a reference with another size.
