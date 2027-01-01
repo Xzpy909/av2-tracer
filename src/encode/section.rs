@@ -207,7 +207,7 @@ impl Section {
         let is_ready = move || !is_started || same.comparison.get().is_some();
         threads.start(self.rank(0), is_ready, move |threads| {
             let comparison = section.comparison.get_or_init(|| section.compare(first, threads));
-            let later = section.look_further(first, threads);
+            let later = section.look_further(first);
             let is_new = section.importance.set(comparison.importance(later.as_ref())).is_ok();
             debug_assert!(is_new);
         })
@@ -226,10 +226,10 @@ impl Section {
     }
 
     /// Finds out how the scene goes on after a group.
-    fn look_further(&self, first: usize, threads: &Threads) -> Option<Later> {
+    fn look_further(&self, first: usize) -> Option<Later> {
         let end = first + self.group_length;
-        let around = [first, end].map(|index| self.frame_before(index));
-        Later::new(around, &self.frames[end..], self.scene_length - end, self.step(), threads)
+        let count = self.scene_length - end;
+        Later::new(self.frame_before(end), &self.frames[end..], count, self.step())
     }
 
     /// Whether a frame can be shown in place of another one. These are places in the group, see

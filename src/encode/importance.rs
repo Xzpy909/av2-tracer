@@ -40,23 +40,14 @@ struct Dependence {
     errors: [f32; 2],
 }
 
-/// How a block differs from a frame that can be many frames before.
-#[derive(Clone, Copy, Default)]
-struct Change {
-    offset: Offset,
-    /// If this is 1, half of the detail that was lost in the other frame is also missing here.
-    error: f32,
-}
-
 /// So many frames after a group show how long things stay.
 pub(super) const LOOK_AHEAD: usize = GROUP_SIZE;
 
 /// The frames that follow after a group in the same scene.
 pub(super) struct Later {
-    /// How the last frame of the next group differs from that of the group.
-    next: Grid<Change>,
-    /// How it differs from the frame before the group.
-    across: Grid<Change>,
+    /// Where the blocks of the last frame of the next group are in that of the group, and which part
+    /// of the detail that was lost there is also missing in them.
+    last: Grid<(Offset, f32)>,
     /// How many frames the next group has, and how many follow after that. A full group is 1.
     parts: [f32; 2],
 }
@@ -99,7 +90,7 @@ impl Comparison {
             let mut own = std::mem::take(&mut importance[position.index]);
             let mut all = None;
             if i == 0 {
-                all = later.map(|later| later.look_ahead(&mut own, &importance[0], blocks));
+                all = later.map(|later| later.look_ahead(&mut own, &importance[0]));
             }
             let passed = all.as_ref().unwrap_or(&own);
             for place in (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column))) {
@@ -182,41 +173,33 @@ fn positions(count: usize) -> Vec<Position> {
 }
 
 impl Later {
-    /// Looks at the frames of the scene that follow after a group. The group ends with `last`, and
-    /// `before` is the frame in front of it. There are `count` frames until the scene ends, and
-    /// `next` are the first ones.
+    /// Looks at the frames of the scene that follow after a group, which ends with `last`. There are
+    /// `count` of them until the scene ends, and `next` are the first ones.
     pub fn new(
-        [before, last]: [&Original; 2],
+        last: &Original,
         next: &[Arc<Original>],
         count: usize,
         step: f32,
-        threads: &Threads,
     ) -> Option<Self> {
         let known = count.min(next.len()).min(LOOK_AHEAD);
         let end = &next[known.checked_sub(1)?];
+        let guesses = guess_motion(&end.luma, &last.luma);
+        let blocks = compare(end, [Some((last, Cow::Owned(guesses))), None], step);
         let part = |count: usize| count.min(GROUP_SIZE) as f32 / GROUP_SIZE as f32;
-        let compare = |other: &Original| compare_with(end, other, step);
-        let mut changes = threads.in_parallel(vec![last, before], compare).into_iter();
-        let (next, across) = (changes.next()?, changes.next()?);
-        Some(Later { next, across, parts: [part(known), part(count - known)] })
+        Some(Later {
+            last: blocks.map(|block| (block.offsets[0], block.shares[0])),
+            parts: [part(known), part(count - known)],
+        })
     }
 
     /// Changes the importance of the last frame of a group, so that it is not only for the group.
-    /// `first` is the importance of the frame before the group, and `blocks` tells how the last frame
-    /// depends on that. The result is what all later frames take from the last one. That is what
-    /// matters for the frame before the group, because the last frame passes on what it gets from
-    /// there.
-    ///
-    /// The last frame itself only has to be better than others where something is new and stays.
-    /// Then the last frame of the next group is closer to this one than to the frame before the
-    /// group. If both are as far away, the difference is noise, or it goes away soon. Where nothing
-    /// changes, all detail should come from the frame before the group.
-    fn look_ahead(
-        &self,
-        own: &mut Importance,
-        first: &Importance,
-        blocks: &Grid<Dependence>,
-    ) -> Importance {
+    /// `first` is the importance of the frame before the group. The result is what all later frames
+    /// take from the last one. That is what matters for the frame before the group, because the last
+    /// frame passes on what it gets from there.
+    fn look_ahead(&self, own: &mut Importance, first: &Importance) -> Importance {
+        /// The last frame itself gets only this part of what later frames take from it. Much of it
+        /// is already in the frame before the group, and other parts go away soon.
+        const OWN_PART: f32 = 0.65;
         // What the frames of its own group and those of the next one take from the last frame of a
         // group. This is not known for the next groups, but they are often similar.
         let start = |[this, next]: [f32; 2]| {
@@ -231,23 +214,12 @@ impl Later {
         let columns = next.stride();
         for place in (0..next.rows()).flat_map(|row| (0..columns).map(move |column| (row, column)))
         {
-            let change = self.next[place];
-            let share = share(change.error);
+            let (offset, share) = self.last[place];
             // There may be another group after the next one.
             let amount = next[place] * (1.0 + self.parts[1] * share);
-            spread(&mut all, place, change.offset, share * amount);
+            spread(&mut all, place, offset, share * amount);
         }
-        let changes = self.next.values().zip(self.across.values()).zip(blocks.values());
-        for ((own, all), ((next, across), block)) in own.values_mut().zip(all.values()).zip(changes)
-        {
-            let new = 1.0 - ((next.error + 0.02) / (across.error + 0.02)).powi(4);
-            *own += new.max(0.0) * (all - *own);
-            let Dependence { offsets, shares, .. } = *block;
-            if offsets[0] == (0, 0) {
-                let changed = 1.0 - shares[0];
-                *own = 1.0 + (*own - 1.0) * changed / (changed + 0.1 * shares[0]);
-            }
-        }
+        *own = all.map(|all| 1.0 + OWN_PART * (all - 1.0));
         all
     }
 }
@@ -318,17 +290,6 @@ fn relative_error(cost: u32, step: f32) -> f32 {
 /// replaced.
 fn share(error: f32) -> f32 {
     1.0 / (1.0 + error * error)
-}
-
-/// Finds out how the blocks of a frame differ from one that can be many frames before.
-fn compare_with(frame: &Original, other: &Original, step: f32) -> Grid<Change> {
-    let guesses = guess_motion(&frame.luma, &other.luma);
-    let found = find_blocks(&frame.luma.planes[0], [Some((&other.luma.planes[0], &guesses)), None]);
-    let change = |found: &Found| Change {
-        offset: found.offsets[0],
-        error: relative_error(found.costs[0], step),
-    };
-    Grid::from_data(guesses.stride(), found.iter().map(change).collect())
 }
 
 /// Where a block is in one or two other frames, and how large the differences are. These include a
@@ -468,10 +429,9 @@ pub(super) fn weights(importance: &Importance, level: usize) -> Grid<f32> {
     /// power for the importance of a block itself, and the same for the average of the frame,
     /// because differences inside of a frame bring less than those between frames.
     const POWER: f32 = 0.4;
-    // Many more groups can depend on the last frame of a group than only the next one. And everything
-    // up to the next key frame depends on the first one.
+    // Frames that start or end a group matter for longer than the encoder looks ahead.
     let share = match level {
-        0 => 1.4,
+        0 => 1.0,
         BASE_LEVEL => 0.9,
         _ => 0.87,
     };
@@ -533,23 +493,23 @@ mod tests {
         let frames: Vec<Arc<Original>> = (0..1 + 2 * GROUP_SIZE).map(&mut frame).collect();
         let (group, next) = frames.split_at(1 + GROUP_SIZE);
         let group: Vec<&Original> = group.iter().map(|frame| &**frame).collect();
-        let threads = &Threads::new(2);
-        let comparison = Comparison::new(&group, 10.0, threads);
+        let comparison = Comparison::new(&group, 10.0, &Threads::new(2));
         let look = |count: usize| {
-            let later = Later::new([group[0], group[GROUP_SIZE]], next, count, 10.0, threads);
+            let later = Later::new(group[GROUP_SIZE], next, count, 10.0);
             let importance = comparison.importance(later.as_ref());
             [0, GROUP_SIZE].map(|i| [1, 6, 10].map(|column| importance[i][(5, column)]))
         };
-        let [[same, before, _], [still, new, noise]] = look(GROUP_SIZE);
-        // The frame before the group matters for everything that stays. The last frame of the group
-        // only has to be better where something new stays.
-        assert!(same > 2.0 * before, "{same} and {before}");
-        assert!(new > 2.0 * still && new > 2.0 * noise, "{new}, {still} and {noise}");
-        // If the scene goes on for longer, all of this matters even more, and less if it ends soon.
-        let [[longer, ..], [_, longest, _]] = look(100);
-        assert!(longer > 1.2 * same && longest > 1.2 * new, "{longer} and {longest}");
-        let [[shorter, ..], [_, shortest, _]] = look(5);
-        assert!(shorter < 0.8 * same && shortest < 0.7 * new, "{shorter} and {shortest}");
+        let all = [1, 5, GROUP_SIZE, 100].map(look);
+        for [[same, before, _], [_, new, noise]] in all {
+            // The frame before the group matters for everything that stays, and the last one of the
+            // group also for what is new.
+            assert!(same > 1.5 * before && new > 2.5 * noise, "{all:?}");
+        }
+        // All of this matters more if the scene goes on for longer.
+        for pair in all.windows(2) {
+            let [[[short, ..], [_, soon, _]], [[long, ..], [_, later, _]]] = [pair[0], pair[1]];
+            assert!(long > 1.1 * short && later > 1.1 * soon, "{pair:?}");
+        }
     }
 
     /// Each frame has its own noise on the left side. On the right side, most frames of the group show
