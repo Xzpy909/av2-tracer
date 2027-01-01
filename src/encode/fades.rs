@@ -117,7 +117,8 @@ impl Products {
         let [start, end] = fade;
         let (length, size) = (end - start, self.of(fade, fade));
         let brightness = self.brightness(start).max(self.brightness(end));
-        if size < (0.25_f64.powi(2) * brightness).max(4.0) {
+        let is_large = |share: f64| size >= (share.powi(2) * brightness).max(4.0);
+        if !is_large(0.25) {
             return None;
         }
         // What the frames may have besides their shares of the change. The less of the change is in
@@ -135,6 +136,11 @@ impl Products {
             before = share;
         }
         let unevenness = (squares / (length + 1) as f64).sqrt();
+        // A camera that adapts to the light makes small and uneven changes. Full groups are better
+        // for them.
+        if !is_large(0.25 + 2.0 * unevenness) {
+            return None;
+        }
         // Before and after it, the picture stays as it is, or something else happens right away.
         let outside = |near: [usize; 2], all: [usize; 2]| match self.speed(near, fade) {
             JUMP.. => 0.0,
@@ -392,5 +398,8 @@ mod tests {
         assert_eq!(turn(&mix(pictures, (0..40).map(|i| 0.3 + 0.3 * (i as f32).sin()))), None);
         // Hardly anything changes.
         assert_eq!(turn(&mix(pictures, fade(3, 10, 20).map(|share| 0.1 * share))), None);
+        // A camera adapts to the light.
+        let adapting = [0.0, 0.0, 0.07, 0.07, 0.11, 0.15, 0.19, 0.21, 0.24];
+        assert_eq!(turn(&mix(pictures, adapting.into_iter().chain(repeat_n(0.27, 20)))), None);
     }
 }
