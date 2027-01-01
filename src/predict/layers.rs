@@ -16,6 +16,9 @@ dispatch! {
     /// Takes the samples of a single layer. `max` is the largest one for a frame.
     pub(crate) fn store_layer(layer: &Layer, max: i16, output: Output) = store_layer_with;
 
+    /// The mean of two blocks of samples, whose rows are as far apart as those of the output.
+    pub(crate) fn average_blocks(blocks: [&[u16]; 2], output: Output) = average_blocks_with;
+
     /// Mixes two layers with the same weights for all samples. Their sum is 16.
     pub(crate) fn mix_layers(
         layers: &[Layer; 2],
@@ -113,6 +116,20 @@ fn compare_with<S: Simd>(
         }
     }
     sums.sum() as u32
+}
+
+#[inline(always)]
+fn average_blocks_with<S: Simd>(simd: S, [first, second]: [&[u16]; 2], output: Output) {
+    let one = simd.shorts(1);
+    let stride = output.stride;
+    let rows = output.samples.chunks_mut(stride).zip(first.chunks(stride));
+    for ((row, first), second) in rows.zip(second.chunks(stride)).take(output.height) {
+        for x in (0..output.width).step_by(LANES) {
+            let sum = simd.load(&first[x..]) + simd.load(&second[x..]) + one;
+            let end = output.width.min(x + LANES);
+            store_some(sum.shift_right_unsigned(1), &mut row[x..end]);
+        }
+    }
 }
 
 /// Mixes values with weights that are in turns. The sum of two weights has `bits` bits.

@@ -9,10 +9,10 @@ use crate::block::{
 use crate::header::{distance, InterHeader, OpticalFlow};
 use crate::motion::{scale, SavedVectors, MAX_SAVED};
 use crate::predict::{
-    self, adapt_brightness, compare, fill_difference, fill_wedge, interpolate, intra_weight,
-    mix_layers, mix_samples, store_layer, warp_small_square, warp_square, weight_at, Area, Changes,
-    Filter, Gradients, Output, Precision, Source, Surroundings, MASK_STRIDE, PAIR_BITS,
-    PAIR_OFFSET,
+    self, adapt_brightness, average_blocks, compare, fill_difference, fill_wedge, interpolate,
+    intra_weight, mix_layers, mix_samples, store_layer, warp_small_square, warp_square, weight_at,
+    Area, Changes, Filter, Gradients, Output, Precision, Source, Surroundings, MASK_STRIDE,
+    PAIR_BITS, PAIR_OFFSET,
 };
 use crate::warp::Warp;
 use std::ops::Range;
@@ -1026,6 +1026,46 @@ impl<'a, S: Coder> Tile<'a, S> {
         self.predict_region(plan, part, (part.width, part.height), given);
     }
 
+    /// Does the same as `predict_region` if it takes only samples of the references without any
+    /// filters. This is often so, and then it is faster.
+    fn copy_region(&mut self, plan: &Plan, part: Part, given: Vectors) -> bool {
+        let count = if plan.is_pair { 2 } else { 1 };
+        let is_simple = (!plan.is_pair
+            || plan.blend == Blend::Average && plan.weight == i32::from(EQUAL_WEIGHT))
+            && plan.warps[..count].iter().all(Option::is_none);
+        let output = &self.output.planes[part.plane];
+        let (stride, size) = (output.stride(), (part.width, part.height));
+        let mut blocks: [&[u16]; 2] = [&[]; 2];
+        for (list, block) in blocks[..count].iter_mut().enumerate() {
+            let Ok(number) = usize::try_from(plan.references[list]) else { return false };
+            if !is_simple || !self.scales[number].is_same() {
+                return false;
+            }
+            let mut source = self.source(number, part.plane);
+            if let Some(areas) = given.areas {
+                source.area = areas[list];
+            }
+            let start = self.start(number, part, given.vectors[list], given.is_precise);
+            match source.block(start, size) {
+                Some(samples) if source.plane.stride() == stride => *block = samples,
+                _ => return false,
+            }
+        }
+        let samples = self.output.planes[part.plane].tail_mut(part.y, part.x);
+        if plan.is_pair {
+            average_blocks(
+                blocks,
+                Output { samples, stride, width: part.width, height: part.height },
+            );
+        } else {
+            let rows = samples.chunks_mut(stride).zip(blocks[0].chunks(stride));
+            for (output, row) in rows.take(part.height) {
+                output[..part.width].copy_from_slice(&row[..part.width]);
+            }
+        }
+        true
+    }
+
     /// Gets the samples of some parts of the same size that move in the same way.
     fn predict_region(&mut self, plan: &Plan, part: Part, lengths: (usize, usize), given: Vectors) {
         let (shift_x, shift_y) = self.shifts(part.plane);
@@ -1033,6 +1073,9 @@ impl<'a, S: Coder> Tile<'a, S> {
         let bit_depth = self.sequence.info.bit_depth;
         let precision = if plan.is_pair { Precision::Pair } else { Precision::Single };
         let count = if plan.is_pair { 2 } else { 1 };
+        if self.copy_region(plan, part, given) {
+            return;
+        }
         let mut starts = [(0, 0); 2];
         for i in (0..part.height).step_by(STRIDE) {
             for j in (0..part.width).step_by(STRIDE) {

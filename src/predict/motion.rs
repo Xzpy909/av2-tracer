@@ -115,6 +115,26 @@ impl Source<'_> {
     }
 }
 
+impl<'a> Source<'a> {
+    /// The samples from a place on, row after row, if a block there needs nothing but its own
+    /// samples. At least 16 follow after the start of each row.
+    pub fn block(&self, start: (i32, i32), size: (usize, usize)) -> Option<&'a [u16]> {
+        const FRACTION: i32 = 15 << 6;
+        if (start.0 | start.1) & FRACTION != 0 {
+            return None;
+        }
+        let (column, row) = (start.0 >> PLACE_BITS, start.1 >> PLACE_BITS);
+        let Area { columns, rows } = self.area;
+        let is_inside = column >= columns.0
+            && column + size.0 as i32 <= columns.1 + 1
+            && row >= rows.0
+            && row + size.1 as i32 <= rows.1 + 1
+            && self.plane.stride() >= LANES
+            && row as usize + size.1 < self.plane.rows();
+        is_inside.then(|| self.plane.tail(row as usize, column as usize))
+    }
+}
+
 /// How large a reference is compared to the current frame, with 14 fractional bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Scale {
