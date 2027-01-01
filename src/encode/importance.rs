@@ -9,8 +9,8 @@ use super::group::{steps, Step, BASE_LEVEL};
 use super::logarithm::{exp2, log2};
 use super::motion::guess_motion;
 use super::pyramid::{Pyramid, SmallPlane};
+use super::threads::Threads;
 use crate::grid::Grid;
-use crate::threads::Threads;
 
 /// How much each 16x16 luma samples of a frame count. This is 1 if no other frame depends on them.
 pub(super) type Importance = Grid<f32>;
@@ -45,7 +45,7 @@ pub(super) struct Comparison {
 impl Comparison {
     /// Compares the frames of a group. The first one is that before the group. `step` is the size
     /// of the steps between levels, in samples with 8 bits.
-    pub fn new(frames: &[&Pyramid], step: f32, threads: Threads) -> Self {
+    pub fn new(frames: &[&Pyramid], step: f32, threads: &Threads) -> Self {
         let plane = &frames[0].planes[0];
         let positions = positions(frames.len() - 1);
         Comparison {
@@ -282,11 +282,11 @@ mod tests {
                         *sample = random.below(256) as u16;
                     }
                 }
-                Pyramid::new(&picture, (128, 128), 8, Threads::new(1))
+                Pyramid::new(&picture, (128, 128), 8, &Threads::new(1))
             })
             .collect();
         let frames: Vec<&Pyramid> = frames.iter().collect();
-        let comparison = Comparison::new(&frames, 10.0, Threads::new(2));
+        let comparison = Comparison::new(&frames, 10.0, &Threads::new(2));
         let importance = comparison.importance(false);
         assert_eq!(importance.len(), frames.len());
         // All 8 frames after the first one depend on it, but many also on others.

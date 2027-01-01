@@ -679,7 +679,7 @@ impl Drafter<'_, '_, '_> {
         let size = node.size;
         let tile = &*self.tile;
         let Some(sources) = &tile.symbols.sources else { return Vec::new() };
-        let (y, x) = (4 * (place.0 + tile.place.first_row), 4 * place.1);
+        let (y, x) = (4 * place.0, 4 * place.1);
         let (width, height) = (size.width(), size.height());
         let mut offsets: Vec<(Offset, usize)> = Vec::new();
         for offset in sources.repeats.offsets((y, x), (width, height)) {

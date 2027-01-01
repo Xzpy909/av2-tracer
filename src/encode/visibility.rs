@@ -2,10 +2,10 @@
 //! bit too.
 
 use super::logarithm::{exp2, log2};
+use super::threads::Threads;
 use super::transform::transform;
 use crate::block::{TxSize, TxType};
 use crate::grid::Grid;
-use crate::threads::Threads;
 
 /// So many luma samples on each side of a square have the same weight.
 pub(super) const WEIGHT_SIZE: usize = 8;
@@ -63,7 +63,7 @@ pub(super) fn weights(
     (width, height): (usize, usize),
     bit_depth: u8,
     masking: Masking,
-    threads: Threads,
+    threads: &Threads,
 ) -> Grid<f32> {
     let (rows, columns) = (height.div_ceil(WEIGHT_SIZE), width.div_ceil(WEIGHT_SIZE));
     let all_columns = luma.stride() / WEIGHT_SIZE;
@@ -179,7 +179,7 @@ mod tests {
 
     /// The weights in a row of 8x8 samples.
     fn row(picture: &Grid<u16>, row: usize, masking: Masking) -> [f32; 8] {
-        let weights = weights(picture, SIZE, 8, masking, Threads::new(2));
+        let weights = weights(picture, SIZE, 8, masking, &Threads::new(2));
         assert_eq!((weights.values().len(), weights.stride()), (64, 8));
         weights.row(row, 0..8).try_into().unwrap()
     }
@@ -227,7 +227,7 @@ mod tests {
         let picture = picture(|row, column| (row * column % 256) as u16);
         let [low, high] = [8, 10].map(|bit_depth| {
             let picture = picture.map(|&sample| sample << (bit_depth - 8));
-            let weights = weights(&picture, SIZE, bit_depth, Masking::PHOTO, Threads::new(1));
+            let weights = weights(&picture, SIZE, bit_depth, Masking::PHOTO, &Threads::new(1));
             let texture = fine_texture(&picture, &weights, SIZE, bit_depth);
             (weights, texture)
         });
@@ -240,7 +240,7 @@ mod tests {
     fn fine_texture_is_bright_and_sharp() {
         let texture = |sample: fn(usize, usize) -> u16| {
             let picture = picture(sample);
-            let weights = weights(&picture, SIZE, 8, Masking::PHOTO, Threads::new(1));
+            let weights = weights(&picture, SIZE, 8, Masking::PHOTO, &Threads::new(1));
             fine_texture(&picture, &weights, SIZE, 8)
         };
         assert_eq!(texture(|_, _| 100), 0.0);

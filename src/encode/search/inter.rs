@@ -149,7 +149,7 @@ impl MotionDraft {
         self.previews.start();
         self.cells.load(tile, root);
 
-        let place = (4 * (root.row + tile.place.first_row), 4 * root.column);
+        let place = (4 * root.row, 4 * root.column);
         self.search.start(sources.current, place);
         let bit_depth = tile.sequence.info.bit_depth;
         let step = tile.symbols.segments.usual_steps[0] / f32::from(1u16 << (bit_depth - 8));

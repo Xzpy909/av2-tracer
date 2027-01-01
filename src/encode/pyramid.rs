@@ -1,7 +1,7 @@
 //! Copies of the luma plane with 8 bits per sample, for finding motion quickly.
 
+use super::threads::Threads;
 use crate::grid::Grid;
-use crate::threads::Threads;
 
 /// How far the samples at the edges are repeated outside of a plane. Whole superblocks are compared,
 /// and only a few of their samples have to be in the frame.
@@ -39,7 +39,7 @@ impl SmallPlane {
     /// Makes a plane. `fill` writes the samples of a row.
     fn new(
         (width, height): (usize, usize),
-        threads: Threads,
+        threads: &Threads,
         fill: impl Fn(usize, &mut [u8]) + Sync,
     ) -> Self {
         let stride = width + 2 * BORDER;
@@ -80,7 +80,7 @@ impl SmallPlane {
     }
 
     /// The same plane in half of the size. Each sample is the average of four.
-    fn half(&self, threads: Threads) -> Self {
+    fn half(&self, threads: &Threads) -> Self {
         let size = (self.width.div_ceil(2), self.height.div_ceil(2));
         SmallPlane::new(size, threads, |y, output| {
             let [above, below] = [0, 1].map(|i| self.tail((2 * y) as i32 + i, 0));
@@ -94,7 +94,7 @@ impl SmallPlane {
 
     /// The samples halfway between those of this plane, to the right or below. The border gets the
     /// samples at the edges again.
-    fn between(&self, is_right: bool, threads: Threads) -> Self {
+    fn between(&self, is_right: bool, threads: &Threads) -> Self {
         let step = if is_right { 1 } else { self.stride };
         SmallPlane::new((self.width, self.height), threads, |y, output| {
             let first = (y + BORDER) * self.stride + BORDER - 2 * step;
@@ -120,7 +120,7 @@ fn fill_between([a, b, c, d, e, f]: [&[u8]; 6], output: &mut [u8]) {
 
 impl Pyramid {
     /// Takes the luma plane of a frame and the size of the part that counts.
-    pub fn new(luma: &Grid<u16>, size: (usize, usize), bit_depth: u8, threads: Threads) -> Self {
+    pub fn new(luma: &Grid<u16>, size: (usize, usize), bit_depth: u8, threads: &Threads) -> Self {
         let shift = bit_depth - 8;
         let full = SmallPlane::new(size, threads, |y, output| {
             for (output, &sample) in output.iter_mut().zip(luma.row(y, 0..size.0)) {
@@ -136,7 +136,7 @@ impl Pyramid {
 
 impl Reference {
     /// Takes the same as `Pyramid::new`, for a frame that was decoded.
-    pub fn new(luma: &Grid<u16>, size: (usize, usize), bit_depth: u8, threads: Threads) -> Self {
+    pub fn new(luma: &Grid<u16>, size: (usize, usize), bit_depth: u8, threads: &Threads) -> Self {
         let pyramid = Pyramid::new(luma, size, bit_depth, threads);
         let full = &pyramid.planes[0];
         let right = full.between(true, threads);
@@ -183,7 +183,7 @@ mod tests {
         let samples = (0..16 * 24).map(|i| 4 * (10 * (i / 24) + i % 24) as u16).collect();
         let samples = Grid::from_data(24, samples);
         for threads in [1, 3] {
-            let pyramid = Pyramid::new(&samples, (21, 13), 10, Threads::new(threads));
+            let pyramid = Pyramid::new(&samples, (21, 13), 10, &Threads::new(threads));
             let plane = &pyramid.planes[0];
             assert_eq!((plane.width, plane.height), (21, 13));
             assert_eq!(plane.tail(3, 5)[..2], [35, 36]);
@@ -216,7 +216,7 @@ mod tests {
     fn places_between_samples() {
         let samples = (0..48 * 48).map(|i| (8 * (i / 48) + 12 * (i % 48) / 4) as u16).collect();
         let samples = Grid::from_data(48, samples);
-        let reference = Reference::new(&samples, (24, 24), 8, Threads::new(1));
+        let reference = Reference::new(&samples, (24, 24), 8, &Threads::new(1));
         for (y, x) in (20..60).flat_map(|y| (20..60).map(move |x| (y, x))) {
             let (first, second) = reference.at((y, x));
             let second = second.unwrap_or(first);

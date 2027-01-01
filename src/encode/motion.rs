@@ -143,14 +143,14 @@ impl<'a> Block<'a> {
 mod tests {
     use super::*;
     use crate::encode::tests::Random;
-    use crate::threads::Threads;
+    use crate::encode::threads::Threads;
 
     /// Guesses that lead too far out of the frame are ignored.
     #[test]
     fn motion_has_limits() {
         let mut random = Random::new(1);
         let samples = (0..64 * 64).map(|_| random.below(256) as u16).collect();
-        let pyramid = Pyramid::new(&Grid::from_data(64, samples), (64, 64), 8, Threads::new(1));
+        let pyramid = Pyramid::new(&Grid::from_data(64, samples), (64, 64), 8, &Threads::new(1));
         let plane = &pyramid.planes[0];
         for guess in [(120, 0), (-120, 0), (0, 120), (0, -120)] {
             let found = compare_copies(plane, plane, Some(&Grid::new(4, 4, guess)));
@@ -174,7 +174,7 @@ mod tests {
                 picture.row(y, columns)
             });
             let samples = Grid::from_data(320, rows.copied().collect());
-            Pyramid::new(&samples, (320, 320), 8, Threads::new(1))
+            Pyramid::new(&samples, (320, 320), 8, &Threads::new(1))
         };
         for (y, x) in [(0, 0), (3, -2), (-40, 26), (90, -100)] {
             let guesses = guess_motion(&part(150, 150), &part(150 - y, 150 - x));

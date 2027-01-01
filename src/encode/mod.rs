@@ -18,6 +18,7 @@ mod repeats;
 mod rows;
 mod search;
 mod symbol;
+pub(crate) mod threads;
 mod transform;
 mod visibility;
 
@@ -26,7 +27,7 @@ use crate::frame::{check_bit_depth, Frame};
 use crate::grid::Grid;
 use crate::header::{ChromaLayout, ColorInfo, SequenceHeader, Slot, Slots, StreamInfo};
 use crate::obu::ObuKind;
-use crate::threads::{default_threads, Threads};
+use crate::threads::default_threads;
 use bits::write_obu;
 pub(crate) use effort::DEFAULT_SPEED;
 use effort::{Effort, Kind, FASTEST};
@@ -35,6 +36,7 @@ use group::{next_slot, Step, GROUP_SIZE};
 use importance::Comparison;
 use pyramid::{Pyramid, Reference};
 use std::sync::Arc;
+use threads::Threads;
 
 pub use progress::{ImageFormat, ImageProgress, Progress};
 
@@ -222,7 +224,7 @@ impl Encoder {
         if *self.format.get_or_insert_with(|| format.clone()) != format {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
-        self.waiting.push(Original::new(frame, Threads::new(self.settings.threads)));
+        self.waiting.push(Original::new(frame, &Threads::new(self.settings.threads)));
         self.encode_waiting(false)
     }
 
@@ -270,7 +272,7 @@ impl Encoder {
         goes_on: bool,
         packets: &mut Vec<Packet>,
     ) -> Result<(), EncodeError> {
-        let threads = Threads::new(self.settings.threads);
+        let threads = &Threads::new(self.settings.threads);
         let lumas: Vec<&Pyramid> = frames.iter().map(|frame| &frame.luma).collect();
         let quantizer = i32::from(self.settings.quantizer) + QUANTIZER_CHANGE;
         let step = quality::step_size(quantizer.min(255) as usize, 0, 8);
@@ -304,7 +306,7 @@ impl Encoder {
                     let (sequence, _) = self.format.as_ref().expect("there was a frame");
                     let existing = headers::write_existing_frame(sequence, number);
                     write_obu(ObuKind::ExistingFrame, &existing, &mut unit.data);
-                    slot.map(|slot| Frame::shown(&slot.frame.picture, None, 0, Threads::new(1)))
+                    slot.map(|slot| Frame::from_shared(&slot.frame.picture))
                 }
             };
             if let Some(frame) = shown {
@@ -342,7 +344,7 @@ impl Encoder {
             quantizer: Some(i32::from(self.settings.quantizer) + QUANTIZER_CHANGE),
             earlier: (!is_key).then_some(earlier),
             effort: &effort,
-            threads: Threads::new(self.settings.threads),
+            threads: &Threads::new(self.settings.threads),
             progress: &ImageProgress::default(),
         }
         .run()?;
@@ -357,7 +359,7 @@ impl Encoder {
         unit.contents.push(EncodedFrame { layer: level, quantizer, size });
         self.progress.add_frame();
 
-        let output = Frame::shown(&stored.picture, None, 0, Threads::new(1));
+        let output = Frame::from_shared(&stored.picture);
         if is_key {
             // Decoders forget everything from before. The frame only goes to the first slot.
             self.slots = Slots::default();
@@ -385,7 +387,7 @@ pub(crate) fn encode_image(
     frame: &Frame,
     quantizer: Option<i32>,
     speed: u8,
-    threads: Threads,
+    threads: &Threads,
     progress: &ImageProgress,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let (encoded, data) = encode_picture(frame, quantizer, speed, threads, progress)?;
@@ -397,7 +399,7 @@ fn encode_picture(
     frame: &Frame,
     quantizer: Option<i32>,
     speed: u8,
-    threads: Threads,
+    threads: &Threads,
     progress: &ImageProgress,
 ) -> Result<(Encoded, Vec<u8>), EncodeError> {
     check_color(frame.layout(), &frame.color())?;
@@ -733,18 +735,14 @@ pub(crate) mod tests {
     /// The same for a single picture. Without a quantizer, nothing gets lost. Gives the number of
     /// bytes.
     fn check_picture(frame: &Frame, quantizer: Option<i32>, speed: u8) -> usize {
-        let (progress, threads) = (ImageProgress::default(), Threads::new(2));
+        let (progress, threads) = (ImageProgress::default(), &Threads::new(2));
         let (picture, data) = encode_picture(frame, quantizer, speed, threads, &progress).unwrap();
         let mut decoder = Decoder::new();
         let mut decoded = decoder.decode(&data).unwrap();
         decoded.extend(decoder.finish());
         let (width, height, layout) = (frame.width(), frame.height(), frame.layout());
         let name = format!("{width}x{height} {layout:?}, quantizer {quantizer:?}, speed {speed}");
-        assert_same(
-            &Frame::shown(&picture.stored.picture, None, 0, Threads::new(1)),
-            &decoded[0],
-            &name,
-        );
+        assert_same(&Frame::from_shared(&picture.stored.picture), &decoded[0], &name);
         if quantizer.is_none() {
             assert_same(frame, &decoded[0], &name);
         }
@@ -837,13 +835,10 @@ pub(crate) mod tests {
                     quantizer: Some(140),
                     earlier: None,
                     effort: &effort,
-                    threads: Threads::new(2),
+                    threads: &Threads::new(2),
                     progress: &progress,
                 };
-                error(
-                    &frame,
-                    &Frame::shown(&task.run().unwrap().stored.picture, None, 0, Threads::new(1)),
-                )
+                error(&frame, &Frame::from_shared(&task.run().unwrap().stored.picture))
             };
             let none = Effort {
                 cdef_blocks: 0,

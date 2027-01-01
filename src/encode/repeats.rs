@@ -6,8 +6,8 @@ use super::logarithm::{exp2, log2};
 use super::search::estimate::{cost_of_coefficients, LOG_FACTOR};
 use super::transform::{transform, Buffers};
 use crate::block::{TxSize, TxType};
+use crate::encode::threads::Threads;
 use crate::grid::Grid;
-use crate::threads::Threads;
 use std::ops::Range;
 
 /// The size of the squares that are compared.
@@ -68,7 +68,7 @@ impl Repeats {
         size: (usize, usize),
         bit_depth: u8,
         step: f32,
-        threads: Threads,
+        threads: &Threads,
     ) -> Option<Self> {
         let luma = &Luma::new(luma, size, bit_depth, step);
         let find = |step: usize| {
@@ -112,7 +112,7 @@ impl Repeats {
         bit_depth: u8,
         step: f32,
         weights: &mut Grid<f32>,
-        threads: Threads,
+        threads: &Threads,
     ) {
         let luma = &Luma::new(luma, size, bit_depth, step);
         let importance = self.importance(luma, threads);
@@ -128,7 +128,7 @@ impl Repeats {
 
     /// How much each square counts for itself and for those that will be copied from it. This is 1
     /// if there are none.
-    fn importance(&self, luma: &Luma, threads: Threads) -> Grid<f32> {
+    fn importance(&self, luma: &Luma, threads: &Threads) -> Grid<f32> {
         let columns = self.equal.stride();
         let rows = self.equal.values().len() / columns;
         let place = |square: Place| self.equal[square].or(self.similar[square]);
@@ -303,7 +303,7 @@ fn z_order(row: usize, column: usize) -> usize {
 }
 
 /// Finds the most similar place that is not far away, for one of `step` squares in each direction.
-fn find_similar(luma: &Luma, step: usize, threads: Threads) -> Places {
+fn find_similar(luma: &Luma, step: usize, threads: &Threads) -> Places {
     let size = SIZE * step;
     let (rows, columns) = (luma.height.div_ceil(size), luma.width.div_ceil(size));
     let found = threads.in_parallel((0..rows).collect(), |row| {
@@ -416,7 +416,7 @@ fn compare_line(
 
 /// Finds a place with exactly the same samples, for one of `step` squares in each direction. Their
 /// width can also be half of the usual one.
-fn find_equal(luma: &Luma, width: usize, step: usize, threads: Threads) -> Places {
+fn find_equal(luma: &Luma, width: usize, step: usize, threads: &Threads) -> Places {
     let size = SIZE * step;
     let (rows, columns) = (luma.height.div_ceil(size), luma.width.div_ceil(width * step));
     let mut lists = NeededLists::default();
@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn letters_are_found_again() {
         let plane = text(12);
-        let threads = Threads::new(2);
+        let threads = &Threads::new(2);
         let repeats = Repeats::find(&plane, SIZE_OF_PICTURE, 8, 20.0, threads).unwrap();
         let luma = Luma::new(&plane, SIZE_OF_PICTURE, 8, 20.0);
         for (places, width) in [(&repeats.equal, SIZE), (&repeats.halves, HALF)] {
@@ -734,7 +734,7 @@ mod tests {
         let (width, height) = SIZE_OF_PICTURE;
         let samples = (0..width * height).map(|_| 100 + random.below(50) as u16).collect();
         let plane = Grid::from_data(width, samples);
-        assert!(Repeats::find(&plane, SIZE_OF_PICTURE, 8, 20.0, Threads::new(1)).is_none());
+        assert!(Repeats::find(&plane, SIZE_OF_PICTURE, 8, 20.0, &Threads::new(1)).is_none());
     }
 
     /// Hashes that move down are the same as those from the start.

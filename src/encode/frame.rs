@@ -16,6 +16,7 @@ use super::search::{MotionSources, SearchedReference};
 use super::visibility::{self, fine_texture, Masking, WEIGHT_SIZE};
 use super::{headers, search};
 use crate::cdf::Cdfs;
+use crate::encode::threads::Threads;
 use crate::error::EncodeError;
 use crate::frame::Frame;
 use crate::grid::Grid;
@@ -26,7 +27,6 @@ use crate::header::{
 use crate::matrices::OwnMatrices;
 use crate::motion::MotionField;
 use crate::obu::Layer;
-use crate::threads::Threads;
 use crate::tile::{keeps_cdfs, start_cdfs, Decoded, FilterChoices, FrameContext, Tile};
 use std::ops::Range;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ pub(super) struct Original {
 }
 
 impl Original {
-    pub fn new(frame: Frame, threads: Threads) -> Self {
+    pub fn new(frame: Frame, threads: &Threads) -> Self {
         let size = FrameSize::whole(frame.width(), frame.height());
         let source = fill_up(&frame, &size, 1);
         let sides = (4 * size.columns, 4 * size.rows);
@@ -61,7 +61,7 @@ pub(super) struct Task<'a> {
     /// What the frame can be predicted from. Key frames have nothing.
     pub earlier: Option<Earlier<'a>>,
     pub effort: &'a Effort,
-    pub threads: Threads,
+    pub threads: &'a Threads,
     pub progress: &'a ImageProgress,
 }
 
@@ -320,7 +320,7 @@ fn roughen(
     sequence: &SequenceHeader,
     header: &FrameHeader,
     quality: &FrameQuality,
-    threads: Threads,
+    threads: &Threads,
 ) -> (Vec<Grid<u16>>, Vec<Grid<f32>>) {
     let max = (1 << sequence.info.bit_depth) - 1;
     let rough = threads.in_parallel(source.iter().enumerate().collect(), |(plane, source)| {

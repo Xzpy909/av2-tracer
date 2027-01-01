@@ -6,12 +6,12 @@ mod offsets;
 mod restoration;
 
 use super::effort::Effort;
+use super::threads::Threads;
 use super::visibility::WEIGHT_SIZE;
 use crate::filter::restoration::stripes;
 use crate::filter::{deblocking, Area, Context};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
-use crate::threads::Threads;
 use crate::tile::Decoded;
 use std::ops::Range;
 
@@ -25,7 +25,7 @@ pub(super) struct FilterSearch<'a> {
     /// How much errors count in each square of 8x8 luma samples.
     pub visibility: &'a Grid<f32>,
     pub effort: &'a Effort,
-    pub threads: Threads,
+    pub threads: &'a Threads,
 }
 
 impl FilterSearch<'_> {
@@ -38,7 +38,12 @@ impl FilterSearch<'_> {
         let usual = has_chroma.then_some(0);
         header.filters.deblocking = [Some(0), Some(0), usual, usual];
         let context = Context::new(self.sequence, header, decoded);
-        deblocking::filter(&context, &mut planes, self.threads);
+        let changes = header.filters.deblocking;
+        let changes = [[changes[0], changes[1]], [changes[2]; 2], [changes[3]; 2]];
+        let filter = |(plane, samples): (usize, &mut Grid<u16>)| {
+            deblocking::filter_plane(&context, samples, plane, changes[plane]);
+        };
+        self.threads.in_parallel(planes.iter_mut().enumerate().collect(), filter);
 
         let deblocked = planes.clone();
         let Effort { cdef_blocks, sample_offsets, guided, restoration, .. } = *self.effort;

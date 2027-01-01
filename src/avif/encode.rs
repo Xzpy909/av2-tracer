@@ -4,6 +4,7 @@ use super::av2::IMAGE;
 use super::from_rgb::{alpha_plane, exact_color, is_gray, stored_color, to_planes, PlaneFormat};
 use super::write::{write_file, NewItem, NewProperty};
 use super::{Image, Pixels};
+use crate::encode::threads::Threads;
 use crate::encode::{
     check_speed, count_superblocks, encode_image, ImageFormat, ImageProgress, DEFAULT_SPEED,
 };
@@ -11,7 +12,7 @@ use crate::error::EncodeError;
 use crate::frame::{Frame, Picture};
 use crate::grid::Grid;
 use crate::header::{ChromaLayout, ColorInfo, FrameSize, StreamInfo};
-use crate::threads::{default_threads, Threads};
+use crate::threads::default_threads;
 
 /// Settings for [`encode`].
 #[derive(Clone, Debug, PartialEq)]
@@ -180,7 +181,7 @@ fn encode_samples<T: Copy + PartialEq + Into<f32>>(
         ChromaLayout::Yuv420 if is_exact => ChromaLayout::Yuv444,
         layout => layout,
     };
-    let threads = Threads::new(options.threads);
+    let threads = &Threads::new(options.threads);
     let encode_planes = |planes: Vec<Grid<u16>>, format: &PlaneFormat, quality: u8| {
         // The quality means the same if there are more bits in the file than in the image.
         let quantizer = (!is_exact).then(|| quantizer(quality, own_depth.min(bit_depth)));
@@ -241,7 +242,7 @@ fn encode_planes(
     &PlaneFormat { layout, bit_depth, color }: &PlaneFormat,
     quantizer: Option<i32>,
     speed: u8,
-    threads: Threads,
+    threads: &Threads,
     progress: &ImageProgress,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let size = FrameSize::whole(image.width as usize, image.height as usize);
