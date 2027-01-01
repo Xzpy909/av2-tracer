@@ -5,8 +5,9 @@
 //! results are always the same. [`dispatch!`] makes functions that pick the best type while the
 //! program runs.
 //!
-//! All unsafe code of the library is in here. It is right because there are no values of the types
-//! for instructions that the processor does not have.
+//! All unsafe code of the library is in here, except for one line that lets the threads of the encoder
+//! share their work. It is right because there are no values of the types for instructions that the
+//! processor does not have.
 
 mod portable;
 #[cfg(target_arch = "x86_64")]

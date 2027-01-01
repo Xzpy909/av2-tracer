@@ -21,7 +21,7 @@ name = "av2enc"
 test = true
 
 [lints.rust]
-# Only `src/simd` has some, for vector instructions.
+# Only `src/simd` has some, for vector instructions, and one line in `src/encode/threads.rs`.
 unsafe_code = "deny"
 missing_docs = "warn"
 
