@@ -9,11 +9,13 @@ use crate::block::{
 use crate::header::{distance, InterHeader, OpticalFlow};
 use crate::motion::{scale, SavedVectors, MAX_SAVED};
 use crate::predict::{
-    self, adapt_brightness, fill_difference, fill_wedge, interpolate, intra_weight, mix_layers,
-    mix_samples, store_layer, warp_small_square, warp_square, weight_at, Area, Changes, Gradients,
-    Output, Precision, Source, Surroundings, MASK_STRIDE, PAIR_BITS, PAIR_OFFSET,
+    self, adapt_brightness, compare, fill_difference, fill_wedge, interpolate, intra_weight,
+    mix_layers, mix_samples, store_layer, warp_small_square, warp_square, weight_at, Area, Changes,
+    Filter, Gradients, Output, Precision, Source, Surroundings, MASK_STRIDE, PAIR_BITS,
+    PAIR_OFFSET,
 };
 use crate::warp::Warp;
+use std::ops::Range;
 
 /// Large blocks are predicted in parts of this size.
 const STRIDE: usize = 64;
@@ -23,6 +25,12 @@ const REFINED: usize = 16;
 
 /// The number of the bilinear filter.
 const BILINEAR: usize = InterpolationFilter::Bilinear as usize;
+
+/// A search also compares as many samples around each part.
+const MARGIN: usize = 2;
+
+/// The distance of samples in references of the same size.
+const UNSCALED: (i32, i32) = (1 << 10, 1 << 10);
 
 /// The weights of the first reference for interpolated pictures. The sum of both is 16.
 const INTERPOLATION_WEIGHTS: [i32; 8] = [8, 12, 16, 18, 20, 4, 6, -4];
@@ -40,12 +48,30 @@ struct Part {
 /// Vectors that were changed after comparing the predictions from both references.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct RefinedVectors {
+    /// The vectors before that.
+    expected: [Vector; 2],
     /// The best ones after a search.
     pub vectors: [Vector; 2],
     /// The best ones with the optical flow, in sixteenths of a sample.
     precise: [Vector; 2],
     /// How much the optical flow changed them.
     pub changes: Changes,
+}
+
+impl RefinedVectors {
+    fn new(expected: [Vector; 2]) -> Self {
+        let precise = expected.map(to_precise);
+        RefinedVectors { expected, vectors: expected, precise, changes: Changes::default() }
+    }
+
+    fn is_unchanged(&self) -> bool {
+        self.precise == self.expected.map(to_precise)
+    }
+}
+
+/// A vector in sixteenths of a sample.
+fn to_precise(vector: Vector) -> Vector {
+    vector.map(|value| 2 * value)
 }
 
 /// The refined vectors of each square of 4x4 luma samples in a block.
@@ -114,6 +140,42 @@ struct Vectors {
     is_precise: bool,
     /// The parts of the references that can be used, if they are limited.
     areas: Option<[Area; 2]>,
+    /// Where simple predictions with these vectors are in the layers, if they are there.
+    places: Option<[usize; 2]>,
+}
+
+/// Squares in a part of up to 64x64 samples, by row and column.
+type Squares = [[bool; 8]; 8];
+
+/// Finds the next squares that are not done yet and can be predicted at once, and marks them as
+/// done. They are some rows and columns of squares. `is_same` compares squares.
+fn next_region(
+    done: &mut Squares,
+    (rows, columns): (usize, usize),
+    is_same: impl Fn((usize, usize), (usize, usize)) -> bool,
+) -> Option<(Range<usize>, Range<usize>)> {
+    let mut places = (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column)));
+    let first = places.find(|&(row, column)| !done[row][column])?;
+    let fits = |row: usize, column: usize| !done[row][column] && is_same(first, (row, column));
+    let end = (first.1 + 1..columns).find(|&column| !fits(first.0, column)).unwrap_or(columns);
+    let has_others = |&row: &usize| !(first.1..end).all(|column| fits(row, column));
+    let last = (first.0 + 1..rows).find(has_others).unwrap_or(rows);
+    for row in &mut done[first.0..last] {
+        row[first.1..end].fill(true);
+    }
+    Some((first.0..last, first.1..end))
+}
+
+impl Vectors {
+    fn new(vectors: [Vector; 2]) -> Self {
+        Vectors { vectors, is_precise: false, areas: None, places: None }
+    }
+}
+
+/// Whether vectors are so large that a search could go too far.
+fn is_near_limit(vectors: [Vector; 2]) -> bool {
+    let is_near = |value: i32| value - 4 * 8 < -Vector::MAX || value + 2 * 8 > Vector::MAX;
+    vectors.iter().any(|vector| is_near(vector.y) || is_near(vector.x))
 }
 
 impl<'a, S: Coder> Tile<'a, S> {
@@ -181,7 +243,7 @@ impl<'a, S: Coder> Tile<'a, S> {
                 width: info.size.width() >> shift_x,
                 height: info.size.height() >> shift_y,
             };
-            let vectors = Vectors { vectors: motion.vectors, is_precise: false, areas: None };
+            let vectors = Vectors::new(motion.vectors);
             for plane in 1..3 {
                 self.predict_part(&plan, Part { plane, ..part }, vectors);
             }
@@ -224,15 +286,53 @@ impl<'a, S: Coder> Tile<'a, S> {
             size,
             ..Plan::new(&BlockMotion::default())
         };
+        let (rows, columns) = (self.header.size.rows, self.header.size.columns);
         let (shift_x, shift_y) = self.layout.shifts();
+        let vectors_at = |tile: &Self, (row, column): (usize, usize)| {
+            let place = ((row / 2).min(rows / 2 - 1), (column / 2).min(columns / 2 - 1));
+            match tile.motion_field.vectors[place].get() {
+                Some((vector, _)) => pair
+                    .distances
+                    .map(|distance| scale(vector, distance, pair.between) + interpolation.vector),
+                None => [interpolation.vector; 2],
+            }
+        };
+        if self.allows_squares(&first, length) {
+            const UNITS: usize = STRIDE / 4;
+            for row in (0..rows).step_by(UNITS) {
+                for column in (0..columns).step_by(UNITS) {
+                    let size = BlockSize::B64X64;
+                    let (row_, column_) = (row as u32, column as u32);
+                    let motion = BlockMotion {
+                        references,
+                        row: row_,
+                        column: column_,
+                        size,
+                        ..BlockMotion::default()
+                    };
+                    let plan = Plan { start: (4 * column, 4 * row), size, ..first };
+                    // Not more than what is in the frame.
+                    let width = (4 * (columns - column)).next_multiple_of(length).min(STRIDE);
+                    let height = (4 * (rows - row)).next_multiple_of(length).min(STRIDE);
+                    for plane in 0..self.layout.planes() {
+                        let (shift_x, shift_y) = self.shifts(plane);
+                        let part = Part {
+                            plane,
+                            x: (4 * column) >> shift_x,
+                            y: (4 * row) >> shift_y,
+                            width: width >> shift_x,
+                            height: height >> shift_y,
+                        };
+                        self.predict_squares(&plan, part, length, false, vectors_at);
+                    }
+                    self.store_motion(&motion, &plan);
+                }
+            }
+            return;
+        }
         for row in (0..self.header.size.rows).step_by(length / 4) {
             for column in (0..self.header.size.columns).step_by(length / 4) {
-                let vectors = match self.motion_field.vectors[(row / 2, column / 2)].get() {
-                    Some((vector, _)) => pair.distances.map(|distance| {
-                        scale(vector, distance, pair.between) + interpolation.vector
-                    }),
-                    None => [interpolation.vector; 2],
-                };
+                let vectors = vectors_at(self, (row, column));
                 let motion = BlockMotion {
                     references,
                     vectors,
@@ -242,6 +342,9 @@ impl<'a, S: Coder> Tile<'a, S> {
                     ..BlockMotion::default()
                 };
                 let plan = Plan { start: (4 * column, 4 * row), ..first };
+                for row in &mut self.refined[..length / 4] {
+                    row[..length / 4].fill(RefinedVectors::new(vectors));
+                }
                 for plane in 0..self.layout.planes() {
                     let (shift_x, shift_y) = if plane > 0 { (shift_x, shift_y) } else { (0, 0) };
                     let part = Part {
@@ -252,11 +355,7 @@ impl<'a, S: Coder> Tile<'a, S> {
                         height: length >> shift_y,
                     };
                     let areas = (plane > 0 && is_limited).then(|| self.areas(&plan, part, vectors));
-                    self.predict_vectors(
-                        &plan,
-                        part,
-                        Vectors { vectors, is_precise: false, areas },
-                    );
+                    self.predict_vectors(&plan, part, Vectors { areas, ..Vectors::new(vectors) });
                 }
                 self.store_motion(&motion, &plan);
             }
@@ -365,7 +464,7 @@ impl<'a, S: Coder> Tile<'a, S> {
 
     fn predict_whole(&mut self, motion: &BlockMotion, plan: &Plan, part: Part) {
         let (shift_x, shift_y) = self.shifts(part.plane);
-        let vectors = Vectors { vectors: motion.vectors, is_precise: false, areas: None };
+        let vectors = Vectors::new(motion.vectors);
         let step = if plan.is_interpolated {
             self.interpolation_step(motion)
         } else if plan.is_refined {
@@ -374,6 +473,19 @@ impl<'a, S: Coder> Tile<'a, S> {
             self.predict_vectors(plan, part, vectors);
             return;
         };
+        let is_searched = plan.is_interpolated
+            && plan.is_refined
+            && plan.references[1] >= 0
+            && self
+                .header
+                .inter
+                .as_ref()
+                .is_some_and(|inter| self.allows_search(inter, plan.references));
+        if plan.is_interpolated && self.allows_squares(plan, step) {
+            let vectors_at = |tile: &Self, place| tile.interpolation_vectors(motion, place);
+            self.predict_squares(plan, part, step, is_searched, vectors_at);
+            return;
+        }
         let (width, height) = (part.width.min(step >> shift_x), part.height.min(step >> shift_y));
         for i in (0..part.height).step_by(height) {
             for j in (0..part.width).step_by(width) {
@@ -384,22 +496,175 @@ impl<'a, S: Coder> Tile<'a, S> {
                 }
                 let place = ((part.y << shift_y) / 4, (part.x << shift_x) / 4);
                 let vectors = self.interpolation_vectors(motion, place);
+                if part.plane == 0 {
+                    self.store_refined(plan, part, |refined| {
+                        *refined = RefinedVectors::new(vectors);
+                    });
+                }
                 if plan.is_refined {
-                    let is_searched = plan.references[1] >= 0
-                        && self
-                            .header
-                            .inter
-                            .as_ref()
-                            .is_some_and(|inter| self.allows_search(inter, plan.references));
                     self.predict_refined(plan, part, vectors, is_searched);
                 } else {
-                    if part.plane == 0 {
-                        self.store_refined(plan, part, |refined| refined.vectors = vectors);
-                    }
-                    let vectors = Vectors { vectors, is_precise: false, areas: None };
-                    self.predict_vectors(plan, part, vectors);
+                    self.predict_vectors(plan, part, Vectors::new(vectors));
                 }
             }
+        }
+    }
+
+    /// Whether `predict_squares` can be used for squares of this size.
+    fn allows_squares(&self, plan: &Plan, length: usize) -> bool {
+        plan.is_pair
+            && self.are_unscaled(plan.references)
+            // Color planes only use some of the vectors for larger squares.
+            && (length == 8 || !plan.has_luma_flow)
+    }
+
+    /// Predicts a plane of a picture between two references. The motion is known for each square of
+    /// some luma samples. Those next to each other often move in the same way, and then it is
+    /// faster to predict them at once.
+    fn predict_squares(
+        &mut self,
+        plan: &Plan,
+        part: Part,
+        length: usize,
+        is_searched: bool,
+        vectors_at: impl Fn(&Self, (usize, usize)) -> [Vector; 2],
+    ) {
+        let (shift_x, shift_y) = self.shifts(part.plane);
+        let square = (length >> shift_x, length >> shift_y);
+        let has_parts = plan.is_interpolated && square != (part.width, part.height);
+        for y in (0..part.height).step_by(square.1) {
+            for x in (0..part.width).step_by(square.0) {
+                let (width, height) = square;
+                let part = Part { x: part.x + x, y: part.y + y, width, height, ..part };
+                if has_parts {
+                    self.store_part(part.plane, (part.y / 4, part.x / 4), square);
+                }
+                if part.plane == 0 {
+                    let expected = vectors_at(self, (part.y / 4, part.x / 4));
+                    self.store_refined(plan, part, |refined| {
+                        *refined = RefinedVectors::new(expected);
+                    });
+                }
+            }
+        }
+        for y in (0..part.height).step_by(STRIDE >> shift_y) {
+            for x in (0..part.width).step_by(STRIDE >> shift_x) {
+                let part = Part {
+                    x: part.x + x,
+                    y: part.y + y,
+                    width: part.width.min(STRIDE >> shift_x),
+                    height: part.height.min(STRIDE >> shift_y),
+                    ..part
+                };
+                let mut done = Squares::default();
+                if part.plane == 0 && (is_searched || plan.has_luma_flow) {
+                    self.refine_squares(plan, part, length, is_searched, &mut done);
+                }
+                self.predict_similar_squares(plan, part, square, &mut done);
+            }
+        }
+    }
+
+    /// Looks for better vectors for squares in a part of up to 64x64 luma samples. Those that a
+    /// search changes are predicted here, too.
+    fn refine_squares(
+        &mut self,
+        plan: &Plan,
+        part: Part,
+        length: usize,
+        is_searched: bool,
+        done: &mut Squares,
+    ) {
+        let bit_depth = self.sequence.info.bit_depth;
+        let at = |(row, column): (usize, usize)| Part {
+            x: part.x + length * column,
+            y: part.y + length * row,
+            width: length,
+            height: length,
+            ..part
+        };
+        let counts = (part.height / length, part.width / length);
+        let mut compared = Squares::default();
+        let mut searched = Squares::default();
+        // The samples around a region have to fit into the layers, too.
+        let most = if is_searched { STRIDE / 2 / length } else { STRIDE / length };
+        loop {
+            let expected = |place| self.refined_at(plan, at(place)).expected;
+            let is_same = |first: (usize, usize), other: (usize, usize)| {
+                let is_near = first.0 / most == other.0 / most && first.1 / most == other.1 / most;
+                is_near && expected(first) == expected(other)
+            };
+            let Some((rows, columns)) = next_region(&mut compared, counts, is_same) else { break };
+            let (width, height) = (length * columns.len(), length * rows.len());
+            let region = Part { width, height, ..at((rows.start, columns.start)) };
+            let vectors = self.refined_at(plan, region).expected;
+            let margin = if is_searched { MARGIN } else { 0 };
+            let all = Part { width: width + 2 * margin, height: height + 2 * margin, ..region };
+            self.predict_simply(plan, all, margin, vectors, None);
+            let is_searched = is_searched && !is_near_limit(vectors);
+            for row in rows.clone() {
+                for column in columns.clone() {
+                    let first = length * ((row - rows.start) * STRIDE + column - columns.start)
+                        + margin * (STRIDE + 1);
+                    let places = [first; 2];
+                    if is_searched && !self.stays(places, (length, length)).0 {
+                        searched[row][column] = true;
+                    } else if plan.has_luma_flow
+                        && !self.are_layers_similar(places, (length, length))
+                    {
+                        let part = at((row, column));
+                        self.find_flow(plan, part, length, vectors, places, bit_depth);
+                    }
+                }
+            }
+        }
+        for row in 0..counts.0 {
+            for column in (0..counts.1).filter(|&column| searched[row][column]) {
+                let part = at((row, column));
+                let expected = self.refined_at(plan, part).expected;
+                self.predict_refined(plan, part, expected, true);
+                if !plan.has_luma_flow {
+                    self.store_refined(plan, part, |refined| {
+                        refined.precise = refined.vectors.map(to_precise);
+                    });
+                }
+                done[row][column] = true;
+            }
+        }
+    }
+
+    /// Predicts the squares of a part that are not done yet, those with the same motion at once.
+    fn predict_similar_squares(
+        &mut self,
+        plan: &Plan,
+        part: Part,
+        (width, height): (usize, usize),
+        done: &mut Squares,
+    ) {
+        let at = |(row, column): (usize, usize)| Part {
+            x: part.x + width * column,
+            y: part.y + height * row,
+            width,
+            height,
+            ..part
+        };
+        let counts = (part.height / height, part.width / width);
+        loop {
+            let is_same = |first, other| {
+                let [first, other] = [first, other].map(|place| self.refined_at(plan, at(place)));
+                first.precise == other.precise && first.is_unchanged() && other.is_unchanged()
+            };
+            let Some((rows, columns)) = next_region(done, counts, is_same) else { break };
+            let first = at((rows.start, columns.start));
+            let region =
+                Part { width: width * columns.len(), height: height * rows.len(), ..first };
+            let refined = *self.refined_at(plan, first);
+            // Each square only uses samples around the expected place. That makes a difference
+            // only if it moved.
+            let areas =
+                (!refined.is_unchanged()).then(|| self.areas(plan, first, refined.expected));
+            let vectors = Vectors { is_precise: true, areas, ..Vectors::new(refined.precise) };
+            self.predict_region(plan, region, (width, height), vectors);
         }
     }
 
@@ -430,9 +695,14 @@ impl<'a, S: Coder> Tile<'a, S> {
         let is_limited =
             !plan.is_interpolated || is_searched || part.plane > 0 && plan.has_luma_flow;
         let areas = is_limited.then(|| self.areas(plan, part, expected));
+        let mut places = None;
         let vectors = if part.plane == 0 {
             let change = match areas {
-                Some(areas) if is_searched => self.search(plan, part, expected, areas),
+                Some(areas) if is_searched && !is_near_limit(expected) => {
+                    let (change, found) = self.search(plan, part, expected, areas);
+                    places = Some(found);
+                    change
+                }
                 _ => Vector::default(),
             };
             let vectors = [expected[0] + change, expected[1] + -change];
@@ -441,7 +711,7 @@ impl<'a, S: Coder> Tile<'a, S> {
         } else {
             self.refined_at(plan, part).vectors
         };
-        self.predict_vectors(plan, part, Vectors { vectors, is_precise: false, areas });
+        self.predict_vectors(plan, part, Vectors { areas, places, ..Vectors::new(vectors) });
     }
 
     /// The parts of both references that are near a block.
@@ -465,6 +735,7 @@ impl<'a, S: Coder> Tile<'a, S> {
                 columns: (0, ((4 * picture.size.columns) >> shift_x) as i32 - 1),
                 rows: (0, ((4 * picture.size.rows) >> shift_y) as i32 - 1),
             },
+            bit_depth: self.sequence.info.bit_depth,
         }
     }
 
@@ -501,7 +772,7 @@ impl<'a, S: Coder> Tile<'a, S> {
             start,
             step,
             (width, height),
-            filter as usize,
+            Filter { number: filter as usize, lengths: (width, height) },
             Precision::Single,
             buffers,
         );
@@ -514,77 +785,101 @@ impl<'a, S: Coder> Tile<'a, S> {
         }
     }
 
+    /// Predicts a luma part from both references with the bilinear filter, to compare them. It
+    /// starts some rows and columns before the place of `part`.
+    fn predict_simply(
+        &mut self,
+        plan: &Plan,
+        part: Part,
+        before: usize,
+        vectors: [Vector; 2],
+        areas: Option<[Area; 2]>,
+    ) {
+        let before = (before as i32) << 10;
+        for list in 0..2 {
+            let number = plan.references[list] as usize;
+            let mut source = self.source(number, 0);
+            if let Some(areas) = areas {
+                source.area = areas[list];
+            }
+            let start = self.start(number, part, vectors[list], false);
+            let start = (start.0 - before, start.1 - before);
+            let size = (part.width, part.height);
+            let filter = Filter { number: BILINEAR, lengths: size };
+            let buffers = (&mut *self.buffers, &mut self.layers[list]);
+            interpolate(&source, start, UNSCALED, size, filter, Precision::Single, buffers);
+        }
+    }
+
+    /// The difference between the simple predictions of a part and the samples around it, without
+    /// every second row. The places are those of the part in the layers. The sum is that for 8 bits.
+    fn compare_around(&self, places: [usize; 2], (width, height): (usize, usize)) -> u32 {
+        let [first, second] = places.map(|place| place - MARGIN * (STRIDE + 1));
+        let layers = [&self.layers[0][first..], &self.layers[1][second..]];
+        let size = (width + 2 * MARGIN, height / 2 + MARGIN);
+        compare(layers, size, 2) >> (self.sequence.info.bit_depth - 8)
+    }
+
+    /// Whether the predictions are so similar that a search would change nothing, and their
+    /// difference. That is a bit smaller than for other vectors.
+    fn stays(&self, places: [usize; 2], (width, height): (usize, usize)) -> (bool, u32) {
+        let difference = self.compare_around(places, (width, height));
+        let difference = difference - (difference >> 3);
+        let limit = 2 * (width + 2 * MARGIN) * (height + 2 * MARGIN);
+        ((difference as usize) < limit, difference)
+    }
+
     /// Looks for a change of the vectors by whole samples that makes the predictions from both
-    /// references more similar. The second vector changes in the opposite direction.
+    /// references more similar. The second vector changes in the opposite direction. This also
+    /// gives the places of the best predictions in the layers.
     fn search(
         &mut self,
         plan: &Plan,
         part: Part,
         expected: [Vector; 2],
         areas: [Area; 2],
-    ) -> Vector {
-        /// The search goes this far in each direction, and compares as many samples around.
-        const RANGE: usize = 2;
-        const STEP: i32 = 8;
-        let is_near_limit =
-            |value: i32| value - 4 * STEP < -Vector::MAX || value + 2 * STEP > Vector::MAX;
-        if expected.iter().any(|vector| is_near_limit(vector.y) || is_near_limit(vector.x)) {
-            return Vector::default();
-        }
+    ) -> (Vector, [usize; 2]) {
+        /// The search goes this far in each direction.
+        const RANGE: i32 = 2;
+        /// How many samples before the part the predictions start.
+        const BEFORE: usize = RANGE as usize + MARGIN;
         // All the predictions are parts of a larger one.
-        let bit_depth = self.sequence.info.bit_depth;
-        let (width, height) = (part.width + 2 * RANGE, part.height + 2 * RANGE);
-        for list in 0..2 {
-            let number = plan.references[list] as usize;
-            let source = Source { area: areas[list], ..self.source(number, 0) };
-            let start = self.start(number, part, expected[list], false);
-            let start = (start.0 - (4 << 10), start.1 - (4 << 10));
-            let size = (width + 2 * RANGE, height + 2 * RANGE);
-            let buffers = (&mut *self.buffers, &mut self.layers[list]);
-            interpolate(
-                &source,
-                start,
-                (1 << 10, 1 << 10),
-                size,
-                BILINEAR,
-                Precision::Single,
-                buffers,
-            );
-        }
-        let [first, second] = &*self.layers;
-        let difference = |y: i32, x: i32| {
-            let place =
-                |y: i32, x: i32| (y + RANGE as i32) as usize * STRIDE + (x + RANGE as i32) as usize;
-            let first = first[place(y, x)..].chunks(2 * STRIDE);
-            let second = second[place(-y, -x)..].chunks(2 * STRIDE);
-            let rows = first.zip(second).take(height / 2);
-            let sum = rows.map(|(first, second)| {
-                let pairs = first[..width].iter().zip(&second[..width]);
-                pairs.map(|(&first, &second)| u32::from(first.abs_diff(second))).sum::<u32>()
-            });
-            sum.sum::<u32>() >> (bit_depth - 8)
+        let size = (part.width, part.height);
+        let all = Part {
+            x: part.x,
+            y: part.y,
+            width: part.width + 2 * BEFORE,
+            height: part.height + 2 * BEFORE,
+            ..part
+        };
+        self.predict_simply(plan, all, BEFORE, expected, Some(areas));
+        let places = |y: i32, x: i32| {
+            let center = (BEFORE * (STRIDE + 1)) as i32;
+            let change = y * STRIDE as i32 + x;
+            [(center + change) as usize, (center - change) as usize]
         };
         let mut best = (0, 0);
         let mut least = u32::MAX;
         if plan.can_stay {
-            least = difference(0, 0);
-            least -= least >> 3;
-            if (least as usize) < 2 * width * height {
-                return Vector::default();
+            let (stays, difference) = self.stays(places(0, 0), size);
+            if stays {
+                return (Vector::default(), places(0, 0));
             }
+            least = difference;
         }
-        for y in -2..=2 {
-            for x in -2..=2 {
+        for y in -RANGE..=RANGE {
+            for x in -RANGE..=RANGE {
                 if (y, x) == (0, 0) {
                     continue;
                 }
-                let sum = difference(y, x);
+                let sum = self.compare_around(places(y, x), size);
                 if sum < least {
                     (best, least) = ((y, x), sum);
                 }
             }
         }
-        Vector { y: STEP * best.0, x: STEP * best.1 }
+        // Vectors are in eighths of a sample.
+        (Vector { y: 8 * best.0, x: 8 * best.1 }, places(best.0, best.1))
     }
 
     /// Predicts a part from both references, and changes the vectors a bit if the optical flow is
@@ -632,29 +927,15 @@ impl<'a, S: Coder> Tile<'a, S> {
         let length = if is_small { 4 } else { 8 };
         if part.plane == 0 {
             let bit_depth = self.sequence.info.bit_depth;
-            for list in 0..2 {
-                let number = plan.references[list] as usize;
-                let mut source = self.source(number, 0);
-                if let Some(areas) = given.areas {
-                    source.area = areas[list];
-                }
-                let start = self.start(number, part, given.vectors[list], false);
-                let buffers = (&mut *self.buffers, &mut self.layers[list]);
-                interpolate(
-                    &source,
-                    start,
-                    (1 << 10, 1 << 10),
-                    (width, height),
-                    BILINEAR,
-                    Precision::Single,
-                    buffers,
-                );
-            }
-            if plan.is_between() && self.are_layers_similar(width, height) {
+            let places = given.places.unwrap_or_else(|| {
+                self.predict_simply(plan, part, 0, given.vectors, given.areas);
+                [0; 2]
+            });
+            if plan.is_between() && self.are_layers_similar(places, (width, height)) {
                 self.predict_part(plan, part, given);
                 return;
             }
-            self.find_flow(plan, part, length, given.vectors, bit_depth);
+            self.find_flow(plan, part, length, given.vectors, places, bit_depth);
         }
         if given.areas.is_none() && plan.is_between() && (plan.is_refined || plan.is_whole_frame) {
             given.areas = Some(self.areas(plan, part, given.vectors));
@@ -671,21 +952,18 @@ impl<'a, S: Coder> Tile<'a, S> {
                     false => given.areas,
                 };
                 let vectors = self.refined_at(plan, part).precise;
-                self.predict_part(plan, part, Vectors { vectors, is_precise: true, areas });
+                let vectors = Vectors { is_precise: true, areas, ..Vectors::new(vectors) };
+                self.predict_part(plan, part, vectors);
             }
         }
     }
 
     /// Whether the predictions from both references are almost the same.
-    fn are_layers_similar(&self, width: usize, height: usize) -> bool {
-        let [first, second] = self.layers.each_ref().map(|layer| layer.chunks(STRIDE).take(height));
-        let sum = first.zip(second).map(|(first, second)| {
-            let pairs = first[..width].iter().zip(second);
-            pairs.map(|(&first, &second)| u32::from(first.abs_diff(second))).sum::<u32>()
-        });
+    fn are_layers_similar(&self, places: [usize; 2], size: (usize, usize)) -> bool {
+        let layers = [&self.layers[0][places[0]..], &self.layers[1][places[1]..]];
         let is_whole = self.header.inter.as_ref().is_some_and(InterHeader::is_interpolated);
         let limit = if is_whole { 15 } else { 6 };
-        sum.sum::<u32>() >> (self.sequence.info.bit_depth - 8) < limit
+        compare(layers, size, 1) >> (self.sequence.info.bit_depth - 8) < limit
     }
 
     /// Finds the refined vectors for each small square of a part.
@@ -695,6 +973,7 @@ impl<'a, S: Coder> Tile<'a, S> {
         part: Part,
         length: usize,
         vectors: [Vector; 2],
+        places: [usize; 2],
         bit_depth: u8,
     ) {
         const MAX: i32 = 1 << 17;
@@ -710,7 +989,7 @@ impl<'a, S: Coder> Tile<'a, S> {
                 if (y, x) != (0, 0) {
                     continue;
                 }
-                let first = i * STRIDE + j;
+                let first = places.map(|place| place + i * STRIDE + j);
                 let gradients = Gradients::new(&self.layers, first, size, distances, bit_depth);
                 for y in (0..size.1).step_by(length) {
                     for x in (0..size.0).step_by(length) {
@@ -744,6 +1023,13 @@ impl<'a, S: Coder> Tile<'a, S> {
         {
             self.store_part(part.plane, (part.y / 4, part.x / 4), (part.width, part.height));
         }
+        self.predict_region(plan, part, (part.width, part.height), given);
+    }
+
+    /// Gets the samples of some parts of the same size that move in the same way.
+    fn predict_region(&mut self, plan: &Plan, part: Part, lengths: (usize, usize), given: Vectors) {
+        let (shift_x, shift_y) = self.shifts(part.plane);
+        let filter = Filter { number: plan.filter, lengths };
         let bit_depth = self.sequence.info.bit_depth;
         let precision = if plan.is_pair { Precision::Pair } else { Precision::Single };
         let count = if plan.is_pair { 2 } else { 1 };
@@ -779,7 +1065,7 @@ impl<'a, S: Coder> Tile<'a, S> {
                     let start = (first.0 + j as i32 * step.0, first.1 + i as i32 * step.1);
                     let size = (inner.width, inner.height);
                     let buffers = (&mut *self.buffers, &mut self.layers[list]);
-                    interpolate(&source, start, step, size, plan.filter, precision, buffers);
+                    interpolate(&source, start, step, size, filter, precision, buffers);
                 }
 
                 let max = (1 << bit_depth) - 1;
@@ -1015,8 +1301,8 @@ impl<'a, S: Coder> Tile<'a, S> {
                 let (row, column) = (start.0 + 2 * i, start.1 + 2 * j);
                 let mut vectors = if uses_refined {
                     self.refined_vectors((2 * i, 2 * j), plan, motion, is_small)
-                } else if plan.is_interpolated {
-                    self.interpolation_vectors(motion, (row, column))
+                } else if plan.is_between() {
+                    self.refined[2 * i][2 * j].expected
                 } else {
                     [0, 1].map(|list| match &plan.warps[list] {
                         Some(warp) => warp.vector_at(4 * column + 4, 4 * row + 4),
@@ -1080,7 +1366,7 @@ impl<'a, S: Coder> Tile<'a, S> {
     ) -> [Vector; 2] {
         let round = |value: i32, bits: u32| crate::warp::round(i64::from(value), bits) as i32;
         let refined = &self.refined[row][column];
-        let is_changed = plan.is_refined || plan.is_interpolated;
+        let is_changed = plan.is_refined || plan.is_between();
         let vectors = if is_changed { refined.vectors } else { motion.vectors };
         if !plan.has_luma_flow {
             return vectors;

@@ -48,11 +48,11 @@ fn slope(values: [i32; SQUARE], length: usize) -> [i32; SQUARE] {
 }
 
 impl Gradients {
-    /// Compares two predictions. `first` is the place of the square in them, and `distances` say
+    /// Compares two predictions. `first` are the places of the square in them, and `distances` say
     /// how many frames the current one is after each reference.
     pub fn new(
         layers: &[Layer; 2],
-        first: usize,
+        first: [usize; 2],
         (width, height): (usize, usize),
         distances: [i32; 2],
         bit_depth: u8,
@@ -70,8 +70,8 @@ impl Gradients {
         let mut scaled = [[0; SQUARE]; SQUARE];
         for i in 0..height {
             for j in 0..width {
-                let [a, b] =
-                    layers.each_ref().map(|l| i32::from(l[first + i * STRIDE + j]).clamp(0, max));
+                let at = |i: usize, place: usize| i32::from(layers[i][first[i] + place]);
+                let [a, b] = [0, 1].map(|list| at(list, i * STRIDE + j).clamp(0, max));
                 scaled[i][j] = round(distances[0] * a - distances[1] * b);
                 gradients.differences[i][j] = round(a - b);
             }
@@ -164,7 +164,7 @@ mod tests {
             layers[0][i / 8 * STRIDE + i % 8] = 8 * (i % 8) as i16;
             layers[1][i / 8 * STRIDE + i % 8] = 8 * (i % 8) as i16 + 8;
         }
-        let gradients = Gradients::new(&layers, 0, (8, 8), [1, -1], 8);
+        let gradients = Gradients::new(&layers, [0; 2], (8, 8), [1, -1], 8);
         let [first, second] = gradients.changes((0, 0), 8).unwrap();
         assert_eq!((first.y, second.y), (0, 0));
         assert_eq!(first.x, -second.x);

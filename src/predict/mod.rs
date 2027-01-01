@@ -15,11 +15,11 @@ pub(crate) use directional::Direction;
 pub(crate) use edges::Around;
 pub(crate) use flow::{Changes, Gradients};
 pub(crate) use from_luma::{predict_from_luma, FromLuma, LumaReference};
-pub(crate) use layers::{mix_layers, mix_samples, store_layer, Output};
+pub(crate) use layers::{compare, mix_layers, mix_samples, store_layer, Output};
 pub(crate) use masks::{fill_difference, fill_wedge, intra_weight, weight_at, Mask, MASK_STRIDE};
 pub(crate) use motion::{
-    interpolate, warp_small_square, warp_square, Area, Buffers, Layer, Precision, Scale, Source,
-    PAIR_BITS, PAIR_OFFSET,
+    interpolate, warp_small_square, warp_square, Area, Buffers, Filter, Layer, Precision, Scale,
+    Source, PAIR_BITS, PAIR_OFFSET,
 };
 
 use crate::block::Mode;
