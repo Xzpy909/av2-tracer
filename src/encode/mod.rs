@@ -17,6 +17,7 @@ mod pyramid;
 mod quality;
 mod repeats;
 mod rows;
+mod scenes;
 mod search;
 mod section;
 mod symbol;
@@ -34,7 +35,10 @@ pub(crate) use effort::DEFAULT_SPEED;
 use effort::{Effort, Kind, FASTEST};
 use frame::{Encoded, Original, Task};
 use group::{PlannedSlots, GROUP_SIZE};
-use incoming::NewFrame;
+use importance::LOOK_AHEAD;
+use incoming::{Copies, NewFrame};
+use motion::guess_near_motion;
+use scenes::novelty;
 use section::{Compared, Section, Work};
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
@@ -139,6 +143,8 @@ pub struct Encoder {
     format: Option<(SequenceHeader, ColorInfo)>,
     /// The last frames, which threads prepare.
     incoming: VecDeque<NewFrame>,
+    /// Copies of the very last one, for the next frame.
+    last_copies: Option<Copies>,
     /// Frames that wait until enough of those after them are known.
     waiting: VecDeque<Arc<Original>>,
     /// The frame before those that wait.
@@ -175,6 +181,7 @@ impl Encoder {
             settings,
             format: None,
             incoming: VecDeque::new(),
+            last_copies: None,
             waiting: VecDeque::new(),
             earlier: None,
             next_number: 0,
@@ -215,7 +222,9 @@ impl Encoder {
         if *self.format.get_or_insert_with(|| format.clone()) != format {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
-        self.incoming.push_back(NewFrame::start(frame, bit_depth, &self.threads));
+        let new = NewFrame::start(frame, bit_depth, self.last_copies.take(), &self.threads);
+        self.last_copies = Some(new.copies.clone());
+        self.incoming.push_back(new);
         let mut packets = Vec::new();
         while self.incoming.len() > self.most_incoming() {
             self.take_in(&mut packets);
@@ -237,6 +246,7 @@ impl Encoder {
         }
         self.finish_work(0, &mut packets);
         self.is_complete = false;
+        self.last_copies = None;
         self.next_key = self.next_number;
         Ok(packets)
     }
@@ -249,8 +259,8 @@ impl Encoder {
     /// Waits until the oldest new frame is ready, and starts to encode those before it if that is
     /// possible now.
     fn take_in(&mut self, packets: &mut Vec<Packet>) {
-        /// A key frame knows the group after it, and one more frame tells that the video goes on.
-        const MOST_WAITING: usize = 1 + GROUP_SIZE;
+        /// So many frames wait before the next one is encoded.
+        const MOST_WAITING: usize = GROUP_SIZE + LOOK_AHEAD;
         let Some(new) = self.incoming.pop_front() else { return };
         self.waiting.push_back(Arc::new(new.finish()));
         while self.waiting.len() > MOST_WAITING {
@@ -295,6 +305,10 @@ impl Encoder {
         }
         // A key frame knows what follows.
         let group_length = if count == 0 { self.next_group(1) } else { count };
+        let mut scene_length = self.count_until_key(1);
+        if self.is_complete {
+            scene_length = scene_length.min(self.waiting.len());
+        }
         let section = Section {
             settings: self.settings.clone(),
             sequence,
@@ -302,7 +316,7 @@ impl Encoder {
             key_number: self.last_key,
             earlier: self.earlier.clone(),
             frames: self.waiting.iter().cloned().collect(),
-            scene_length: self.count_until_key(1),
+            scene_length,
             group_length,
             comparison: Arc::default(),
             importance: OnceLock::new(),
@@ -340,11 +354,24 @@ impl Encoder {
     /// The number of frames until the next key frame. `first` is the index of the first one that
     /// can be a key frame.
     fn count_until_key(&self, first: usize) -> usize {
-        match self.next_key - self.next_number {
+        let is_cut = |&i: &usize| self.waiting[i].starts_scene && !self.is_flash(i);
+        let cut = (first..self.waiting.len()).find(is_cut);
+        let latest = match self.next_key - self.next_number {
             // The very next frame is a key frame, and this looks for the one after that.
             0 if first > 0 => self.key_distance(),
             count => count,
-        }
+        };
+        cut.unwrap_or(usize::MAX).min(latest)
+    }
+
+    /// Whether a frame is different from the one before, but the next one is clearly not.
+    fn is_flash(&self, index: usize) -> bool {
+        let before = index.checked_sub(1).map_or(self.earlier.as_ref(), |i| self.waiting.get(i));
+        let (Some(before), Some(after)) = (before, self.waiting.get(index + 1)) else {
+            return false;
+        };
+        let (motion, _) = guess_near_motion(&after.luma, &before.luma);
+        novelty(&before.luma, &after.luma, &motion) < 0.9
     }
 }
 
@@ -426,6 +453,7 @@ fn check_color(layout: ChromaLayout, color: &ColorInfo) -> Result<(), EncodeErro
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::grid::Grid;
     use crate::Decoder;
 
     /// Numbers that look random, but are the same each time.
@@ -442,6 +470,28 @@ pub(crate) mod tests {
             self.0 ^= self.0 << 17;
             (self.0 >> 20) as usize % limit
         }
+    }
+
+    /// A square picture that is easy to follow: rectangles of different sizes that cover each
+    /// other. All samples are below 200.
+    pub fn rectangles(side: usize, random: &mut Random) -> Grid<u16> {
+        let mut picture = Grid::new(side, side, 100);
+        for _ in 0..side * side / 270 {
+            let (row, column) = (random.below(side - 40), random.below(side - 40));
+            let (height, width) = (8 + random.below(32), 8 + random.below(32));
+            let value = random.below(200) as u16;
+            picture.fill(row..row + height, column..column + width, value);
+        }
+        picture
+    }
+
+    /// Makes a frame of a part of a picture. It is as wide as it is high.
+    pub(super) fn part(picture: &Grid<u16>, row: usize, column: usize, side: usize) -> Original {
+        let rows = (row..row + side).map(|row| picture.row(row, column..column + side));
+        let samples: Vec<u16> = rows.flatten().copied().collect();
+        let (layout, color) = (ChromaLayout::Monochrome, ColorInfo::default());
+        let frame = Frame::new(side, side, 8, layout, color, &[&samples]).unwrap();
+        Original::new(&frame, &Threads::new(1))
     }
 
     const ALL_LAYOUTS: [ChromaLayout; 4] = [
@@ -676,16 +726,16 @@ pub(crate) mod tests {
     /// Each frame is in one packet, and the packets of a group have the frames that others need.
     #[test]
     fn groups() {
-        let frames = moving_frames(22, (32, 32), 8, ChromaLayout::Yuv420);
+        let frames = moving_frames(38, (128, 128), 8, ChromaLayout::Yuv420);
         let settings = EncoderSettings { speed: 9, threads: 1, ..Default::default() };
         let mut encoder = Encoder::new(settings).unwrap();
         let mut packets = Vec::new();
         for (i, frame) in frames.iter().enumerate() {
             let new = encoder.encode(frame).unwrap();
-            // A key frame needs the group after it, and both need to know that the video goes on.
+            // Each group needs to know the next one, and the key frame does too.
             let expected = match i {
-                17 => 1,
-                18 => 16,
+                32 => 1,
+                33 => 16,
                 _ => 0,
             };
             assert_eq!(new.len(), expected);
@@ -698,7 +748,7 @@ pub(crate) mod tests {
             .map(|packet| packet.contents.iter().map(|frame| frame.layer).collect())
             .collect();
         assert_eq!(layers[..5], [vec![0], vec![1, 2, 3, 4, 5], vec![], vec![5], vec![]]);
-        assert_eq!(layers[17..], [vec![1, 2, 3], vec![], vec![3], vec![4], vec![]]);
+        assert_eq!(layers[33..], [vec![1, 2, 3], vec![], vec![3], vec![4], vec![]]);
         // Another video can follow.
         assert!(encoder.encode(&frames[0]).unwrap().is_empty());
         assert_eq!(encoder.finish().unwrap()[0].contents[0].layer, 0);

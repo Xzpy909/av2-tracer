@@ -30,13 +30,18 @@ use crate::motion::MotionField;
 use crate::obu::Layer;
 use crate::tile::{keeps_cdfs, start_cdfs, Decoded, FilterChoices, FrameContext, Tile};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// A frame as it was before.
 pub(super) struct Original {
     /// The samples. The planes are filled up to whole superblocks with those at the edges.
     pub picture: Picture,
     /// Copies of the luma samples for finding motion.
-    pub luma: Pyramid,
+    pub luma: Arc<Pyramid>,
+    /// Whether this frame shows something else than the one before.
+    pub starts_scene: bool,
+    /// How things seem to have moved since the frame before, if there is one.
+    pub motion: Option<Guesses>,
 }
 
 impl Original {
@@ -45,8 +50,9 @@ impl Original {
         let (bit_depth, layout, color) = (frame.bit_depth(), frame.layout(), frame.color());
         let planes = fill_up(frame, &size);
         let sides = (4 * size.columns, 4 * size.rows);
-        let luma = Pyramid::new(&planes[0], sides, bit_depth, threads);
-        Original { picture: Picture { size, bit_depth, layout, color, planes }, luma }
+        let luma = Arc::new(Pyramid::new(&planes[0], sides, bit_depth, threads));
+        let picture = Picture { size, bit_depth, layout, color, planes };
+        Original { picture, luma, starts_scene: false, motion: None }
     }
 }
 

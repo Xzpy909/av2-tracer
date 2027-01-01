@@ -32,6 +32,8 @@ pub(crate) trait Simd: FloatSimd {
     /// Places in [`Simd::Eights`].
     type Places: Copy;
     type Sixteens: Sixteens;
+    /// A block with 8x8 samples.
+    type Block: Copy;
 
     /// Repeats two numbers in turns.
     fn pairs(self, first: i16, second: i16) -> Self::Shorts;
@@ -68,6 +70,19 @@ pub(crate) trait Simd: FloatSimd {
     fn load_sixteens(self, values: &[u8; 16]) -> Self::Sixteens;
     /// Turns each of the lowest 16 bits into a number, which is 255 if the bit is set and 0 if not.
     fn spread(self, bits: u32) -> Self::Sixteens;
+
+    /// Loads a block whose rows have the distance `stride`.
+    fn load_block(self, samples: &[u8], stride: usize) -> Self::Block;
+    /// Compares a block with the blocks at 8 places next to each other in other samples. Adds up the
+    /// absolute differences and the price of each place. Gives the lowest sum, and the first place
+    /// that has it.
+    fn find_closest(
+        self,
+        block: Self::Block,
+        others: &[u8],
+        stride: usize,
+        prices: &[u16; 8],
+    ) -> (u16, usize);
 }
 
 /// Makes vectors of numbers with a fraction.
@@ -363,6 +378,18 @@ mod tests {
         }
     }
 
+    /// The same for the search for a block.
+    #[inline(always)]
+    fn use_block<S: Simd>(simd: S, a: &[u8], b: &[u8], results: &mut Vec<i32>) {
+        for (stride, other_stride) in [(8, 16), (11, 30)] {
+            let block = simd.load_block(a, stride);
+            for prices in [[0; 8], [900, 0, 20, 30, 0, 60, 70, 65000], [u16::MAX; 8]] {
+                let (sum, place) = simd.find_closest(block, b, other_stride, &prices);
+                results.extend([i32::from(sum), place as i32]);
+            }
+        }
+    }
+
     /// The same for small vectors, and for functions that go with them.
     #[inline(always)]
     fn use_small<S: Simd>(simd: S, a: &[i16; 16], bytes: &[u8; 16], results: &mut Vec<i32>) {
@@ -430,6 +457,7 @@ mod tests {
     dispatch! {
         fn with_best(a: &[i16], b: &[i16], results: &mut Vec<i16>) = use_everything;
         fn bytes_with_best(a: &[u8], b: &[u8], results: &mut Vec<i32>) = use_bytes;
+        fn block_with_best(a: &[u8], b: &[u8], results: &mut Vec<i32>) = use_block;
         fn small_with_best(a: &[i16; 16], bytes: &[u8; 16], results: &mut Vec<i32>) = use_small;
     }
 
@@ -457,6 +485,15 @@ mod tests {
             use_bytes(Portable, &a, &b, &mut portable);
             assert_eq!(best, portable);
             assert!(best.iter().any(|&sum| sum > 0));
+
+            let bytes = |factor: i32| -> Vec<u8> {
+                (0..256).map(|i| (((i + 1) * factor) >> 2) as u8).collect()
+            };
+            let (c, d) = (bytes(factors.0), bytes(factors.1));
+            let (mut best, mut portable) = (Vec::new(), Vec::new());
+            block_with_best(&c, &d, &mut best);
+            use_block(Portable, &c, &d, &mut portable);
+            assert_eq!(best, portable);
 
             let (mut best, mut portable) = (Vec::new(), Vec::new());
             small_with_best(&few, first(&a), &mut best);

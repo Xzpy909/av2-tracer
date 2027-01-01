@@ -46,6 +46,7 @@ impl Simd for Portable {
     type Eights = Shorts8;
     type Places = Vector<u8, 8>;
     type Sixteens = Bytes16;
+    type Block = [[u8; 8]; 8];
 
     #[inline(always)]
     fn pairs(self, first: i16, second: i16) -> Shorts16 {
@@ -126,6 +127,37 @@ impl Simd for Portable {
     #[inline(always)]
     fn spread(self, bits: u32) -> Bytes16 {
         vector!(|i| if bits >> i & 1 > 0 { 255 } else { 0 })
+    }
+
+    #[inline(always)]
+    fn load_block(self, samples: &[u8], stride: usize) -> [[u8; 8]; 8] {
+        std::array::from_fn(|y| *first(&samples[y * stride..]))
+    }
+
+    #[inline(always)]
+    fn find_closest(
+        self,
+        block: [[u8; 8]; 8],
+        others: &[u8],
+        stride: usize,
+        prices: &[u16; 8],
+    ) -> (u16, usize) {
+        let mut sums = *prices;
+        for (y, row) in block.iter().enumerate() {
+            let others: &[u8; 16] = first(&others[y * stride..]);
+            for x in 0..8 {
+                for i in 0..8 {
+                    sums[i] = sums[i].saturating_add(row[x].abs_diff(others[x + i]).into());
+                }
+            }
+        }
+        let mut best = (sums[0], 0);
+        for i in 1..8 {
+            if sums[i] < best.0 {
+                best = (sums[i], i);
+            }
+        }
+        best
     }
 }
 

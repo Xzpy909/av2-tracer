@@ -22,9 +22,9 @@ pub(super) struct SmallPlane {
     pub height: usize,
 }
 
-/// The luma plane of a frame, and copies that are 2, 4 and 8 times smaller.
+/// The luma plane of a frame, and copies that are 2, 4, 8 and 16 times smaller.
 pub(super) struct Pyramid {
-    pub planes: [SmallPlane; 4],
+    pub planes: [SmallPlane; 5],
 }
 
 /// The luma plane of a frame that others are predicted from.
@@ -71,12 +71,23 @@ impl SmallPlane {
     /// Whether a square is inside of the plane and its border. It has a position and a size, and
     /// needs some more samples on each side.
     #[inline]
-    pub fn has_square(&self, (row, column): (i32, i32), size: usize, more: usize) -> bool {
-        let is_inside = |start: i32, end: usize| {
+    pub fn has_square(&self, place: (i32, i32), size: usize, more: usize) -> bool {
+        self.has_block(place, (size, size), more)
+    }
+
+    /// The same for a block with a width and a height.
+    #[inline]
+    pub fn has_block(
+        &self,
+        (row, column): (i32, i32),
+        (width, height): (usize, usize),
+        more: usize,
+    ) -> bool {
+        let is_inside = |start: i32, length: usize, end: usize| {
             start >= more as i32 - BORDER as i32
-                && start + (size + more) as i32 <= (end + BORDER) as i32
+                && start + (length + more) as i32 <= (end + BORDER) as i32
         };
-        is_inside(row, self.height) && is_inside(column, self.width)
+        is_inside(row, height, self.height) && is_inside(column, width, self.width)
     }
 
     /// The same plane in half of the size. Each sample is the average of four.
@@ -130,7 +141,8 @@ impl Pyramid {
         let half = full.half(threads);
         let quarter = half.half(threads);
         let eighth = quarter.half(threads);
-        Pyramid { planes: [full, half, quarter, eighth] }
+        let sixteenth = eighth.half(threads);
+        Pyramid { planes: [full, half, quarter, eighth, sixteenth] }
     }
 }
 

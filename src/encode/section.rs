@@ -8,8 +8,7 @@ use super::bits::write_obu;
 use super::effort::{Effort, Kind};
 use super::frame::{Earlier, Encoded, Original, Task};
 use super::group::{self, KeptFrame, PlannedFrame, PlannedSlots, Step};
-use super::importance::{self, Comparison, Importance};
-use super::pyramid::Pyramid;
+use super::importance::{self, Comparison, Importance, Later};
 use super::quality::step_size;
 use super::threads::{Job, Threads};
 use super::{headers, write_start, EncodedFrame, EncoderSettings, ImageProgress, Packet, Progress};
@@ -184,9 +183,8 @@ impl Section {
         let is_ready = move || !is_started || same.comparison.get().is_some();
         threads.start(self.rank(0), is_ready, move |threads| {
             let comparison = section.comparison.get_or_init(|| section.compare(first, threads));
-            let end = first + section.group_length;
-            let goes_on = section.frames.len().min(section.scene_length) > end;
-            let is_new = section.importance.set(comparison.importance(goes_on)).is_ok();
+            let later = section.look_further(first, threads);
+            let is_new = section.importance.set(comparison.importance(later.as_ref())).is_ok();
             debug_assert!(is_new);
         })
     }
@@ -200,13 +198,23 @@ impl Section {
     /// Finds out how the frames of a group depend on each other, and on the one before them.
     fn compare(&self, first: usize, threads: &Threads) -> Comparison {
         let frames = (first..=first + self.group_length).map(|index| self.frame_before(index));
-        let lumas: Vec<&Pyramid> = frames.map(|frame| &frame.luma).collect();
-        let step = step_size(self.quantizer().min(255) as usize, 0, 8);
-        Comparison::new(&lumas, step, threads)
+        Comparison::new(&frames.collect::<Vec<_>>(), self.step(), threads)
+    }
+
+    /// Finds out how the scene goes on after a group.
+    fn look_further(&self, first: usize, threads: &Threads) -> Option<Later> {
+        let end = first + self.group_length;
+        let around = [first, end].map(|index| self.frame_before(index));
+        Later::new(around, &self.frames[end..], self.scene_length - end, self.step(), threads)
     }
 
     fn quantizer(&self) -> i32 {
         i32::from(self.settings.quantizer) + QUANTIZER_CHANGE
+    }
+
+    /// The usual size of the steps between levels, in samples with 8 bits.
+    fn step(&self) -> f32 {
+        step_size(self.quantizer().min(255) as usize, 0, 8)
     }
 
     /// Encodes a frame. Those that it is predicted from have to be there.

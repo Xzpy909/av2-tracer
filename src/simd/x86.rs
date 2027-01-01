@@ -65,6 +65,7 @@ impl Simd for Avx2 {
     type Eights = Shorts8;
     type Places = Places8;
     type Sixteens = Bytes16;
+    type Block = [__m256i; 4];
 
     #[inline(always)]
     fn pairs(self, first: i16, second: i16) -> Shorts16 {
@@ -181,6 +182,53 @@ impl Simd for Avx2 {
             let all = _mm_shuffle_epi8(_mm_cvtsi32_si128(bits as i32), order);
             Bytes16(_mm_cmpeq_epi8(_mm_and_si128(all, single), single))
         )
+    }
+
+    #[inline(always)]
+    fn load_block(self, samples: &[u8], stride: usize) -> [__m256i; 4] {
+        let mut block = [run!(_mm256_setzero_si256()); 4];
+        for (i, pair) in block.iter_mut().enumerate() {
+            let above: &[u8; 8] = first(&samples[2 * i * stride..]);
+            let below: &[u8; 8] = first(&samples[(2 * i + 1) * stride..]);
+            // Each half has one of two rows, and only needs its first 8 bytes.
+            *pair = run!(_mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_loadl_epi64(above.as_ptr().cast())),
+                _mm_loadl_epi64(below.as_ptr().cast()),
+            ));
+        }
+        block
+    }
+
+    #[inline(always)]
+    fn find_closest(
+        self,
+        block: [__m256i; 4],
+        others: &[u8],
+        stride: usize,
+        prices: &[u16; 8],
+    ) -> (u16, usize) {
+        let mut sums = run!(_mm256_setzero_si256());
+        for (i, rows) in block.into_iter().enumerate() {
+            let above: &[u8; 16] = first(&others[2 * i * stride..]);
+            let below: &[u8; 16] = first(&others[(2 * i + 1) * stride..]);
+            run! {
+                let others = _mm256_inserti128_si256::<1>(
+                    _mm256_castsi128_si256(_mm_loadu_si128(above.as_ptr().cast())),
+                    _mm_loadu_si128(below.as_ptr().cast()),
+                );
+                // The left half of each row, and then the right one
+                sums = _mm256_add_epi16(sums, _mm256_mpsadbw_epu8::<0b000_000>(others, rows));
+                sums = _mm256_add_epi16(sums, _mm256_mpsadbw_epu8::<0b101_101>(others, rows));
+            }
+        }
+        let lowest = run! {
+            let (above, below) =
+                (_mm256_castsi256_si128(sums), _mm256_extracti128_si256::<1>(sums));
+            let prices = _mm_loadu_si128(prices.as_ptr().cast());
+            let sums = _mm_adds_epu16(_mm_add_epi16(above, below), prices);
+            _mm_cvtsi128_si32(_mm_minpos_epu16(sums)) as u32
+        };
+        (lowest as u16, (lowest >> 16) as usize)
     }
 }
 
