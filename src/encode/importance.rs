@@ -175,12 +175,7 @@ fn positions(count: usize) -> Vec<Position> {
 impl Later {
     /// Looks at the frames of the scene that follow after a group, which ends with `last`. There are
     /// `count` of them until the scene ends, and `next` are the first ones.
-    pub fn new(
-        last: &Original,
-        next: &[Arc<Original>],
-        count: usize,
-        step: f32,
-    ) -> Option<Self> {
+    pub fn new(last: &Original, next: &[Arc<Original>], count: usize, step: f32) -> Option<Self> {
         let known = count.min(next.len()).min(LOOK_AHEAD);
         let end = &next[known.checked_sub(1)?];
         let guesses = guess_motion(&end.luma, &last.luma);

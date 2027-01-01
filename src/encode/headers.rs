@@ -605,12 +605,16 @@ fn write_with_blocks(
         if header.segmentation.enabled {
             w.bits(0, 2);
         }
-        let [y, u, _] = quantization.large_matrix_levels;
+        let [y, u, v] = quantization.large_matrix_levels;
         w.bits(y.into(), 4);
         if sequence.info.layout.planes() > 1 {
-            w.flag(u == y);
-            if u != y {
+            let is_same = [u, v] == [y; 2];
+            w.flag(is_same);
+            if !is_same {
                 w.bits(u.into(), 4);
+            }
+            if !is_same && sequence.transform.separate_uv_delta {
+                w.bits(v.into(), 4);
             }
         }
     }
@@ -662,15 +666,20 @@ fn write_quantization(w: &mut BitWriter, sequence: &SequenceHeader, settings: &Q
     let tools = &sequence.transform;
     let bits = if sequence.info.bit_depth == 8 { 8 } else { 9 };
     w.bits(settings.base_index as u32, bits);
-    let mut write_change = |change: i32| {
-        w.flag(change != 0);
-        if change != 0 {
-            w.signed(change, 7);
-        }
-    };
-    debug_assert!(tools.equal_ac_dc && !tools.separate_uv_delta);
+    debug_assert!(tools.equal_ac_dc);
     if sequence.info.layout.planes() > 1 && tools.frame_uv_ac {
-        write_change(settings.ac_change[1] - tools.base_uv_ac);
+        let [_, u, v] = settings.ac_change;
+        debug_assert!(u == v || tools.separate_uv_delta);
+        if tools.separate_uv_delta {
+            w.flag(u != v);
+        }
+        for change in [u, v].into_iter().take(if u == v { 1 } else { 2 }) {
+            let change = change - tools.base_uv_ac;
+            w.flag(change != 0);
+            if change != 0 {
+                w.signed(change, 7);
+            }
+        }
     }
 }
 
@@ -1035,6 +1044,8 @@ mod tests {
                     let mut sequence =
                         sequence_header(size, bit_depth, layout, key_distance, &effort);
                     let single = sequence.single_picture;
+                    let is_different = layout != Monochrome && i % 2 == 0;
+                    sequence.transform.separate_uv_delta = is_different;
                     let parsed = SequenceHeader::parse(&write_sequence(&sequence)).unwrap();
                     assert_eq!(parsed, sequence);
                     if single {
@@ -1045,14 +1056,15 @@ mod tests {
                     let change = if has_chroma { [0, -3, 5, 40, -64, 0, 1][i] } else { 0 };
                     let [y, color] = [[1, 1], [15, 6], [14, 0]][i % 3];
                     let color = if has_chroma { color } else { y };
-                    let levels = [y, color, color];
+                    let more = i32::from(is_different && i > 0);
+                    let levels = [y, color, color + more as u8];
                     let has_matrices = [true, true, false, false, true, true, false][i];
                     let mut matrix_levels = [[MATRIX_NONE; 3]; 16];
                     matrix_levels[..sequence.max_segments].fill(levels);
                     let quantization = Quantization {
                         base_index: [1, 40, 255, 0, 100, 7, 77][i].min(max_index(bit_depth)),
-                        dc_change: [0, change, change],
-                        ac_change: [0, change, change],
+                        dc_change: [0, change, change + 2 * more],
+                        ac_change: [0, change, change + 2 * more],
                         block_change_shift: [None, Some(2), None, None, Some(0), None, None][i],
                         matrix_levels: has_matrices.then_some(matrix_levels),
                         large_matrix_levels: if has_matrices { levels } else { [0; 3] },

@@ -406,6 +406,7 @@ impl FilterSearch<'_> {
         let luma = &source.luma_for_chroma;
         let (mut row, mut waiting) = (Samples::default(), Samples::default());
         let width = area.x.len();
+        let (shift_x, shift_y) = self.sequence.info.layout.shifts();
         for y in area.y.clone() {
             let place = (area.x.start, y);
             let (own, others) = row.changes.split_at_mut(CHROMA_PLACES.len());
@@ -413,7 +414,8 @@ impl FilterSearch<'_> {
             changes_from_luma(luma, place, width, others);
             self.find_errors(plane, samples, y, &area.x, None, &mut row.errors);
             for start in (0..width).step_by(4) {
-                let weight = self.visibility_at(plane, (area.x.start + start, y));
+                let place = ((area.x.start + start) << shift_x, y << shift_y);
+                let weight = self.visibility_at(plane, place);
                 sums.add_later(&row, start, weight, &mut waiting);
             }
         }

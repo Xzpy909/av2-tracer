@@ -2,6 +2,7 @@
 //! blocks, chooses filters, and writes all of it.
 
 use super::cleaning::{clean, Others};
+use super::color::Eye;
 use super::copies::Finished;
 use super::effort::Effort;
 use super::filters::FilterSearch;
@@ -11,7 +12,7 @@ use super::motion::{guess_motion, Guesses};
 use super::plan::{Plan, Writer};
 use super::progress::ImageProgress;
 use super::pyramid::{Pyramid, Reference};
-use super::quality::{self, bit_price, choose_index, FrameQuality, Segments};
+use super::quality::{self, bit_price, choose_index, FrameQuality, Segments, Weights};
 use super::repeats::Repeats;
 use super::rows::Rows;
 use super::search::{MotionSources, SearchedReference};
@@ -139,7 +140,7 @@ impl Task<'_> {
     fn encode(
         &self,
         repeats: Option<Repeats>,
-        weights: Grid<f32>,
+        weights: Weights,
         quantization: Quantization,
     ) -> Result<Encoded, EncodeError> {
         let Task { original, effort, threads, progress, .. } = *self;
@@ -182,7 +183,7 @@ impl Task<'_> {
             let choice_bits = sequence.motion.block_vector_bits;
             header.block_copy = Some(BlockCopy { choice_bits, whole_samples: true });
         }
-        let segments = Segments::new(&header.quantization, &weights, bit_depth);
+        let segments = Segments::new(&header.quantization, &weights.luma, bit_depth);
         header.segmentation = segments.header();
         let quality = FrameQuality { weights, segments };
         let earlier = self.earlier.iter().flat_map(|earlier| earlier.references);
@@ -301,13 +302,13 @@ impl Task<'_> {
 
     /// Chooses how much errors count in each part of the frame, and the usual steps between the
     /// levels of coefficients.
-    fn choose_quality(&self, repeats: Option<&Repeats>) -> (Grid<f32>, Quantization) {
+    fn choose_quality(&self, repeats: Option<&Repeats>) -> (Weights, Quantization) {
         let (sequence, threads, size) = (self.sequence, self.threads, self.size());
-        let Picture { color, bit_depth, planes: ref source, .. } = self.original.picture;
+        let Picture { color, layout, bit_depth, planes: ref source, .. } = self.original.picture;
         let Some(quantizer) = self.quantizer else {
             let [rows, columns] = [size.1, size.0].map(|size| size.next_multiple_of(256));
-            let weights = Grid::new(rows / WEIGHT_SIZE, columns / WEIGHT_SIZE, 1.0);
-            return (weights, Quantization::default());
+            let luma = Grid::new(rows / WEIGHT_SIZE, columns / WEIGHT_SIZE, 1.0);
+            return (Weights { luma, color: None }, Quantization::default());
         };
         let is_picture = sequence.single_picture;
         let masking = match (repeats, is_picture) {
@@ -315,7 +316,9 @@ impl Task<'_> {
             (_, true) => Masking::PHOTO,
             (_, false) => Masking::VIDEO,
         };
-        let mut weights = visibility::weights(&source[0], size, bit_depth, masking, threads);
+        let masking = masking.adapted_to(color.transfer);
+        let visible = visibility::weights(&source[0], size, bit_depth, masking, threads);
+        let mut weights = visible.clone();
         let mut usual = index_of(quantizer, bit_depth);
         if let Some(importance) = self.importance {
             // This counts for luma and color, but what the eye sees is different for them.
@@ -337,8 +340,17 @@ impl Task<'_> {
         let texture = (is_picture && repeats.is_none())
             .then(|| fine_texture(&source[0], &weights, size, bit_depth));
         let index = choose_index(usual, &mut weights, bit_depth);
-        let is_rgb = color.matrix == 0;
-        (weights, quality::quantization(sequence, is_rgb, index, usual, texture))
+        let mut quantization = quality::quantization(sequence, &color, index, usual, texture);
+        let mut of_color = None;
+        if let (false, Some(eye)) = (is_picture, Eye::new(&color, layout)) {
+            let step = quality::step_size(index, 0, bit_depth) / f32::from(1u16 << (bit_depth - 8));
+            quality::change_color_steps(&mut quantization, |usual| {
+                let quality = eye.judge(self.original, [&visible, &weights], step, usual, threads);
+                of_color = Some(quality.weights);
+                quality.steps
+            });
+        }
+        (Weights { luma: weights, color: of_color }, quantization)
     }
 }
 
@@ -363,7 +375,8 @@ fn roughen(
             let rows = row << shift_y..(row + 1) << shift_y;
             let columns = column << shift_x..(column + 1) << shift_x;
             let count = (rows.len() * columns.len()) as f32;
-            let weights = rows.flat_map(|row| quality.weights.row(row, columns.clone()));
+            let weights = quality.weights.of(plane);
+            let weights = rows.flat_map(|row| weights.row(row, columns.clone()));
             step / (weights.sum::<f32>() / count).sqrt()
         };
         search::draft::roughen(source, rows, step_of, max)

@@ -162,7 +162,7 @@ impl MotionDraft {
             if !tile.is_visible(&Part::for_draft(place, node.size)) {
                 return 0.0;
             }
-            let weight = Search::average(tile.symbols.weights, place, node.size);
+            let weight = Search::average(&tile.symbols.weights.luma, place, node.size);
             DIFFERENCE_PRICE * weight.sqrt() / step
         }));
         let effort = &tile.symbols.effort;
@@ -560,7 +560,7 @@ fn compare(
     let scale = &search.scales[plane];
     let average = energy(differences) * scale.weight;
     let plain = match parts {
-        Some(parts) => parts.energy(search.weights, differences) * scale.usual_weight,
+        Some(parts) => parts.energy(search.weights.of(plane), differences) * scale.usual_weight,
         None => average,
     };
     let lost = if is_long { search.shrink(size, plane) } else { 0.0 };

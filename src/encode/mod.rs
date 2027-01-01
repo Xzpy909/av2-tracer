@@ -2,6 +2,7 @@
 
 mod bits;
 mod cleaning;
+mod color;
 mod copies;
 mod effort;
 mod fades;
@@ -223,7 +224,8 @@ impl Encoder {
         let (bit_depth, layout) = (self.settings.bit_depth.unwrap_or(10), frame.layout());
         let effort = Effort::new(self.settings.speed, Kind::Video);
         let distance = Some(self.key_distance());
-        let sequence = headers::sequence_header(size, bit_depth, layout, distance, &effort);
+        let mut sequence = headers::sequence_header(size, bit_depth, layout, distance, &effort);
+        sequence.transform.separate_uv_delta = has_two_colors(frame);
         headers::check_size(&sequence)?;
         let format = (sequence, frame.color());
         if *self.format.get_or_insert_with(|| format.clone()) != format {
@@ -417,6 +419,11 @@ pub(crate) fn encode_image(
     Ok((encoded.sequence.info, data))
 }
 
+/// Whether U and V should have steps of their own.
+fn has_two_colors(frame: &Frame) -> bool {
+    frame.color().is_hdr() && frame.layout() != ChromaLayout::Monochrome
+}
+
 /// Encodes a frame as a single picture. Also gives all the data that a decoder needs.
 fn encode_picture(
     frame: &Frame,
@@ -429,7 +436,9 @@ fn encode_picture(
     let size = (frame.width(), frame.height());
     let kind = if quantizer.is_none() { Kind::ExactPicture } else { Kind::Picture };
     let effort = Effort::new(speed, kind);
-    let sequence = headers::sequence_header(size, frame.bit_depth(), frame.layout(), None, &effort);
+    let (bit_depth, layout) = (frame.bit_depth(), frame.layout());
+    let mut sequence = headers::sequence_header(size, bit_depth, layout, None, &effort);
+    sequence.transform.separate_uv_delta = has_two_colors(frame);
     let task = Task {
         original: &Original::new(frame, threads),
         others: None,
@@ -483,6 +492,7 @@ fn check_color(layout: ChromaLayout, color: &ColorInfo) -> Result<(), EncodeErro
 pub(crate) mod tests {
     use super::*;
     use crate::grid::Grid;
+    use crate::header::{HLG, PQ};
     use crate::Decoder;
 
     /// Numbers that look random, but are the same each time.
@@ -685,6 +695,27 @@ pub(crate) mod tests {
                         EncoderSettings { quantizer, speed, ..Default::default() },
                     );
                 }
+            }
+        }
+    }
+
+    /// The steps for color and their weights are different in each frame of an HDR video.
+    #[test]
+    fn hdr_videos() {
+        for (transfer, layout) in [PQ, HLG, PQ].into_iter().zip(&ALL_LAYOUTS[1..]) {
+            for (count, size) in [(2, (9, 70)), (5, (130, 70))] {
+                let color = ColorInfo { transfer, full_range: count == 2, ..ColorInfo::HDR };
+                let frames = moving_frames(count, size, 10, *layout);
+                let frames: Vec<Frame> = frames
+                    .iter()
+                    .map(|frame| {
+                        let samples = frame.planes().map(|plane| plane.rows().flatten().copied());
+                        let planes: Vec<Vec<u16>> = samples.map(Iterator::collect).collect();
+                        let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
+                        Frame::new(size.0, size.1, 10, *layout, color, &planes).unwrap()
+                    })
+                    .collect();
+                check_video(&frames, EncoderSettings { speed: 5, ..Default::default() });
             }
         }
     }

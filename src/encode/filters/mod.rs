@@ -6,6 +6,7 @@ mod offsets;
 mod restoration;
 
 use super::effort::Effort;
+use super::quality::Weights;
 use super::threads::Threads;
 use super::visibility::WEIGHT_SIZE;
 use crate::filter::restoration::stripes;
@@ -23,7 +24,7 @@ pub(super) struct FilterSearch<'a> {
     /// How many bits a squared error is worth in each plane, where the visibility is 1.
     pub weights: [f32; 3],
     /// How much errors count in each square of 8x8 luma samples.
-    pub visibility: &'a Grid<f32>,
+    pub visibility: &'a Weights,
     pub effort: &'a Effort,
     pub threads: &'a Threads,
 }
@@ -65,12 +66,10 @@ impl FilterSearch<'_> {
         decoded.planes = planes;
     }
 
-    /// How much errors count at a place in a plane.
+    /// How much errors in a plane count at a place, which is that of the same part of luma.
     #[inline]
     fn visibility_at(&self, plane: usize, (x, y): (usize, usize)) -> f32 {
-        let (shift_x, shift_y) =
-            if plane > 0 { self.sequence.info.layout.shifts() } else { (0, 0) };
-        self.visibility[((y << shift_y) / WEIGHT_SIZE, (x << shift_x) / WEIGHT_SIZE)]
+        self.visibility.of(plane)[(y / WEIGHT_SIZE, x / WEIGHT_SIZE)]
     }
 
     /// Calls a function for all stripes that restoration and the guided detail filter work on, with

@@ -52,7 +52,7 @@ impl Parts {
             columns: columns.start / UNITS..columns.end / UNITS,
             width: WEIGHT_SIZE >> shift_x,
             height: WEIGHT_SIZE >> shift_y,
-            average: Search::average(tile.symbols.weights, (row, column), size),
+            average: Search::average(tile.symbols.weights.of(plane), (row, column), size),
         })
     }
 
@@ -71,6 +71,7 @@ impl Parts {
     /// The same for the differences between the source and what was just decoded.
     fn energy_of_errors(&self, tile: &Tile<Search>) -> f32 {
         let search = &tile.symbols;
+        let weights = search.weights.of(self.plane);
         let samples = self.columns.start * self.width..self.columns.end * self.width;
         let mut sum = 0.0;
         for row in self.rows.clone() {
@@ -83,7 +84,7 @@ impl Parts {
                     _ => add_errors::<{ WEIGHT_SIZE / 2 }>(&mut errors, source, decoded),
                 }
             }
-            sum += self.weigh(search.weights, row, errors.map(|error| error as f32));
+            sum += self.weigh(weights, row, errors.map(|error| error as f32));
         }
         sum
     }

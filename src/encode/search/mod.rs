@@ -30,7 +30,7 @@ mod trellis;
 use super::effort::Effort;
 use super::plan::{Modes, Plan, PlanReader};
 use super::progress::ImageProgress;
-use super::quality::{bit_price, Segments};
+use super::quality::{bit_price, Segments, Weights};
 use super::symbol::{bits_of, BitCounter};
 use super::transform::{shrink, Buffers};
 use super::visibility::WEIGHT_SIZE;
@@ -93,7 +93,7 @@ pub(super) struct Search<'a> {
     /// About how many bits the details in each square of 8x8 samples take, by plane.
     details: &'a [Grid<f32>],
     /// How much errors count in each square of 8x8 luma samples.
-    weights: &'a Grid<f32>,
+    weights: &'a Weights,
     segments: &'a Segments,
     /// The number of the segment of the current block.
     segment: u8,
@@ -139,7 +139,7 @@ impl<'a> Search<'a> {
         source: &'a [Grid<u16>],
         rough: &'a [Grid<u16>],
         details: &'a [Grid<f32>],
-        weights: &'a Grid<f32>,
+        weights: &'a Weights,
         segments: &'a Segments,
         effort: &Effort,
         progress: &'a ImageProgress,
@@ -191,19 +191,23 @@ impl<'a> Search<'a> {
 
     /// Prepares for a block without knowing the segments of the blocks around it.
     fn start_draft(&mut self, place: (usize, usize), size: BlockSize) {
-        let weight = Self::average(self.weights, place, size);
+        let weight = Self::average(&self.weights.luma, place, size);
         self.start_block(place, size, self.segments.find(weight) as u8);
     }
 
     /// Prepares for a block in a certain segment: finds out how much its errors count.
     fn start_block(&mut self, place: (usize, usize), size: BlockSize, segment: u8) {
-        let weight = Self::average(self.weights, place, size);
+        let weight = Self::average(&self.weights.luma, place, size);
         self.segment = segment;
         let steps = self.segments.steps[usize::from(self.segment)];
         let price = bit_price(self.motion_sources.is_some());
-        let root = weight.sqrt();
         for (plane, scale) in self.scales.iter_mut().enumerate() {
             let (step, usual) = (steps[plane], self.segments.usual_steps[plane]);
+            let weight = match &self.weights.color {
+                Some(color) if plane > 0 => Self::average(&color[plane - 1], place, size),
+                _ => weight,
+            };
+            let root = weight.sqrt();
             let usual_weight = 1.0 / (price * usual * usual);
             let weight = weight * usual_weight;
             *scale = PlaneScale {
@@ -469,7 +473,7 @@ fn try_partition(
 fn choose_segment(tile: &Tile<Search>, block: &Block) -> u8 {
     let search = &tile.symbols;
     let place = (block.row, block.column);
-    let weight = Search::average(search.weights, place, block.size);
+    let weight = Search::average(&search.weights.luma, place, block.size);
     let best = search.segments.find(weight) as u8;
     let (expected, context) = tile.predict_segment(block);
     if best == expected {
