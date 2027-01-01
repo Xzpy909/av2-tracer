@@ -20,11 +20,13 @@ const UNITS: usize = 16;
 pub struct Directions {
     /// How well the edges of each square fit to the directions.
     units: Vec<[f32; DIRECTIONS]>,
+    /// The samples of the superblock, until its directions are found.
+    waiting: Option<(Range<usize>, Range<usize>)>,
 }
 
 impl Default for Directions {
     fn default() -> Self {
-        Directions { units: vec![[0.0; DIRECTIONS]; UNITS * UNITS] }
+        Directions { units: vec![[0.0; DIRECTIONS]; UNITS * UNITS], waiting: None }
     }
 }
 
@@ -35,8 +37,20 @@ fn angle(direction: usize) -> i32 {
 }
 
 impl Directions {
+    /// Starts with another superblock. Many of them do not need any directions.
+    pub fn start(&mut self, rows: Range<usize>, columns: Range<usize>) {
+        self.waiting = Some((rows, columns));
+    }
+
+    /// Looks at the samples of the superblock, if that has not happened yet.
+    pub fn prepare(&mut self, source: &Grid<u16>) {
+        if let Some(samples) = self.waiting.take() {
+            self.find(source, samples);
+        }
+    }
+
     /// Looks at the samples of a superblock.
-    pub fn find(&mut self, source: &Grid<u16>, (rows, columns): (Range<usize>, Range<usize>)) {
+    fn find(&mut self, source: &Grid<u16>, (rows, columns): (Range<usize>, Range<usize>)) {
         // How strong the edges with each angle are. There are two more places on both sides that
         // repeat those from the other end.
         const SIDES: usize = 2;

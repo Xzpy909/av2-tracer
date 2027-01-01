@@ -13,12 +13,15 @@ use super::pairs::PairSearch;
 use super::previews::{Origin, Previews};
 use super::{try_block, Search, TOO_MUCH};
 use crate::block::{reference, BlockSize, InterpolationFilter, TxSize, TxType, Vector};
-use crate::encode::plan::Modes;
+use crate::encode::plan::{Modes, Motion};
 use crate::encode::transform::transform;
 use crate::tile::{Block, Part, Tile, Tree};
 
 /// The most ways that are remembered for a block.
 pub const MOST_WAYS: usize = 4;
+
+/// The most ways that are looked at closely before that.
+const MOST_LISTED: usize = 6;
 
 /// A way to predict a block from one or two other frames.
 #[derive(Clone, Copy, Debug)]
@@ -93,9 +96,13 @@ pub struct MotionDraft {
     pub(super) costs: Option<MotionCosts>,
     cells: Cells,
     ways: Vec<Way>,
+    /// The best ways to predict each block, and how many there are.
+    lists: Vec<([Way; MOST_LISTED], usize)>,
     /// Room for the samples of a plane, and of the second prediction for it.
     mixed: Box<[u16; 64 * 64]>,
     second: Box<[u16; 64 * 64]>,
+    /// The differences of a block before they are split.
+    differences: Vec<f32>,
 }
 
 impl Default for MotionDraft {
@@ -107,14 +114,19 @@ impl Default for MotionDraft {
             costs: None,
             cells: Cells::default(),
             ways: Vec::new(),
+            lists: Vec::new(),
             mixed: Box::new([0; 64 * 64]),
             second: Box::new([0; 64 * 64]),
+            differences: Vec::new(),
         }
     }
 }
 
 /// How much one absolute difference between samples costs compared to the step between levels.
 const DIFFERENCE_PRICE: f32 = 3.0;
+
+/// How many bits a block with a new vector takes about, besides those for the vector.
+const OTHER_BITS: f32 = 2.0;
 
 /// The vectors of so many blocks with one reference are tried with the next one, starting with the
 /// largest.
@@ -131,6 +143,7 @@ impl MotionDraft {
         if self.fields.is_empty() {
             self.search = MotionSearch::new(blocks);
             self.fields.resize_with(sources.references.len(), Field::default);
+            self.lists.resize(blocks.nodes.len(), Default::default());
         }
         self.costs = Some(MotionCosts::new(&tile.cdfs));
         self.previews.start();
@@ -192,8 +205,48 @@ impl MotionDraft {
         self.search.run(reference, &costs.vectors, field, starts.into_iter(), limits);
     }
 
-    /// Estimates what a block costs that comes from other frames. Its cost with an intra mode does
-    /// not matter here.
+    /// About the lowest cost of a block with a new vector, which comes from the differences between
+    /// the samples.
+    pub fn cost_of_new_vector(&self, number: usize) -> f32 {
+        let costs = self.fields.iter().map(|field| field.costs[number]);
+        costs.fold(TOO_MUCH, f32::min) + OTHER_BITS
+    }
+
+    /// Lists the best ways to predict a block for `estimate`. They are compared by the differences
+    /// between the samples. Gives the lowest cost.
+    pub fn list(
+        &mut self,
+        tile: &mut Tile<Search>,
+        root: (usize, usize),
+        (number, node): (usize, &Node),
+    ) -> f32 {
+        tile.symbols.start_draft((root.0 + node.row, root.1 + node.column), node.size);
+        let near = self.cells.around(node);
+        let mut ways = std::mem::take(&mut self.ways);
+        ways.clear();
+        self.list_ways(tile, Target::new(number, node), &near, &mut ways);
+        ways.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        let (list, count) = &mut self.lists[number];
+        *count = ways.len().min(tile.symbols.effort.motions).min(MOST_LISTED);
+        list[..*count].copy_from_slice(&ways[..*count]);
+        self.ways = ways;
+        let flag =
+            self.costs.as_ref().map_or(0.0, |costs| costs.is_inter[near.context_of_inter()][1]);
+        if *count > 0 {
+            list[0].cost + flag
+        } else {
+            TOO_MUCH
+        }
+    }
+
+    /// Lets the blocks after this one use the best way in its list.
+    pub fn remember_first(&mut self, number: usize, node: &Node) {
+        let Way { references, vectors, is_new, .. } = self.lists[number].0[0];
+        self.cells.fill(node, Cell { references, vectors, is_new, is_plain: false });
+    }
+
+    /// Estimates what a block costs that comes from other frames, after the ways to predict it were
+    /// listed. Its cost with an intra mode does not matter here.
     pub fn estimate(
         &mut self,
         tile: &mut Tile<Search>,
@@ -201,18 +254,14 @@ impl MotionDraft {
         (number, node): (usize, &Node),
     ) -> Option<MovedBlock> {
         let near = self.cells.around(node);
-        let mut ways = std::mem::take(&mut self.ways);
-        ways.clear();
-        self.list_ways(tile, Target::new(number, node), &near, &mut ways);
-        ways.sort_by(|a, b| a.cost.total_cmp(&b.cost));
-        ways.truncate(tile.symbols.effort.motions);
-
+        let (mut ways, count) = self.lists[number];
+        let ways = &mut ways[..count];
         let costs = self.costs.as_ref()?;
         let flag = costs.is_inter[near.context_of_inter()][1];
         let [coded, plain] = costs.skip[near.context_of_skip()];
         let place = (root.0 + node.row, root.1 + node.column);
         let mut best: Option<(f32, Estimate)> = None;
-        for way in &mut ways {
+        for way in &mut *ways {
             let origins = origins(way.references, way.vectors, InterpolationFilter::Regular);
             let estimate = self.estimate_luma(tile, place, node.size, origins);
             way.cost = way.bits + (estimate.coded + coded).min(estimate.plain + plain);
@@ -233,10 +282,9 @@ impl MotionDraft {
             luma: luma.coded,
             rest: bits + coded + color.coded,
         };
-        for (output, way) in found.ways.iter_mut().zip(&ways) {
+        for (output, way) in found.ways.iter_mut().zip(ways) {
             *output = *way;
         }
-        self.ways = ways;
         Some(found)
     }
 
@@ -346,23 +394,78 @@ impl MotionDraft {
         tile: &mut Tile<Search>,
         place: (usize, usize),
         size: BlockSize,
-        (first, second): Origins,
+        origins: Origins,
     ) -> Estimate {
-        let samples = match second {
-            Some(second) => {
-                let sides = (size.width(), size.height());
-                let samples = self.previews.get(tile, place, size, first);
-                copy_rows(&mut self.mixed[..], samples, sides);
-                mix(&mut self.mixed[..], self.previews.get(tile, place, size, second), sides);
-                &self.mixed[..]
-            }
-            None => self.previews.get(tile, place, size, first),
-        };
+        let samples = self.predict_luma(tile, place, size, origins);
         let parts = Parts::new(tile, 0, place, size);
         let size = size.largest_transform();
         let place = (4 * place.1, 4 * place.0);
         let estimate = compare(&mut tile.symbols, 0, (place, parts), size, samples);
         Estimate { coded: adjust(estimate.coded, size), ..estimate }
+    }
+
+    /// Predicts the luma samples of a block, in rows of 64.
+    fn predict_luma(
+        &mut self,
+        tile: &mut Tile<Search>,
+        place: (usize, usize),
+        size: BlockSize,
+        (first, second): Origins,
+    ) -> &[u16] {
+        let Some(second) = second else { return self.previews.get(tile, place, size, first) };
+        let sides = (size.width(), size.height());
+        let samples = self.previews.get(tile, place, size, first);
+        copy_rows(&mut self.mixed[..], samples, sides);
+        mix(&mut self.mixed[..], self.previews.get(tile, place, size, second), sides);
+        &self.mixed[..]
+    }
+
+    /// Estimates what the luma coefficients of a block with some motion cost: first for a single
+    /// transform, and then for the next ways to split it, if they are possible.
+    fn estimate_splits(
+        &mut self,
+        tile: &mut Tile<Search>,
+        block: &Block,
+        motion: &Motion,
+        is_possible: [bool; SPLITS],
+    ) -> [f32; 1 + SPLITS] {
+        let origins = origins(motion.references, motion.vectors, motion.filter);
+        let mut all = std::mem::take(&mut self.differences);
+        let samples = self.predict_luma(tile, (block.row, block.column), block.size, origins);
+        let size = block.size.largest_transform();
+        let (width, height) = (size.width(), size.height());
+        let search = &mut tile.symbols;
+        let place = (4 * block.column, 4 * block.row);
+        all.resize(width * height, 0.0);
+        subtract(&search.source[0], place, samples, size, &mut all);
+        let factor = search.scales[0].log_factor;
+        let mut costs = [TOO_MUCH; 1 + SPLITS];
+        for (number, cost) in costs.iter_mut().enumerate() {
+            if number > 0 && !is_possible[number - 1] {
+                continue;
+            }
+            // How many parts are next to each other, and how many there are from top to bottom.
+            let (across, down) = [(1, 1), (2, 2), (1, 2), (2, 1)][number];
+            let part = TxSize::new(size.width_log2() + 1 - across, size.height_log2() + 1 - down);
+            let (part_width, part_height) = (part.width(), part.height());
+            let area = part.coded().width() * part.coded().height();
+            *cost = 0.0;
+            for i in 0..across * down {
+                let first = i / across * part_height * width + i % across * part_width;
+                let rows = all[first..].chunks(width).take(part_height);
+                for (output, row) in search.whole.chunks_exact_mut(part_width).zip(rows) {
+                    output.copy_from_slice(&row[..part_width]);
+                }
+                let lost = search.shrink(part, 0);
+                let output = &mut search.coefficients[0][..];
+                transform(part, TxType::DctDct, &search.shrunk[..], output, &mut search.buffers);
+                let matrix = search.matrix(0, part, TxType::DctDct);
+                let coded = cost_of_visible(&search.coefficients[0][..area], matrix, factor);
+                *cost += adjust(coded, part) + lost;
+            }
+        }
+        self.differences = all;
+        costs
     }
 
     /// The same for the color planes.
@@ -469,6 +572,35 @@ const CLOSE_BITS: f32 = 3.0;
 /// as with them.
 const DOUBTFUL: f32 = 1.5;
 
+/// How many ways to split the transform of a block with motion there are, and how many of them are
+/// tried.
+const SPLITS: usize = 3;
+const TRIED_SPLITS: usize = 2;
+
+/// How much higher than without a split the estimates may be for these ways, so that they are tried.
+/// This is a part of what the whole block costs.
+const SPLIT_SHARES: [f32; SPLITS] = [0.02, 0.01, 0.01];
+
+/// The best ways to split the transform of a block with motion, as far as estimates can tell, and how
+/// much more they cost than no split.
+fn splits(tile: &mut Tile<Search>, block: &Block, modes: &Modes) -> Vec<(usize, f32)> {
+    let all = tx_partitions(block, tile.sequence.transform.reduced_partitions);
+    let count = tile.symbols.effort.motion_transforms;
+    let is_possible: [bool; SPLITS] = std::array::from_fn(|i| all[1 + i] && i < count);
+    if !is_possible.contains(&true) {
+        return Vec::new();
+    }
+    let Some(motion) = &modes.motion else { return Vec::new() };
+    let Some(mut draft) = tile.symbols.motion.take() else { return Vec::new() };
+    let costs = draft.estimate_splits(tile, block, motion, is_possible);
+    tile.symbols.motion = Some(draft);
+    let ways = (1..=SPLITS).filter(|&partition| is_possible[partition - 1]);
+    let mut ways: Vec<_> = ways.map(|partition| (partition, costs[partition] - costs[0])).collect();
+    ways.sort_by(|a, b| a.1.total_cmp(&b.1));
+    ways.truncate(TRIED_SPLITS);
+    ways
+}
+
 /// Tries to predict a block from other frames. Gives the lowest cost.
 pub fn search_block(tile: &mut Tile<Search>, block: &Block, comparison: &mut Comparison) -> f32 {
     debug_assert_eq!(block.tree, Tree::Shared);
@@ -500,10 +632,11 @@ pub fn search_block(tile: &mut Tile<Search>, block: &Block, comparison: &mut Com
     }
     let modes = best.1;
     if best.0 < TOO_MUCH && !modes.skip {
-        let partitions = tx_partitions(block, tile.sequence.transform.reduced_partitions);
-        let count = tile.symbols.effort.motion_transforms;
-        for tx_partition in (1..=count).filter(|&partition| partitions[partition]) {
-            attempt(tile, Modes { tx_partition, ..modes }, &mut best);
+        let whole_cost = best.0;
+        for (tx_partition, difference) in splits(tile, block, &modes) {
+            if difference <= SPLIT_SHARES[tx_partition - 1] * whole_cost {
+                attempt(tile, Modes { tx_partition, ..modes }, &mut best);
+            }
         }
     }
     best.0

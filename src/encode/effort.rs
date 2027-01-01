@@ -39,6 +39,11 @@ pub(super) struct Effort {
     /// How much lower than expected the estimates for blocks are.
     pub margin: f32,
 
+    /// For blocks with motion: how much more than the best way a way to split a superblock may seem
+    /// to cost, so that the draft looks at its blocks closely. First this is a guess from the
+    /// differences between samples with new vectors, and then with all ways to predict the blocks.
+    /// The numbers are a part of the cost of the block, and some bits.
+    pub margins: [(f32, f32); 2],
     /// How much more than the best way a way to split a superblock may seem to cost, so that it is
     /// tried too.
     pub slack: f32,
@@ -65,7 +70,8 @@ pub(super) struct Effort {
     pub tried_motions: usize,
     /// Whether other filters for places between samples are tried.
     pub motion_filters: bool,
-    /// The highest number of the ways to split the transform of such a block that are tried.
+    /// The highest number of the ways to split the transform of such a block. The best ones of them
+    /// are tried.
     pub motion_transforms: usize,
 
     /// How many types of transforms each mode tries.
@@ -113,6 +119,16 @@ impl Effort {
             draft_types: if speed < 5 { 1 } else { 0 },
             margin: if speed < 2 { 0.13 } else { 0.09 },
 
+            margins: match speed {
+                // All blocks get a closer look.
+                0 => [(0.0, f32::INFINITY); 2],
+                1 => [(0.5, 12.0), (0.25, 4.0)],
+                2 => [(0.2, 5.0), (0.25, 4.0)],
+                3 => [(0.2, 5.0), (0.1, 1.0)],
+                4 => [(0.1, 3.0), (0.1, 1.0)],
+                5 | 6 => [(0.1, 3.0), (0.05, 0.0)],
+                _ => [(0.05, 1.0), (0.02, 0.0)],
+            },
             slack: if speed == 0 { 2.0 } else { 0.0 },
             doubt: [0.15, 0.06, 0.05, 0.04, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0][speed],
             candidates: [6, 4, 4, 2, 2, 2, 2, 1, 1, 1][speed],

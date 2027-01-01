@@ -9,8 +9,9 @@ use super::colors::MAX_COLORS;
 use super::costs::{LUMA_MODES, TOO_MUCH};
 use super::directions::{Directions, FIRST_DIRECTION};
 use super::estimate::{cost_of_coefficients, cost_of_visible, LOG_FACTOR};
-use super::inter::MovedBlock;
+use super::inter::{MotionDraft, MovedBlock};
 use super::lossless::Squares;
+use super::survey::Survey;
 use super::transforms::{choose_type, Types};
 use super::{chroma, copies, estimate, lossless, palettes, Search};
 use crate::block::{BlockSize, Partition, TxSize, TxType};
@@ -119,6 +120,7 @@ pub struct Draft {
     details: DetailCheck,
     found: Vec<Found>,
     directions: Directions,
+    survey: Survey,
     /// The modes of the best blocks so far, with those above and on the left at index 0.
     modes: [[u8; UNITS + 1]; UNITS + 1],
     /// Only for images without any loss.
@@ -193,8 +195,10 @@ pub fn draft_luma(tile: &mut Tile<Search>, root: &Part, tree: Tree) {
     drafter.prepare();
     if is_lossless {
         let Draft { squares, directions, .. } = &mut *drafter.draft;
+        directions.prepare(&drafter.tile.symbols.source[0]);
         squares.measure(drafter.tile, root, directions);
     }
+    drafter.survey();
     for number in 0..drafter.draft.blocks.nodes.len() {
         drafter.visit(number);
     }
@@ -222,7 +226,7 @@ impl Drafter<'_, '_, '_> {
             }
         }
         let search = &tile.symbols;
-        draft.directions.find(&search.source[0], (rows, columns));
+        draft.directions.start(rows, columns);
         if tile.header.screen_content {
             draft.palettes.start(&search.source[0], (root.row, root.column));
         }
@@ -244,85 +248,134 @@ impl Drafter<'_, '_, '_> {
         }
     }
 
-    /// Estimates the costs of a block and of the ways to split it.
-    fn visit(&mut self, number: usize) {
+    /// A block as part of the frame.
+    fn part(&self, number: usize) -> Part {
         let node = &self.draft.blocks.nodes[number];
-        let (row, column, size) = (node.row, node.column, node.size);
-        let part = Part::for_draft((self.root.row + row, self.root.column + column), size);
-        let mut found = Found::default();
-        if !self.tile.is_visible(&part) {
-            self.draft.found[number] = found;
-            return;
-        }
-        let allowed = self.tile.allowed_partitions(&part, self.tree);
-        let is_certain = allowed.iter().filter(|&&is_allowed| is_allowed).count() == 1;
-        let bits_of_partition = |tile: &mut Tile<Search>, partition: Partition| {
-            if is_certain {
-                return 0.0;
-            }
-            tile.symbols.counter.take();
-            tile.read_partition(&part, self.tree, partition);
-            tile.symbols.counter.take()
-        };
-        for way in self.draft.blocks.ways(number) {
-            if allowed[way.partition as usize] {
-                let sum: f32 = way.parts().map(|part| self.draft.found[part].best).sum();
-                let bits = bits_of_partition(self.tile, way.partition);
-                found.partition_bits[way.partition as usize] = bits;
-                found.costs[way.partition as usize] = sum + bits;
-            }
-        }
-        let best_split = found.costs.iter().copied().fold(TOO_MUCH, f32::min);
-        let fits = self.draft.details.fits(number, node);
+        Part::for_draft((self.root.row + node.row, self.root.column + node.column), node.size)
+    }
+
+    /// Finds out what it costs to split blocks, and which of them are worth a closer look.
+    fn survey(&mut self) {
+        let mut survey = std::mem::take(&mut self.draft.survey);
+        survey.clear();
         let header = self.tile.header;
         // Copies can have any size, no matter how much detail they have.
         let can_be_copied = header.screen_content || header.inter.is_some();
-        if allowed[Partition::None as usize] && (fits || can_be_copied) {
-            found.partition_bits[0] = bits_of_partition(self.tile, Partition::None);
-            self.tile.symbols.start_draft((part.row, part.column), size);
-            let is_lossless = self.tile.header.quantization.all_lossless;
-            found.motion = self.estimate_motion(number);
-            // Most blocks do not need intra modes if there is motion.
-            let details = self.draft.details.sum(&self.draft.blocks.nodes[number]);
-            let limit = INTRA_DETAILS * details + INTRA_BITS;
-            let needs_modes = !found.motion.is_some_and(|motion| motion.cost() < limit);
-            let mut cost = match (fits && needs_modes, is_lossless) {
-                (false, _) => TOO_MUCH,
-                (_, true) => self.choose_lossless(number, &mut found),
-                (_, false) => self.estimate_block(number, &mut found),
-            };
-            if let Some(motion) = self.tile.symbols.motion.as_ref().filter(|_| cost < TOO_MUCH) {
-                let bits = motion.bits_of_intra(&self.draft.blocks.nodes[number]);
-                found.mode_bits.iter_mut().for_each(|mode_bits| *mode_bits += bits);
-                cost += bits;
+        for (number, node) in self.draft.blocks.nodes.iter().enumerate() {
+            let part = self.part(number);
+            if !self.tile.is_visible(&part) {
+                survey.add(None, false);
+                continue;
             }
-            if self.tile.header.screen_content && is_lossless {
-                self.look_for_repeats(number, &mut found);
-            } else if self.tile.header.screen_content {
-                if size != BlockSize::B64X64 {
-                    found.copy = self.estimate_copy(number);
+            let allowed = self.tile.allowed_partitions(&part, self.tree);
+            let is_certain = allowed.iter().filter(|&&is_allowed| is_allowed).count() == 1;
+            let mut bits = [TOO_MUCH; 10];
+            let ways = self.draft.blocks.ways(number).iter().map(|way| way.partition);
+            for partition in ways.chain([Partition::None]).filter(|&way| allowed[way as usize]) {
+                self.tile.symbols.counter.take();
+                if !is_certain {
+                    self.tile.read_partition(&part, self.tree, partition);
                 }
-                found.palette = self.estimate_palette(number);
+                bits[partition as usize] = self.tile.symbols.counter.take();
             }
-            if self.has_color() && (found.palette.is_some() || cost < TOO_MUCH) {
-                // Blocks with a palette have the first mode.
-                let mode = if cost < TOO_MUCH { found.modes[0] } else { 0 };
-                found.chroma = self.estimate_chroma(number, mode.into());
+            let fits = can_be_copied || self.draft.details.fits(number, node);
+            survey.add(Some(bits), allowed[Partition::None as usize] && fits);
+        }
+        if let Some(mut motion) = self.tile.symbols.motion.take() {
+            self.compare_motion(&mut survey, &mut motion);
+            self.tile.symbols.motion = Some(motion);
+        }
+        self.draft.survey = survey;
+    }
+
+    /// Compares what blocks cost that come from other frames, and lists ways to predict those that
+    /// may be good. Intra modes do not matter yet.
+    fn compare_motion(&mut self, survey: &mut Survey, motion: &mut MotionDraft) {
+        let blocks = &self.draft.blocks;
+        let [first, second] = self.tile.symbols.effort.margins;
+        for number in 0..blocks.nodes.len() {
+            survey.compare(blocks, motion.cost_of_new_vector(number));
+        }
+        survey.select(blocks, first);
+        let root = (self.root.row, self.root.column);
+        for (number, node) in blocks.nodes.iter().enumerate() {
+            if !survey.is_needed[number] {
+                survey.compare(blocks, TOO_MUCH);
+                continue;
             }
-            cost = (cost + found.chroma).min(found.special());
-            found.costs[0] = found.partition_bits[0] + cost;
-            if found.costs[0] < best_split {
-                for modes in &mut self.draft.modes[row + 1..][..size.rows()] {
-                    modes[column + 1..][..size.columns()].fill(found.modes[0]);
-                }
-                if let Some(draft) = &mut self.tile.symbols.motion {
-                    let moved = found.motion.filter(|motion| motion.cost() <= cost);
-                    draft.remember(&self.draft.blocks.nodes[number], moved.as_ref());
-                }
+            let cost = motion.list(self.tile, root, (number, node));
+            if survey.compare(blocks, cost) {
+                motion.remember_first(number, node);
             }
         }
-        found.best = best_split.min(found.costs[0]);
+        survey.select(blocks, second);
+    }
+
+    /// Estimates the costs of a block and of the ways to split it.
+    fn visit(&mut self, number: usize) {
+        let mut found = Found::default();
+        if let Some(bits) = self.draft.survey.bits[number] {
+            found.partition_bits = bits;
+            for way in self.draft.blocks.ways(number) {
+                let sum: f32 = way.parts().map(|part| self.draft.found[part].best).sum();
+                let partition = way.partition as usize;
+                found.costs[partition] = (sum + found.partition_bits[partition]).min(TOO_MUCH);
+            }
+            found.best = found.costs.iter().copied().fold(TOO_MUCH, f32::min);
+            if self.draft.survey.is_needed[number] {
+                self.look_at(number, &mut found);
+            }
+        }
         self.draft.found[number] = found;
+    }
+
+    /// Estimates the cost of a block that is not split.
+    fn look_at(&mut self, number: usize, found: &mut Found) {
+        let node = &self.draft.blocks.nodes[number];
+        let (row, column, size) = (node.row, node.column, node.size);
+        let fits = self.draft.details.fits(number, node);
+        self.tile.symbols.start_draft((self.root.row + row, self.root.column + column), size);
+        let is_lossless = self.tile.header.quantization.all_lossless;
+        found.motion = self.estimate_motion(number);
+        // Most blocks do not need intra modes if there is motion.
+        let details = self.draft.details.sum(&self.draft.blocks.nodes[number]);
+        let limit = INTRA_DETAILS * details + INTRA_BITS;
+        let needs_modes = !found.motion.is_some_and(|motion| motion.cost() < limit);
+        let mut cost = match (fits && needs_modes, is_lossless) {
+            (false, _) => TOO_MUCH,
+            (_, true) => self.choose_lossless(number, found),
+            (_, false) => self.estimate_block(number, found),
+        };
+        if let Some(motion) = self.tile.symbols.motion.as_ref().filter(|_| cost < TOO_MUCH) {
+            let bits = motion.bits_of_intra(&self.draft.blocks.nodes[number]);
+            found.mode_bits.iter_mut().for_each(|mode_bits| *mode_bits += bits);
+            cost += bits;
+        }
+        if self.tile.header.screen_content && is_lossless {
+            self.look_for_repeats(number, found);
+        } else if self.tile.header.screen_content {
+            if size != BlockSize::B64X64 {
+                found.copy = self.estimate_copy(number);
+            }
+            found.palette = self.estimate_palette(number);
+        }
+        if self.has_color() && (found.palette.is_some() || cost < TOO_MUCH) {
+            // Blocks with a palette have the first mode.
+            let mode = if cost < TOO_MUCH { found.modes[0] } else { 0 };
+            found.chroma = self.estimate_chroma(number, mode.into());
+        }
+        cost = (cost + found.chroma).min(found.special());
+        found.costs[0] = found.partition_bits[0] + cost;
+        if found.costs[0] < found.best {
+            found.best = found.costs[0];
+            for modes in &mut self.draft.modes[row + 1..][..size.rows()] {
+                modes[column + 1..][..size.columns()].fill(found.modes[0]);
+            }
+            if let Some(draft) = &mut self.tile.symbols.motion {
+                let moved = found.motion.filter(|motion| motion.cost() <= cost);
+                draft.remember(&self.draft.blocks.nodes[number], moved.as_ref());
+            }
+        }
     }
 
     /// Finds out how a block can be predicted from other frames, if there are any.
@@ -430,6 +483,7 @@ impl Drafter<'_, '_, '_> {
                 }
             }
         }
+        self.draft.directions.prepare(&self.tile.symbols.source[0]);
         self.draft.directions.choose(
             (row..row + rows, column..column + columns),
             self.tile.symbols.effort.directions,

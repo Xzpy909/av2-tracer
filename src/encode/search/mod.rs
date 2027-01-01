@@ -23,6 +23,7 @@ mod previews;
 mod ranking;
 mod samples;
 mod secondary;
+mod survey;
 mod transforms;
 mod trellis;
 
