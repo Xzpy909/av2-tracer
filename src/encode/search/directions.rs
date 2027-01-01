@@ -2,6 +2,7 @@
 //! the prediction of a block.
 
 use crate::grid::Grid;
+use crate::simd::{dispatch, Simd};
 use std::ops::Range;
 
 /// The number of joint modes without a direction. Those with one come after them.
@@ -16,17 +17,20 @@ const PLACES: usize = 60;
 /// The size of a superblock in units of four samples.
 const UNITS: usize = 16;
 
+/// The number of samples on each side of a superblock.
+const SIDE: usize = 4 * UNITS;
+
 /// The directions in the squares of 4x4 samples of a superblock.
 pub struct Directions {
-    /// How well the edges of each square fit to the directions.
-    units: Vec<[f32; DIRECTIONS]>,
+    /// How well the edges of each square fit to the steps of three degrees.
+    units: Vec<[f32; PLACES]>,
     /// The samples of the superblock, until its directions are found.
     waiting: Option<(Range<usize>, Range<usize>)>,
 }
 
 impl Default for Directions {
     fn default() -> Self {
-        Directions { units: vec![[0.0; DIRECTIONS]; UNITS * UNITS], waiting: None }
+        Directions { units: vec![[0.0; PLACES]; UNITS * UNITS], waiting: None }
     }
 }
 
@@ -34,6 +38,11 @@ impl Default for Directions {
 fn angle(direction: usize) -> i32 {
     const BASES: [i32; 8] = [45, 67, 90, 113, 135, 157, 180, 203];
     BASES[direction / 7] + 3 * (direction % 7) as i32 - 9
+}
+
+/// The place of a direction in a histogram.
+fn place_of(direction: usize) -> usize {
+    (angle(direction) as usize + 1) / 3 % PLACES
 }
 
 impl Directions {
@@ -51,46 +60,42 @@ impl Directions {
 
     /// Looks at the samples of a superblock.
     fn find(&mut self, source: &Grid<u16>, (rows, columns): (Range<usize>, Range<usize>)) {
-        // How strong the edges with each angle are. There are two more places on both sides that
-        // repeat those from the other end.
-        const SIDES: usize = 2;
-        let mut strengths = vec![[0.0f32; PLACES + 2 * SIDES]; UNITS * UNITS];
-        let last_row = rows.end - 1;
-        let last_column = columns.end - 1;
+        self.units.fill([0.0; PLACES]);
+        let (last_row, last_column) = (rows.end - 1, columns.end - 1);
+        let (mut strengths, mut places) = ([0.0; SIDE], [0; SIDE]);
         for y in rows.clone() {
-            // Two rows with a distance of two, or less at the edges of the plane.
-            let above = source.row(y.saturating_sub(1), 0..source.stride());
-            let below = source.row((y + 1).min(last_row.max(y)), 0..source.stride());
-            let row = source.row(y, 0..source.stride());
-            for x in columns.clone() {
-                let (left, right) = (x.saturating_sub(1), (x + 1).min(last_column));
-                let [a, b, c, d] =
-                    [above[left], above[right], below[left], below[right]].map(f32::from);
-                let (n, s) = (f32::from(above[x]), f32::from(below[x]));
-                let (w, e) = (f32::from(row[left]), f32::from(row[right]));
-                let dx = b + d - a - c + 2.0 * (e - w);
-                let dy = c + d - a - b + 2.0 * (s - n);
-                let strength = (dx * dx + dy * dy).sqrt();
-                if strength < 1.0 {
-                    continue;
+            // Two rows with a distance of two, or less at the edges of the plane. There is one more
+            // sample on both sides.
+            let lines = [y.saturating_sub(1), y, (y + 1).min(last_row)].map(|y| {
+                let row = source.row(y, 0..source.stride());
+                let mut line = [0i16; SIDE + 2];
+                line[0] = row[columns.start.saturating_sub(1)] as i16;
+                for (output, &sample) in line[1..].iter_mut().zip(&row[columns.clone()]) {
+                    *output = sample as i16;
                 }
-                // The edge is at a right angle to the direction of the change.
-                let angle = 90.0 - dy.atan2(dx).to_degrees();
-                let place = (angle.rem_euclid(180.0) / 3.0).round() as usize % PLACES;
-                let unit = (y - rows.start) / 4 * UNITS + (x - columns.start) / 4;
-                strengths[unit][SIDES + place] += strength;
+                line[columns.len() + 1] = row[last_column] as i16;
+                line
+            });
+            find_edges(&lines, &mut strengths, &mut places);
+            let units = &mut self.units[(y - rows.start) / 4 * UNITS..][..UNITS];
+            for x in 0..columns.len() {
+                units[x / 4][usize::from(places[x])] += strengths[x];
             }
         }
-        // Directions near a strong one are good too.
-        const FACTORS: [f32; 2 * SIDES + 1] = [1.0, 2.0, 3.0, 2.0, 1.0];
-        let places: [usize; DIRECTIONS] =
-            std::array::from_fn(|direction| (angle(direction) as usize + 1) / 3 % PLACES);
-        for (unit, strengths) in self.units.iter_mut().zip(&mut strengths) {
-            strengths.copy_within(PLACES..PLACES + SIDES, 0);
-            strengths.copy_within(SIDES..2 * SIDES, SIDES + PLACES);
-            for (sum, &place) in unit.iter_mut().zip(&places) {
-                let near = strengths[place..].iter().zip(FACTORS);
-                *sum = near.map(|(strength, factor)| strength * factor).sum();
+        // Directions near a strong one are good too. There are two more places on both sides that
+        // repeat those from the other end.
+        const FACTORS: [f32; 2 * REACH + 1] = [1.0, 2.0, 3.0, 2.0, 1.0];
+        const REACH: usize = 2;
+        for unit in &mut self.units {
+            let mut around = [0.0; PLACES + 2 * REACH];
+            around[..REACH].copy_from_slice(&unit[PLACES - REACH..]);
+            around[REACH..][..PLACES].copy_from_slice(&unit[..]);
+            around[REACH + PLACES..].copy_from_slice(&unit[..REACH]);
+            unit.fill(0.0);
+            for (strengths, factor) in around.windows(PLACES).zip(FACTORS) {
+                for (sum, strength) in unit.iter_mut().zip(strengths) {
+                    *sum += factor * strength;
+                }
             }
         }
     }
@@ -102,12 +107,13 @@ impl Directions {
         count: usize,
         is_chosen: &mut [bool; FIRST_DIRECTION + DIRECTIONS],
     ) {
-        let mut sums = [0.0; DIRECTIONS];
+        let mut all = [0.0; PLACES];
         for row in rows {
             for unit in &self.units[row * UNITS..][columns.clone()] {
-                sums.iter_mut().zip(unit).for_each(|(sum, value)| *sum += value);
+                all.iter_mut().zip(unit).for_each(|(sum, value)| *sum += value);
             }
         }
+        let mut sums: [f32; DIRECTIONS] = std::array::from_fn(|direction| all[place_of(direction)]);
         for _ in 0..count {
             let mut best = (0, -1.0);
             for (direction, &sum) in sums.iter().enumerate() {
@@ -118,6 +124,59 @@ impl Directions {
             is_chosen[FIRST_DIRECTION + best.0] = true;
             sums[best.0] = -1.0;
         }
+    }
+}
+
+dispatch! {
+    /// Finds out how strong the edge at each sample of a line is, and which place its direction has
+    /// in a histogram. The lines above and below are there too, and all have one more sample on both
+    /// sides.
+    fn find_edges(
+        lines: &[[i16; SIDE + 2]; 3],
+        strengths: &mut [f32; SIDE],
+        places: &mut [u8; SIDE],
+    ) = find_edges_with;
+}
+
+/// The compiler turns this into vector instructions.
+#[inline(always)]
+fn find_edges_with<S: Simd>(
+    _simd: S,
+    [above, same, below]: &[[i16; SIDE + 2]; 3],
+    strengths: &mut [f32; SIDE],
+    places: &mut [u8; SIDE],
+) {
+    let (mut across, mut down) = ([0.0f32; SIDE], [0.0f32; SIDE]);
+    for x in 0..SIDE {
+        let corners = [above[x], above[x + 2], below[x], below[x + 2]];
+        let [a, b, c, d] = [corners[0], corners[1], corners[2], corners[3]];
+        across[x] = f32::from(b + d - a - c + 2 * (same[x + 2] - same[x]));
+        down[x] = f32::from(c + d - a - b + 2 * (below[x + 1] - above[x + 1]));
+    }
+    let mut numbers = [0i32; SIDE];
+    for x in 0..SIDE {
+        let (dx, dy) = (across[x], down[x]);
+        let strength = (dx * dx + dy * dy).sqrt();
+        strengths[x] = if strength < 1.0 { 0.0 } else { strength };
+        // The angle of the change from 0 to 45 degrees, in places: an arc tangent that is off by
+        // less than a hundredth of a degree
+        let (width, height) = (dx.abs(), dy.abs());
+        let (low, high) = (width.min(height), width.max(height));
+        let t = low / (high + 1e-3);
+        let t2 = t * t;
+        let rest =
+            0.999_866 + t2 * (-0.330_300 + t2 * (0.180_141 + t2 * (-0.085_156 + t2 * 0.020_845)));
+        let small = PLACES as f32 / std::f32::consts::PI * t * rest;
+        let quarter = PLACES as f32 / 2.0;
+        let angle = if height > width { quarter - small } else { small };
+        // The edge is at a right angle to the direction of the change.
+        let place = if dx * dy < 0.0 { quarter + angle } else { quarter - angle };
+        numbers[x] = (place + 0.5) as i32;
+    }
+    for x in 0..SIDE {
+        // Both ends of the histogram are the same.
+        let number = numbers[x];
+        places[x] = if number >= PLACES as i32 { 0 } else { number as u8 };
     }
 }
 
