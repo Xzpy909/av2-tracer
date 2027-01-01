@@ -37,7 +37,9 @@ use super::visibility::WEIGHT_SIZE;
 use crate::block::{BlockSize, Partition, TxClass, TxSize, TxType};
 use crate::grid::Grid;
 use crate::symbol::Symbols;
-use crate::tile::{segment_difference, Area, Block, Coder, Part, SavedEdges, Tile, Tree};
+use crate::tile::{
+    segment_difference, Area, Block, Coder, KnownChoices, Part, SavedEdges, Tile, Tree,
+};
 use comparison::{Comparison, Slot};
 pub(super) use copies::Sources;
 use costs::{CoefficientCosts, ModeCosts, TOO_MUCH};
@@ -107,6 +109,7 @@ pub(super) struct Search<'a> {
     /// If blocks can be predicted from other frames.
     pub motion_sources: Option<&'a MotionSources<'a>>,
     motion: Option<Box<MotionDraft>>,
+    known_choices: KnownChoices,
     progress: &'a ImageProgress,
     counter: BitCounter,
     stage: Stage,
@@ -156,6 +159,7 @@ impl<'a> Search<'a> {
             sources: None,
             motion_sources: None,
             motion: None,
+            known_choices: KnownChoices::default(),
             progress,
             counter: BitCounter::default(),
             stage: Stage::Following,
@@ -277,6 +281,10 @@ impl Symbols for Search<'_> {
 
 impl Coder for Search<'_> {
     const IS_ENCODER: bool = true;
+
+    fn known_choices(&self) -> Option<&KnownChoices> {
+        Some(&self.known_choices)
+    }
 
     fn predict(tile: &mut Tile<Self>, block: &Block) -> bool {
         let is_copy = block.motion.is_copy();

@@ -604,6 +604,13 @@ fn splits(tile: &mut Tile<Search>, block: &Block, modes: &Modes) -> Vec<(usize, 
 /// Tries to predict a block from other frames. Gives the lowest cost.
 pub fn search_block(tile: &mut Tile<Search>, block: &Block, comparison: &mut Comparison) -> f32 {
     debug_assert_eq!(block.tree, Tree::Shared);
+    tile.symbols.known_choices.start();
+    let cost = try_motions(tile, block, comparison);
+    tile.symbols.known_choices.stop();
+    cost
+}
+
+fn try_motions(tile: &mut Tile<Search>, block: &Block, comparison: &mut Comparison) -> f32 {
     let Some(mut draft) = tile.symbols.motion.take() else { return TOO_MUCH };
     let candidates = draft.rank(tile, block);
     tile.symbols.motion = Some(draft);

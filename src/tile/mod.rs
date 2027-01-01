@@ -28,7 +28,7 @@ use crate::motion::{MotionField, SavedMotion, SavedVectors};
 use crate::predict::{Buffers, Layer, Mask, Prediction, Predictor, Scale, MASK_STRIDE};
 use crate::symbol::{SymbolDecoder, Symbols};
 use crate::threads::Threads;
-pub(crate) use candidates::MAX_CANDIDATES;
+pub(crate) use candidates::{KnownChoices, MAX_CANDIDATES};
 use candidates::{VectorBank, WarpBank};
 pub(crate) use coefficients::{count_class, diagonal_order, Contexts, Order, NEXT_STATE};
 use compensation::{RefinedBlock, RefinedVectors};
@@ -536,6 +536,12 @@ pub(crate) trait Coder: Symbols + Sized {
     /// Takes note of a block, after its transforms.
     #[inline(always)]
     fn keep_block(_: &mut Tile<Self>, _: &Block) {}
+
+    /// What the encoder remembers about the vectors and warps for the current block.
+    #[inline(always)]
+    fn known_choices(&self) -> Option<&KnownChoices> {
+        None
+    }
 
     /// The filters that the encoder has chosen for the parts of the frame.
     #[inline(always)]
