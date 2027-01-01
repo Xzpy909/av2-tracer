@@ -5,17 +5,29 @@
 //! really need.
 
 use super::bits::write_obu;
-use super::effort::{Effort, Kind};
+use super::cleaning::Others;
+use super::effort::{Cleaning, Effort, Kind};
 use super::frame::{Earlier, Encoded, Original, Task};
-use super::group::{self, KeptFrame, PlannedFrame, PlannedSlots, Step};
+use super::group::{self, KeptFrame, PlannedFrame, PlannedSlots, Step, BASE_LEVEL};
 use super::importance::{self, Comparison, Importance, Later};
 use super::quality::step_size;
+use super::same::{looks_same, similarity};
 use super::threads::{Job, Threads};
 use super::{headers, write_start, EncodedFrame, EncoderSettings, ImageProgress, Packet, Progress};
 use crate::frame::Frame;
 use crate::header::{SequenceHeader, Slot};
 use crate::obu::ObuKind;
 use std::sync::{Arc, OnceLock};
+
+/// Every one of so many frames further away helps to find out what is noise.
+const FAR_STEP: usize = 5;
+
+/// At most so many of them on each side, if there are some on both sides.
+const MOST_FAR_PAIRS: usize = 3;
+
+/// How much more errors count in the first visible frame of a fade. The next ones need its detail,
+/// but the comparison mostly sees that they are brighter.
+const FIRST_VISIBLE: f32 = 4.0;
 
 /// How much higher the quantizer of parts is that no other frames depend on.
 const QUANTIZER_CHANGE: i32 = 4;
@@ -28,14 +40,17 @@ pub(super) struct Section {
     /// same.
     pub first_number: usize,
     pub key_number: usize,
-    /// The frame before the first one.
-    pub earlier: Option<Arc<Original>>,
+    /// The last frames before the first one.
+    pub earlier: Vec<Arc<Original>>,
     /// The frames from the first one on, and some more after the last one.
     pub frames: Vec<Arc<Original>>,
     /// The number of frames until the next key frame. There can be more than are known yet.
     pub scene_length: usize,
     /// The number of frames in the group, or in that after the key frame.
     pub group_length: usize,
+    /// The place in the group of the first frame that shows a picture which then gets brighter. The
+    /// frame before the group has the place 0.
+    pub first_visible: Option<usize>,
     /// How the frames of the group depend on each other, or those of the group after a key frame.
     pub comparison: Arc<OnceLock<Comparison>>,
     /// How much the parts of the frames matter for others.
@@ -68,8 +83,9 @@ type Finished = (Vec<u8>, Frame, EncodedFrame);
 enum Part {
     /// A new frame, and whether it is shown right away.
     Encoded(Job<Finished>, bool),
-    /// A frame from before, and its slot.
-    ShownAgain(Arc<PlannedFrame>, usize),
+    /// A frame from before, and its slot. It has a new place in the order of frames if it is shown in
+    /// place of another one.
+    ShownAgain(Arc<PlannedFrame>, usize, Option<i32>),
 }
 
 /// What the section of a key frame finds out about the group that follows.
@@ -144,10 +160,18 @@ impl Section {
             }
             Step::Show { index } => {
                 let (slot, frame) = slots.find(section.first_number + index);
-                Part::ShownAgain(frame, slot)
+                Part::ShownAgain(frame, slot, None)
+            }
+            Step::Repeat { index, place } => {
+                section.progress.add_frame();
+                let (slot, frame) = slots.find(section.first_number + place - 1);
+                Part::ShownAgain(frame, slot, Some(section.order(index)))
             }
         };
-        let parts = group::steps(count).into_iter().map(start).collect();
+        let steps = group::without_repeats(group::steps(count), |place, other| {
+            section.looks_same(place, other)
+        });
+        let parts = steps.into_iter().map(start).collect();
         Work { count, section, importance, parts }
     }
 
@@ -191,7 +215,7 @@ impl Section {
 
     /// The frame before the one with this index.
     fn frame_before(&self, index: usize) -> &Original {
-        let before = index.checked_sub(1).map_or(self.earlier.as_ref(), |i| self.frames.get(i));
+        let before = index.checked_sub(1).map_or(self.earlier.last(), |i| self.frames.get(i));
         before.expect("a video starts with a key frame")
     }
 
@@ -208,6 +232,43 @@ impl Section {
         Later::new(around, &self.frames[end..], self.scene_length - end, self.step(), threads)
     }
 
+    /// Whether a frame can be shown in place of another one. These are places in the group, see
+    /// `Step::Repeat`.
+    fn looks_same(&self, place: usize, other: usize) -> bool {
+        // The differences should not be easier to see than what gets lost anyway.
+        let limit = (0.3 * self.step()).min(3.0);
+        let frames = [place, other].map(|place| self.frame_before(place));
+        looks_same(frames[0], frames[1], limit) && !self.moves_slowly(place, other)
+    }
+
+    /// Whether two frames that look the same are part of a slow movement or a slow fade. These should
+    /// not stop for some frames and then jump. Something slow goes on for longer, while noise is
+    /// different in other frames.
+    fn moves_slowly(&self, place: usize, other: usize) -> bool {
+        /// Frames up to so many places away show how it goes on.
+        const DISTANCE: usize = 8;
+        let (first, last) = (place.min(other), place.max(other));
+        let (before, end) = (first.saturating_sub(DISTANCE), self.scene_length);
+        let after = (last + DISTANCE).min(end).min(self.frames.len());
+        // The two frames themselves would always seem to be similar.
+        let others = match (before < first, last < after) {
+            (true, true) => [after, before],
+            (true, false) => [first - 1, before],
+            (false, true) => [after, last + 1],
+            (false, false) => return false,
+        };
+        let [change, others] =
+            [[last, first], others].map(|places| places.map(|place| self.frame_before(place)));
+        // In small frames there is less noise that cancels out.
+        let count = change[0].luma.planes[2].width * change[0].luma.planes[2].height;
+        similarity(change, others) > 0.15 + 3.0 / (count as f32).sqrt()
+    }
+
+    /// The place of a frame in the order that decoders use.
+    fn order(&self, index: usize) -> i32 {
+        (self.first_number + index - self.key_number) as i32
+    }
+
     fn quantizer(&self) -> i32 {
         i32::from(self.settings.quantizer) + QUANTIZER_CHANGE
     }
@@ -217,13 +278,50 @@ impl Section {
         step_size(self.quantizer().min(255) as usize, 0, 8)
     }
 
+    /// The frames from the same scene that help to remove the noise of one, if there are some. This
+    /// only pays off for frames that many others depend on.
+    fn others(&self, index: usize, level: usize) -> Option<Others<'_>> {
+        if level > BASE_LEVEL {
+            return None;
+        }
+        let Cleaning { reach, rings } = Cleaning::new(self.settings.speed);
+        let mut before: Vec<&Original> = Vec::new();
+        let mut is_first = self.frames[index].starts_scene;
+        for other in self.earlier.iter().chain(&self.frames[..index]).rev() {
+            if is_first {
+                break;
+            }
+            is_first = other.starts_scene;
+            before.push(other);
+        }
+        let after = self.frames[index + 1..].iter().take_while(|other| !other.starts_scene);
+        let after: Vec<&Original> = after.map(|other| &**other).collect();
+        let close = [&before, &after].into_iter().flat_map(|frames| frames.iter().take(reach));
+        let close: Vec<&Original> = close.copied().collect();
+        if close.is_empty() {
+            return None;
+        }
+        let [before, after] = [before, after]
+            .map(|frames| frames.into_iter().skip(reach).skip(FAR_STEP - 1).step_by(FAR_STEP));
+        let far = match level {
+            // Most frames of the scene depend on this one, so it should be their average.
+            0 => (Vec::new(), after.collect()),
+            // Slow changes only cancel each other out if there are as many frames on both sides.
+            _ => before.zip(after).take(MOST_FAR_PAIRS).unzip(),
+        };
+        Some(Others { close, far: [far.0, far.1], rings })
+    }
+
     /// Encodes a frame. Those that it is predicted from have to be there.
     fn encode_frame(&self, plan: FramePlan, threads: &Threads) -> Finished {
         let FramePlan { index, position, level, is_shown, slot, references, planned } = plan;
         let is_key = level == 0;
         let importance = self.importance.get().expect("frames wait for this");
-        let importance = importance::weights(&importance[position], level);
-        let order = (self.first_number + index - self.key_number) as i32;
+        let mut importance = importance::weights(&importance[position], level);
+        if self.first_visible == Some(position) {
+            importance.values_mut().for_each(|weight| *weight *= FIRST_VISIBLE);
+        }
+        let order = self.order(index);
         let kept = references.iter().map(|(slot, frame)| {
             (*slot, frame.kept().expect("frames wait for those that they are predicted from"))
         });
@@ -232,6 +330,7 @@ impl Section {
         let original = &self.frames[index];
         let Encoded { payload, stored, samples, quantizer, .. } = Task {
             original,
+            others: self.others(index, level).as_ref(),
             importance: Some(&importance),
             sequence: &self.sequence,
             order,
@@ -285,8 +384,9 @@ impl Work {
                     }
                     frame
                 }
-                Part::ShownAgain(frame, slot) => {
-                    let existing = headers::write_existing_frame(&self.section.sequence, slot);
+                Part::ShownAgain(frame, slot, order) => {
+                    let sequence = &self.section.sequence;
+                    let existing = headers::write_existing_frame(sequence, slot, order);
                     write_obu(ObuKind::ExistingFrame, &existing, &mut data);
                     let kept = frame.kept().expect("the frame was encoded before");
                     Frame::from_shared(&kept.slot.frame.picture)

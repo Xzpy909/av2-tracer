@@ -1,8 +1,10 @@
 //! Encodes frames: takes them one after the other, and gives packets.
 
 mod bits;
+mod cleaning;
 mod copies;
 mod effort;
+mod fades;
 mod filters;
 mod frame;
 mod group;
@@ -17,6 +19,7 @@ mod pyramid;
 mod quality;
 mod repeats;
 mod rows;
+mod same;
 mod scenes;
 mod search;
 mod section;
@@ -32,7 +35,8 @@ use crate::obu::ObuKind;
 use crate::threads::default_threads;
 use bits::write_obu;
 pub(crate) use effort::DEFAULT_SPEED;
-use effort::{Effort, Kind, FASTEST};
+use effort::{Cleaning, Effort, Kind, FASTEST};
+use fades::{find_turn, Turn};
 use frame::{Encoded, Original, Task};
 use group::{PlannedSlots, GROUP_SIZE};
 use importance::LOOK_AHEAD;
@@ -143,14 +147,16 @@ pub struct Encoder {
     format: Option<(SequenceHeader, ColorInfo)>,
     /// The last frames, which threads prepare.
     incoming: VecDeque<NewFrame>,
-    /// Copies of the very last one, for the next frame.
-    last_copies: Option<Copies>,
+    /// Copies of the very last one and of the one before it, for the next frame.
+    last_copies: [Option<Copies>; 2],
     /// Frames that wait until enough of those after them are known.
     waiting: VecDeque<Arc<Original>>,
-    /// The frame before those that wait.
-    earlier: Option<Arc<Original>>,
+    /// The last frames before those that wait.
+    earlier: Vec<Arc<Original>>,
     /// The number of the first frame that waits.
     next_number: usize,
+    /// The number of the last frame of a fade that started before the frames that wait.
+    fade_end: usize,
     /// The numbers of the last key frame and of the next one.
     last_key: usize,
     next_key: usize,
@@ -181,10 +187,11 @@ impl Encoder {
             settings,
             format: None,
             incoming: VecDeque::new(),
-            last_copies: None,
+            last_copies: [None, None],
             waiting: VecDeque::new(),
-            earlier: None,
+            earlier: Vec::new(),
             next_number: 0,
+            fade_end: 0,
             last_key: 0,
             next_key: 0,
             slots: PlannedSlots::default(),
@@ -222,8 +229,10 @@ impl Encoder {
         if *self.format.get_or_insert_with(|| format.clone()) != format {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
-        let new = NewFrame::start(frame, bit_depth, self.last_copies.take(), &self.threads);
-        self.last_copies = Some(new.copies.clone());
+        let last_copies = std::mem::take(&mut self.last_copies);
+        let new = NewFrame::start(frame, bit_depth, last_copies.clone(), &self.threads);
+        let [last, _] = last_copies;
+        self.last_copies = [Some(new.copies.clone()), last];
         self.incoming.push_back(new);
         let mut packets = Vec::new();
         while self.incoming.len() > self.most_incoming() {
@@ -246,7 +255,8 @@ impl Encoder {
         }
         self.finish_work(0, &mut packets);
         self.is_complete = false;
-        self.last_copies = None;
+        self.last_copies = [None, None];
+        self.earlier.clear();
         self.next_key = self.next_number;
         Ok(packets)
     }
@@ -259,11 +269,11 @@ impl Encoder {
     /// Waits until the oldest new frame is ready, and starts to encode those before it if that is
     /// possible now.
     fn take_in(&mut self, packets: &mut Vec<Packet>) {
-        /// So many frames wait before the next one is encoded.
-        const MOST_WAITING: usize = GROUP_SIZE + LOOK_AHEAD;
+        // So many frames wait before the next one is encoded.
+        let most_waiting = GROUP_SIZE + LOOK_AHEAD + Cleaning::new(self.settings.speed).reach;
         let Some(new) = self.incoming.pop_front() else { return };
         self.waiting.push_back(Arc::new(new.finish()));
-        while self.waiting.len() > MOST_WAITING {
+        while self.waiting.len() > most_waiting {
             self.start_next();
         }
         self.finish_work(self.most_in_work(), packets);
@@ -298,13 +308,16 @@ impl Encoder {
     /// Starts to encode the next key frame or the next group.
     fn start_next(&mut self) {
         let (sequence, _) = self.format.clone().expect("this is known from the first frame on");
-        let count = self.next_group(0);
+        let (count, turn) = self.next_group(0);
         if count == 0 {
             self.last_key = self.next_number;
             self.next_key = self.next_number + self.key_distance();
         }
+        if turn.rest > 0 {
+            self.fade_end = self.next_number + turn.rest;
+        }
         // A key frame knows what follows.
-        let group_length = if count == 0 { self.next_group(1) } else { count };
+        let (group_length, turn) = if count == 0 { self.next_group(1) } else { (count, turn) };
         let mut scene_length = self.count_until_key(1);
         if self.is_complete {
             scene_length = scene_length.min(self.waiting.len());
@@ -318,6 +331,7 @@ impl Encoder {
             frames: self.waiting.iter().cloned().collect(),
             scene_length,
             group_length,
+            first_visible: turn.first_visible,
             comparison: Arc::default(),
             importance: OnceLock::new(),
             index: self.sections,
@@ -333,7 +347,9 @@ impl Encoder {
         };
         self.sections += 1;
         self.next_number += work.count;
-        self.earlier = self.waiting.drain(..work.count).last();
+        self.earlier.extend(self.waiting.drain(..work.count));
+        let reach = Cleaning::new(self.settings.speed).reach;
+        self.earlier.drain(..self.earlier.len().saturating_sub(reach));
         self.in_work.push_back(work);
     }
 
@@ -345,10 +361,22 @@ impl Encoder {
         }
     }
 
-    /// The number of frames in the group that starts with the one with this index. If that is a key
-    /// frame, there are none.
-    fn next_group(&self, first: usize) -> usize {
-        (self.count_until_key(first).min(self.waiting.len()) - first).min(GROUP_SIZE)
+    /// The number of frames in the group that starts with the one with this index, and what it has to
+    /// do with a fade. If the frame is a key frame, there are none.
+    fn next_group(&self, first: usize) -> (usize, Turn) {
+        let until_key = self.count_until_key(first).min(self.waiting.len()) - first;
+        let before = first.checked_sub(1).map_or(self.earlier.last(), |i| self.waiting.get(i));
+        let rest = self.fade_end.saturating_sub(self.next_number + first);
+        let turn = match before {
+            // This fade has started before the group.
+            _ if rest > 0 => Turn { count: Some(rest.min(GROUP_SIZE)), ..Turn::default() },
+            Some(before) => {
+                let frames = self.waiting.iter().skip(first).take(until_key);
+                find_turn(&before.luma, frames.map(|frame| &*frame.luma))
+            }
+            None => Turn::default(),
+        };
+        (until_key.min(turn.count.unwrap_or(GROUP_SIZE)), turn)
     }
 
     /// The number of frames until the next key frame. `first` is the index of the first one that
@@ -366,7 +394,7 @@ impl Encoder {
 
     /// Whether a frame is different from the one before, but the next one is clearly not.
     fn is_flash(&self, index: usize) -> bool {
-        let before = index.checked_sub(1).map_or(self.earlier.as_ref(), |i| self.waiting.get(i));
+        let before = index.checked_sub(1).map_or(self.earlier.last(), |i| self.waiting.get(i));
         let (Some(before), Some(after)) = (before, self.waiting.get(index + 1)) else {
             return false;
         };
@@ -404,6 +432,7 @@ fn encode_picture(
     let sequence = headers::sequence_header(size, frame.bit_depth(), frame.layout(), None, &effort);
     let task = Task {
         original: &Original::new(frame, threads),
+        others: None,
         importance: None,
         sequence: &sequence,
         order: 0,
@@ -732,10 +761,10 @@ pub(crate) mod tests {
         let mut packets = Vec::new();
         for (i, frame) in frames.iter().enumerate() {
             let new = encoder.encode(frame).unwrap();
-            // Each group needs to know the next one, and the key frame does too.
+            // Each group needs to know the next one and two more frames, and the key frame does too.
             let expected = match i {
-                32 => 1,
-                33 => 16,
+                34 => 1,
+                35 => 16,
                 _ => 0,
             };
             assert_eq!(new.len(), expected);
@@ -852,6 +881,7 @@ pub(crate) mod tests {
             let error_with = |effort: Effort| {
                 let task = Task {
                     original: &original,
+                    others: None,
                     sequence: &sequence,
                     order: 0,
                     importance: None,

@@ -1,6 +1,7 @@
 //! Encodes a single frame: chooses how well each part should look, finds the best way to encode its
 //! blocks, chooses filters, and writes all of it.
 
+use super::cleaning::{clean, Others};
 use super::copies::Finished;
 use super::effort::Effort;
 use super::filters::FilterSearch;
@@ -49,16 +50,29 @@ impl Original {
         let size = FrameSize::whole(frame.width(), frame.height());
         let (bit_depth, layout, color) = (frame.bit_depth(), frame.layout(), frame.color());
         let planes = fill_up(frame, &size);
-        let sides = (4 * size.columns, 4 * size.rows);
-        let luma = Arc::new(Pyramid::new(&planes[0], sides, bit_depth, threads));
-        let picture = Picture { size, bit_depth, layout, color, planes };
-        Original { picture, luma, starts_scene: false, motion: None }
+        Self::from_picture(Picture { size, bit_depth, layout, color, planes }, threads)
+    }
+
+    /// The same frame with other samples. The planes have the same size.
+    pub fn with_planes(&self, planes: Vec<Grid<u16>>, threads: &Threads) -> Self {
+        let Picture { size, bit_depth, layout, color, .. } = self.picture;
+        Self::from_picture(Picture { size, bit_depth, layout, color, planes }, threads)
+    }
+
+    /// Takes a picture whose planes are filled up.
+    fn from_picture(picture: Picture, threads: &Threads) -> Self {
+        let size = (4 * picture.size.columns, 4 * picture.size.rows);
+        let luma = Pyramid::new(&picture.planes[0], size, picture.bit_depth, threads);
+        Original { picture, luma: Arc::new(luma), starts_scene: false, motion: None }
     }
 }
 
 /// A frame to encode.
+#[derive(Clone, Copy)]
 pub(super) struct Task<'a> {
     pub original: &'a Original,
+    /// Other frames that help to remove its noise. Without them, it stays.
+    pub others: Option<&'a Others<'a>>,
     /// How much errors matter in each part, because of other frames that depend on it.
     pub importance: Option<&'a Grid<f32>>,
     pub sequence: &'a SequenceHeader,
@@ -109,11 +123,28 @@ fn index_of(quantizer: i32, bit_depth: u8) -> usize {
 impl Task<'_> {
     /// Finds the best way to encode the frame, and writes it.
     pub fn run(&self) -> Result<Encoded, EncodeError> {
+        let repeats = self.find_repeats();
+        // People still see the noise in other frames, so this looks at the frame as it was before.
+        let (weights, quantization) = self.choose_quality(repeats.as_ref());
+        let cleaned = self.others.map(|others| {
+            let bit_depth = self.original.picture.bit_depth;
+            let step = quality::step_size(quantization.base_index, 0, bit_depth);
+            clean(self.original, others, step, self.threads)
+        });
+        let task = Task { original: cleaned.as_ref().unwrap_or(self.original), ..*self };
+        task.encode(repeats, weights, quantization)
+    }
+
+    /// Does this with the chosen quality.
+    fn encode(
+        &self,
+        repeats: Option<Repeats>,
+        weights: Grid<f32>,
+        quantization: Quantization,
+    ) -> Result<Encoded, EncodeError> {
         let Task { original, effort, threads, progress, .. } = *self;
         let Picture { layout, color, bit_depth, planes: ref source, .. } = original.picture;
         let size = self.size();
-        let repeats = self.find_repeats();
-        let (weights, quantization) = self.choose_quality(repeats.as_ref());
         let mut sequence = self.sequence.clone();
         if repeats.is_some() {
             sequence.transform.skip_coding = true;

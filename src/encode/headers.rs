@@ -492,7 +492,7 @@ pub(super) fn write_frame(
         }
         w.flag(header.is_shown_now);
         w.flag(false); // Another size
-        w.bits(header.order as u32 & ((1 << fields.order_hint_bits) - 1), fields.order_hint_bits);
+        w.bits(order_hint(sequence, header.order), fields.order_hint_bits);
         if !header.is_intra() {
             w.flag(false); // A choice of the frame that the probabilities come from
             w.flag(false); // Other probabilities than those of earlier frames
@@ -536,13 +536,26 @@ fn write_references(w: &mut BitWriter, sequence: &SequenceHeader, header: &Frame
     references.for_each(|other| w.bits(other.slot as u32, sequence.fields.slot_bits()));
 }
 
-/// The payload of a unit that shows an earlier frame. Its place in the order stays the same.
-pub(super) fn write_existing_frame(sequence: &SequenceHeader, slot: usize) -> Vec<u8> {
+/// The lowest bits of the place of a frame in the order.
+fn order_hint(sequence: &SequenceHeader, order: i32) -> u32 {
+    order as u32 & ((1 << sequence.fields.order_hint_bits) - 1)
+}
+
+/// The payload of a unit that shows an earlier frame. It can have a new place in the order of frames,
+/// to show it once more in place of another one.
+pub(super) fn write_existing_frame(
+    sequence: &SequenceHeader,
+    slot: usize,
+    order: Option<i32>,
+) -> Vec<u8> {
     let w = &mut BitWriter::default();
     w.variable_length(0); // A header for several frames
     w.variable_length(sequence.id);
     w.bits(slot as u32, sequence.fields.slot_bits());
-    w.flag(true); // The order of the frame
+    w.flag(order.is_none());
+    if let Some(order) = order {
+        w.bits(order_hint(sequence, order), sequence.fields.order_hint_bits);
+    }
     std::mem::take(w).finish_with_one()
 }
 

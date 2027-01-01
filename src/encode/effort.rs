@@ -167,6 +167,24 @@ impl Effort {
     }
 }
 
+/// How the noise of a frame is removed with the help of those around it.
+#[derive(Clone, Copy)]
+pub(super) struct Cleaning {
+    /// So many frames before and after it help.
+    pub reach: usize,
+    /// How far from the best vector to look for a better one, step by step, in eighths of a sample.
+    pub rings: &'static [i32],
+}
+
+impl Cleaning {
+    pub fn new(speed: u8) -> Self {
+        match speed {
+            0..8 => Cleaning { reach: 3, rings: &[4, 1] },
+            _ => Cleaning { reach: 2, rings: &[2] },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

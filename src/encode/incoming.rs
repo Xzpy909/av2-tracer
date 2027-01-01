@@ -1,5 +1,6 @@
 //! New frames. Threads prepare them while others encode the frames before.
 
+use super::fades::goes_on;
 use super::frame::Original;
 use super::motion::{guess_near_motion, Guesses};
 use super::pyramid::Pyramid;
@@ -28,8 +29,13 @@ const RANK: usize = 0;
 
 impl NewFrame {
     /// Starts to prepare a frame. Its samples get this number of bits. The copies of the one before
-    /// it can still be in work.
-    pub fn start(frame: &Frame, bit_depth: u8, before: Option<Copies>, threads: &Threads) -> Self {
+    /// it and of the one before that can still be in work.
+    pub fn start(
+        frame: &Frame,
+        bit_depth: u8,
+        [before, older]: [Option<Copies>; 2],
+        threads: &Threads,
+    ) -> Self {
         let copies = Copies::default();
         let (frame, new) = (frame.clone(), copies.clone());
         let prepare = move |threads: &Threads| {
@@ -41,12 +47,14 @@ impl NewFrame {
         let original = threads.start(RANK, || true, prepare);
         let change = before.map(|before| {
             let both = [before, copies.clone()];
-            let needed = both.clone();
+            let needed: Vec<Copies> = both.iter().chain(&older).cloned().collect();
             let is_ready = move || needed.iter().all(|copies| copies.get().is_some());
             threads.start(RANK, is_ready, move |_| {
                 let [before, new] = both.each_ref().map(|copies| copies.get().expect("this waits"));
+                let older = older.as_ref().and_then(|copies| copies.get());
+                let is_fading = older.is_some_and(|older| goes_on([new, before, older]));
                 let (motion, is_complete) = guess_near_motion(new, before);
-                let is_new = is_new_scene(before, new, &motion);
+                let is_new = !is_fading && is_new_scene(before, new, &motion);
                 (is_complete.then_some(motion), is_new)
             })
         });
