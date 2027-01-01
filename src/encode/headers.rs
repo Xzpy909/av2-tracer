@@ -10,7 +10,7 @@ use crate::header::{
     FilterTools, Filters, FrameFields, FrameHeader, FrameKind, GuidedFilter, InterHeader,
     IntraTools, Layers, MotionTools, PartitionTools, Quantization, Restoration, RestorationKind,
     SampleOffsets, Segmentation, SequenceHeader, Slot, Slots, StreamInfo, TileInfo, TileLimits,
-    TransformTools, WienerFilter, FRAME_FILTER_COUNTS, MAX_REFERENCES, WIENER_RANGES,
+    TransformTools, WienerFilter, FRAME_FILTER_COUNTS, WIENER_RANGES,
 };
 
 /// The width and height of superblocks.
@@ -109,6 +109,7 @@ pub(super) fn sequence_header(
             vector_bits: 1,
             block_vector_bits: 1,
             vector_bank: true,
+            explicit_references: true,
             ..Default::default()
         }
         .without_vectors(single_picture),
@@ -157,7 +158,10 @@ pub(super) fn sequence_header(
 impl MotionTools {
     /// Leaves out what single pictures do not have.
     fn without_vectors(self, single_picture: bool) -> Self {
-        MotionTools { vector_bits: if single_picture { 0 } else { self.vector_bits }, ..self }
+        match single_picture {
+            true => MotionTools { vector_bits: 0, explicit_references: false, ..self },
+            false => self,
+        }
     }
 }
 
@@ -287,7 +291,7 @@ fn write_motion(w: &mut BitWriter, sequence: &SequenceHeader) {
     w.bits(sequence.fields.order_hint_bits - 1, 4);
     w.flag(motion.vector_bank);
     write_order(w);
-    w.flag(false); // Explicit references
+    w.flag(motion.explicit_references);
     w.flag(false); // Another number of references than eight
     w.bits(sequence.fields.long_term_id_bits, 3);
     w.below(motion.vector_bits as u32 - 1, MAX_VECTORS - 1);
@@ -420,6 +424,12 @@ pub(super) fn key_frame_header(
     })
 }
 
+/// Whether frames of this size can be encoded.
+pub(super) fn check_size(sequence: &SequenceHeader) -> Result<(), EncodeError> {
+    let size = (sequence.info.max_width as usize, sequence.info.max_height as usize);
+    fewest_tiles(size, sequence, sequence.tile_limits()).map(|_| ())
+}
+
 fn fewest_tiles(
     size: (usize, usize),
     sequence: &SequenceHeader,
@@ -429,19 +439,19 @@ fn fewest_tiles(
         .map_err(|_| EncodeError::Unsupported("frames of this size"))
 }
 
-/// Prepares the header of a frame that is predicted from those in the slots. It is shown at once,
-/// and does not go to any slot.
+/// Prepares the header of a frame that is predicted from others. `references` are their slots, with
+/// the best ones first. Only these have to be there. The frame is shown at once, and does not go to
+/// any slot.
 pub(super) fn inter_frame_header(
     sequence: &SequenceHeader,
     order: i32,
     size: (usize, usize),
     quantization: Quantization,
+    references: &[usize],
     slots: &Slots,
 ) -> Result<FrameHeader, EncodeError> {
     let wrong = |_| EncodeError::Unsupported("frames that are predicted from these ones");
-    let limit = MAX_REFERENCES.min(sequence.fields.references as usize);
-    let indices = slots.choose(order, limit, Some(size));
-    let mut inter = InterHeader::new(&indices, order, slots).map_err(wrong)?;
+    let mut inter = InterHeader::new(references, order, slots).map_err(wrong)?;
     inter.vector_bits = sequence.motion.vector_bits;
     inter.precision = Precision::QUARTER;
     inter.pairs = inter.references.len() > 1;
@@ -487,6 +497,7 @@ pub(super) fn write_frame(
             w.flag(false); // A choice of the frame that the probabilities come from
             w.flag(false); // Other probabilities than those of earlier frames
             write_refreshes(w, fields, header.refreshes);
+            write_references(w, sequence, header);
         }
     }
     write_with_blocks(w, sequence, header, references)?;
@@ -512,6 +523,17 @@ fn write_refreshes(w: &mut BitWriter, fields: &FrameFields, refreshes: u32) {
     if refreshes != 0 {
         w.bits(refreshes.trailing_zeros(), fields.slot_bits());
     }
+}
+
+/// Writes the slots of the frames that this one is predicted from. Without this list, decoders choose
+/// them, and that depends on all frames in the slots.
+fn write_references(w: &mut BitWriter, sequence: &SequenceHeader, header: &FrameHeader) {
+    const COUNT_BITS: u32 = 3;
+    debug_assert!(sequence.motion.explicit_references);
+    let references = header.inter.iter().flat_map(|inter| &inter.references);
+    w.flag(true);
+    w.bits(references.clone().count() as u32, COUNT_BITS);
+    references.for_each(|other| w.bits(other.slot as u32, sequence.fields.slot_bits()));
 }
 
 /// The payload of a unit that shows an earlier frame. Its place in the order stays the same.

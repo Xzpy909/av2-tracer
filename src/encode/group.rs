@@ -1,10 +1,15 @@
-//! The order in which frames are encoded.
+//! The order in which frames are encoded, and which ones they are predicted from.
 //!
 //! Frames are encoded in groups. The last frame of a group comes first, then the one in the middle,
 //! and so on. This way, most frames can be predicted from both sides. Frames that many others
-//! depend on have a low level, and get more bits.
+//! depend on have a low level, and get more bits. Those of the same level do not depend on each
+//! other, so that several threads can encode them at the same time. A group can also start before
+//! the one in front of it is ready, because it only needs frames of the same or lower levels from
+//! there.
 
-use crate::header::Slots;
+use super::pyramid::Reference;
+use crate::header::Slot;
+use std::sync::{Arc, OnceLock};
 
 /// The largest number of frames in a group.
 pub(super) const GROUP_SIZE: usize = 16;
@@ -55,19 +60,103 @@ fn add_steps_between(steps: &mut Vec<Step>, first: usize, last: usize, level: us
     add_steps_between(steps, middle, last, level + 1);
 }
 
-/// The slot for a new frame, out of the first `count` ones. It takes the place of the oldest one
-/// that is not needed any more, but the last frames of groups stay longer than the others.
-pub(super) fn next_slot(slots: &Slots, levels: &[usize], count: usize, order: i32) -> usize {
-    let value = |&index: &usize| {
-        let other = slots.slots[index].as_ref()?.order?;
-        Some(match levels[index] <= BASE_LEVEL {
-            // It has not been shown yet.
-            _ if other > order => i32::MAX,
-            true => other + 2 * GROUP_SIZE as i32,
-            false => other,
-        })
-    };
-    (0..count).min_by_key(value).unwrap_or(0)
+/// A frame that later ones can be predicted from.
+pub(super) struct KeptFrame {
+    /// What decoders keep of it.
+    pub slot: Slot,
+    /// Its luma samples, prepared for finding motion.
+    pub samples: Reference,
+}
+
+/// The same before it is encoded. Others can already plan to be predicted from it.
+pub(super) struct PlannedFrame {
+    /// The place in the video.
+    number: usize,
+    level: usize,
+    kept: OnceLock<KeptFrame>,
+}
+
+impl PlannedFrame {
+    pub fn new(number: usize, level: usize) -> Arc<Self> {
+        Arc::new(PlannedFrame { number, level, kept: OnceLock::new() })
+    }
+
+    /// Lets others use the frame, after it has been encoded.
+    pub fn keep(&self, frame: KeptFrame) {
+        let is_new = self.kept.set(frame).is_ok();
+        debug_assert!(is_new);
+    }
+
+    /// The frame, if it has been encoded already.
+    pub fn kept(&self) -> Option<&KeptFrame> {
+        self.kept.get()
+    }
+}
+
+/// The places for frames that later ones can be predicted from. Decoders do the same with theirs.
+#[derive(Default)]
+pub(super) struct PlannedSlots {
+    frames: [Option<Arc<PlannedFrame>>; 8],
+}
+
+impl PlannedSlots {
+    /// At most `count` frames that a new one can be predicted from, with the best ones first. Each
+    /// of them comes with its slot. `first` is the number of the first frame in the group.
+    pub fn choose(
+        &self,
+        number: usize,
+        level: usize,
+        first: usize,
+        count: usize,
+    ) -> Vec<(usize, Arc<PlannedFrame>)> {
+        let is_allowed = |frame: &PlannedFrame| match level {
+            BASE_LEVEL => frame.level <= BASE_LEVEL,
+            _ => frame.level < level || frame.level == level && frame.number < first,
+        };
+        let frames = self.frames.iter().enumerate();
+        let mut frames: Vec<(usize, Arc<PlannedFrame>)> = frames
+            .filter_map(|(slot, frame)| Some((slot, frame.clone()?)))
+            .filter(|(_, frame)| is_allowed(frame))
+            .collect();
+        // The closest ones are the most similar ones. Those of lower levels look better.
+        frames.sort_by_key(|(_, frame)| (frame.number.abs_diff(number), frame.level));
+        frames.truncate(count);
+        frames
+    }
+
+    /// Finds a frame by its number, and gives its slot.
+    pub fn find(&self, number: usize) -> (usize, Arc<PlannedFrame>) {
+        let frames = self.frames.iter().enumerate();
+        let mut frames = frames.filter_map(|(slot, frame)| Some((slot, frame.clone()?)));
+        let found = frames.find(|(_, frame)| frame.number == number);
+        found.expect("frames are kept until they are shown")
+    }
+
+    /// The slot for a new frame. It takes the place of the oldest one that is not needed any more,
+    /// but the last frames of groups stay longer than the others.
+    pub fn next_slot(&self, number: usize) -> usize {
+        let value = |&slot: &usize| {
+            let frame = self.frames[slot].as_ref()?;
+            Some(match frame.level <= BASE_LEVEL {
+                // It has not been shown yet.
+                _ if frame.number > number => usize::MAX,
+                true => frame.number + 2 * GROUP_SIZE,
+                false => frame.number,
+            })
+        };
+        (0..self.frames.len()).min_by_key(value).unwrap_or(0)
+    }
+
+    /// Puts a frame into a slot.
+    pub fn keep(&mut self, frame: &Arc<PlannedFrame>, slot: usize) {
+        self.frames[slot] = Some(frame.clone());
+    }
+
+    /// Puts a key frame into the first slot. Decoders forget everything else.
+    pub fn keep_only(&mut self, frame: &Arc<PlannedFrame>) {
+        *self = PlannedSlots::default();
+        self.keep(frame, 0);
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +188,39 @@ mod tests {
             assert!(shown.into_iter().eq(0..count));
             encoded.sort_unstable();
             assert!(encoded.into_iter().eq(0..count));
+        }
+    }
+
+    /// Frames are predicted from closer ones on both sides, but not from those of higher levels, and
+    /// from the same level only in other groups. So frames of a level can be encoded at the same
+    /// time.
+    #[test]
+    fn frames_of_a_level_do_not_need_each_other() {
+        let mut slots = PlannedSlots::default();
+        slots.keep_only(&PlannedFrame::new(0, 0));
+        for (first, count) in [(1, 16), (17, 16), (33, 7), (40, 16), (56, 16)] {
+            for step in steps(count) {
+                let Step::Encode { index, level, is_reference, .. } = step else { continue };
+                let number = first + index;
+                let references = slots.choose(number, level, first, 7);
+                assert!(references.iter().any(|(_, frame)| frame.number < number));
+                if level > BASE_LEVEL {
+                    assert!(references.iter().any(|(_, frame)| frame.number > number));
+                }
+                for (slot, frame) in references {
+                    let highest = match level {
+                        BASE_LEVEL => BASE_LEVEL,
+                        _ if frame.number < first => level,
+                        _ => level - 1,
+                    };
+                    assert!(frame.level <= highest, "{number} is predicted from {}", frame.number);
+                    assert_eq!(slots.find(frame.number).0, slot);
+                }
+                if is_reference {
+                    let slot = slots.next_slot(number);
+                    slots.keep(&PlannedFrame::new(number, level), slot);
+                }
+            }
         }
     }
 

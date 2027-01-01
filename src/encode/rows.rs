@@ -22,7 +22,7 @@ use std::sync::Mutex;
 /// Each row stays so many superblocks behind the one above, and starts with the probabilities that
 /// are there then. The data has those at the end of that row, but nobody wants to wait for them. The
 /// choices get a bit worse.
-const LEAD: usize = 3;
+pub(super) const LEAD: usize = 3;
 
 /// A frame whose blocks are not chosen yet.
 pub(super) struct Rows<'a> {

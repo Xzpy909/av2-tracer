@@ -4,6 +4,7 @@
 use super::copies::Finished;
 use super::effort::Effort;
 use super::filters::FilterSearch;
+use super::group::KeptFrame;
 use super::importance;
 use super::motion::{guess_motion, Guesses};
 use super::plan::{Plan, Writer};
@@ -13,12 +14,12 @@ use super::quality::{self, bit_price, choose_index, FrameQuality, Segments};
 use super::repeats::Repeats;
 use super::rows::Rows;
 use super::search::{MotionSources, SearchedReference};
+use super::threads::Threads;
 use super::visibility::{self, fine_texture, Masking, WEIGHT_SIZE};
 use super::{headers, search};
 use crate::cdf::Cdfs;
-use crate::encode::threads::Threads;
 use crate::error::EncodeError;
-use crate::frame::Frame;
+use crate::frame::{Frame, Picture};
 use crate::grid::Grid;
 use crate::header::{
     max_index, BlockCopy, ChromaLayout, ColorInfo, FrameHeader, FrameSize, Quantization,
@@ -29,32 +30,33 @@ use crate::motion::MotionField;
 use crate::obu::Layer;
 use crate::tile::{keeps_cdfs, start_cdfs, Decoded, FilterChoices, FrameContext, Tile};
 use std::ops::Range;
-use std::sync::Arc;
 
-/// A frame of a video as it was before.
+/// A frame as it was before.
 pub(super) struct Original {
-    pub frame: Frame,
-    /// Its luma samples, prepared for finding motion.
+    /// The samples. The planes are filled up to whole superblocks with those at the edges.
+    pub picture: Picture,
+    /// Copies of the luma samples for finding motion.
     pub luma: Pyramid,
 }
 
 impl Original {
-    pub fn new(frame: Frame, threads: &Threads) -> Self {
+    pub fn new(frame: &Frame, threads: &Threads) -> Self {
         let size = FrameSize::whole(frame.width(), frame.height());
-        let source = fill_up(&frame, &size, 1);
+        let (bit_depth, layout, color) = (frame.bit_depth(), frame.layout(), frame.color());
+        let planes = fill_up(frame, &size);
         let sides = (4 * size.columns, 4 * size.rows);
-        let luma = Pyramid::new(&source[0], sides, frame.bit_depth(), threads);
-        Original { frame, luma }
+        let luma = Pyramid::new(&planes[0], sides, bit_depth, threads);
+        Original { picture: Picture { size, bit_depth, layout, color, planes }, luma }
     }
 }
 
 /// A frame to encode.
 pub(super) struct Task<'a> {
-    pub frame: &'a Frame,
+    pub original: &'a Original,
     /// How much errors matter in each part, because of other frames that depend on it.
     pub importance: Option<&'a Grid<f32>>,
     pub sequence: &'a SequenceHeader,
-    /// The place of the frame in the video.
+    /// The number of frames since the last key frame.
     pub order: i32,
     /// How much detail may be lost, in the scale for 8 bits per sample. Without it, nothing is.
     pub quantizer: Option<i32>,
@@ -68,9 +70,8 @@ pub(super) struct Task<'a> {
 /// The frames that another one can be predicted from.
 #[derive(Clone, Copy)]
 pub(super) struct Earlier<'a> {
-    pub slots: &'a Slots,
-    /// Their samples, prepared for finding motion.
-    pub samples: &'a [Option<Arc<Reference>>; 8],
+    /// They come with their slots, and the best ones come first.
+    pub references: &'a [(usize, &'a KeptFrame)],
     /// The slots that the new frame goes to, as bits.
     pub refreshes: u32,
     /// Whether the new frame is shown at once.
@@ -102,13 +103,11 @@ fn index_of(quantizer: i32, bit_depth: u8) -> usize {
 impl Task<'_> {
     /// Finds the best way to encode the frame, and writes it.
     pub fn run(&self) -> Result<Encoded, EncodeError> {
-        let Task { frame, effort, threads, progress, .. } = *self;
-        let size = (frame.width(), frame.height());
-        let source = fill_up(frame, &FrameSize::whole(size.0, size.1), 3);
-        let bit_depth = self.sequence.info.bit_depth;
-        let layout = frame.layout();
-        let repeats = self.find_repeats(&source);
-        let (weights, quantization) = self.choose_quality(&source, repeats.as_ref());
+        let Task { original, effort, threads, progress, .. } = *self;
+        let Picture { layout, color, bit_depth, planes: ref source, .. } = original.picture;
+        let size = self.size();
+        let repeats = self.find_repeats();
+        let (weights, quantization) = self.choose_quality(repeats.as_ref());
         let mut sequence = self.sequence.clone();
         if repeats.is_some() {
             sequence.transform.skip_coding = true;
@@ -118,11 +117,26 @@ impl Task<'_> {
             sequence.partition.separate_chroma &= layout != ChromaLayout::Yuv444;
         }
         let mut header = match self.earlier {
-            Some(Earlier { slots, refreshes, is_shown, .. }) => FrameHeader {
-                refreshes,
-                is_shown_now: is_shown,
-                ..headers::inter_frame_header(&sequence, self.order, size, quantization, slots)?
-            },
+            Some(Earlier { references, refreshes, is_shown }) => {
+                let mut slots = Slots::default();
+                for (slot, frame) in references {
+                    slots.slots[*slot] = Some(frame.slot.clone());
+                }
+                let list: Vec<usize> = references.iter().map(|(slot, _)| *slot).collect();
+                let order = self.order;
+                FrameHeader {
+                    refreshes,
+                    is_shown_now: is_shown,
+                    ..headers::inter_frame_header(
+                        &sequence,
+                        order,
+                        size,
+                        quantization,
+                        &list,
+                        &slots,
+                    )?
+                }
+            }
             None => headers::key_frame_header(&sequence, self.order, size, quantization)?,
         };
         if repeats.is_some() {
@@ -134,9 +148,10 @@ impl Task<'_> {
         let segments = Segments::new(&header.quantization, &weights, bit_depth);
         header.segmentation = segments.header();
         let quality = FrameQuality { weights, segments };
-        let references = self.references(&header);
+        let earlier = self.earlier.iter().flat_map(|earlier| earlier.references);
+        let references: Vec<Slot> = earlier.map(|(_, frame)| frame.slot.clone()).collect();
         let mut decoded = Decoded::new(&sequence, &header, &references);
-        let (rough, details) = roughen(&source, &sequence, &header, &quality, threads);
+        let (rough, details) = roughen(source, &sequence, &header, &quality, threads);
 
         let cdfs = start_cdfs(&sequence, &header, &references);
         let (own_matrices, motion_field) = (OwnMatrices::default(), MotionField::default());
@@ -147,22 +162,18 @@ impl Task<'_> {
             (&cdfs, &own_matrices),
             &decoded.blocks,
         );
-        let motion = self.earlier.map(|earlier| {
-            let size = (4 * header.size.columns, 4 * header.size.rows);
-            let current = Pyramid::new(&source[0], size, bit_depth, threads);
-            let searched = self.searched_references(&header, &earlier, &current);
-            (current, searched)
-        });
-        let motion = motion.as_ref().map(|(current, references)| {
-            let list = references.iter().map(|(number, samples, guesses, distance)| {
+        let current = &original.luma.planes[0];
+        let searched = self.searched_references(&header);
+        let motion = self.earlier.map(|_| {
+            let references = searched.iter().map(|(number, samples, guesses, distance)| {
                 SearchedReference { number: *number, samples, guesses, distance: *distance }
             });
-            MotionSources { current: &current.planes[0], references: list.collect() }
+            MotionSources { current, references: references.collect() }
         });
         let rows = Rows {
             motion: motion.as_ref(),
             context: &context,
-            source: &source,
+            source,
             rough: &rough,
             details: &details,
             quality: &quality,
@@ -182,7 +193,7 @@ impl Task<'_> {
             let weights = usual.map(|step| 1.0 / (price * step * step));
             let search = FilterSearch {
                 sequence: &sequence,
-                source: &source,
+                source,
                 weights,
                 visibility: &quality.weights,
                 effort,
@@ -198,7 +209,7 @@ impl Task<'_> {
         let start = (&cdfs, &own_matrices);
         let (tiles, ends) = write_tiles(&sequence, &header, motion, start, &plans, &mut decoded);
         let payload = headers::write_frame(&sequence, &header, &references, &tiles)?;
-        let what = (Layer::default(), frame.color());
+        let what = (Layer::default(), color);
         let stored =
             StoredFrame::new(&sequence, &header, &references, what, (cdfs, &ends), &mut decoded);
         let more_steps = max_index(bit_depth) as i32 - 255;
@@ -211,40 +222,27 @@ impl Task<'_> {
         Ok(Encoded { payload, stored, samples, quantizer, sequence })
     }
 
+    /// The width and height of the frame.
+    fn size(&self) -> (usize, usize) {
+        let size = &self.original.picture.size;
+        (size.width, size.height)
+    }
+
     /// The references in which blocks are searched: their numbers, their samples, a rough idea of
     /// the motion, and how many frames they are before this one.
-    fn searched_references<'b>(
-        &self,
-        header: &FrameHeader,
-        earlier: &Earlier<'b>,
-        current: &Pyramid,
-    ) -> Vec<(i8, &'b Reference, Guesses, i32)> {
-        let inter = header.inter.iter().flat_map(|inter| &inter.references).enumerate();
-        let list: Vec<(i8, &'b Reference, i32)> = inter
-            .take(self.effort.references)
-            .filter_map(|(number, reference)| {
-                let samples = earlier.samples[reference.slot].as_deref()?;
-                Some((number as i8, samples, reference.distance))
-            })
-            .collect();
-        self.threads.in_parallel(list, |(number, samples, distance)| {
-            (number, samples, guess_motion(current, &samples.pyramid), distance)
+    fn searched_references(&self, header: &FrameHeader) -> Vec<(i8, &Reference, Guesses, i32)> {
+        let frames = self.earlier.iter().flat_map(|earlier| earlier.references);
+        let headers = header.inter.iter().flat_map(|inter| &inter.references);
+        let list = frames.zip(headers).enumerate().take(self.effort.references);
+        self.threads.in_parallel(list.collect(), |(number, ((_, frame), reference))| {
+            let guesses = guess_motion(&self.original.luma, &frame.samples.pyramid);
+            (number as i8, &frame.samples, guesses, reference.distance)
         })
     }
 
-    /// The references in the header, in the same order.
-    fn references(&self, header: &FrameHeader) -> Vec<Slot> {
-        let slot = |number: usize| {
-            let slots = self.earlier.expect("the header has references").slots;
-            slots.slots[number].clone().expect("references exist")
-        };
-        let inter = header.inter.iter().flat_map(|inter| &inter.references);
-        inter.map(|reference| slot(reference.slot)).collect()
-    }
-
     /// Finds the parts of a picture that look the same as others, if there are many.
-    fn find_repeats(&self, source: &[Grid<u16>]) -> Option<Repeats> {
-        let layout = self.frame.layout();
+    fn find_repeats(&self) -> Option<Repeats> {
+        let Picture { layout, color, bit_depth, ref planes, .. } = self.original.picture;
         // Small color planes do not have copies, so they need blocks of their own.
         let can_have_copies = self.sequence.partition.separate_chroma
             || layout.planes() == 1
@@ -252,35 +250,29 @@ impl Task<'_> {
         if !self.sequence.single_picture || !can_have_copies {
             return None;
         }
-        let bit_depth = self.sequence.info.bit_depth;
         let step = match self.quantizer {
             Some(quantizer) => quality::step_size(index_of(quantizer, bit_depth), 0, bit_depth),
             None => 1.0,
         };
-        let luma_bits = match self.frame.color().matrix {
+        let luma_bits = match color.matrix {
             // Only the other planes need more bits.
             ColorInfo::EXACT_DIFFERENCES => bit_depth - 2,
             _ => bit_depth,
         };
-        let size = (self.frame.width(), self.frame.height());
-        Repeats::find(&source[0], size, luma_bits, step, self.threads)
+        Repeats::find(&planes[0], self.size(), luma_bits, step, self.threads)
     }
 
     /// Chooses how much errors count in each part of the frame, and the usual steps between the
     /// levels of coefficients.
-    fn choose_quality(
-        &self,
-        source: &[Grid<u16>],
-        repeats: Option<&Repeats>,
-    ) -> (Grid<f32>, Quantization) {
-        let (sequence, threads) = (self.sequence, self.threads);
-        let size = (self.frame.width(), self.frame.height());
+    fn choose_quality(&self, repeats: Option<&Repeats>) -> (Grid<f32>, Quantization) {
+        let (sequence, threads, size) = (self.sequence, self.threads, self.size());
+        let Picture { color, bit_depth, planes: ref source, .. } = self.original.picture;
         let Some(quantizer) = self.quantizer else {
             let [rows, columns] = [size.1, size.0].map(|size| size.next_multiple_of(256));
             let weights = Grid::new(rows / WEIGHT_SIZE, columns / WEIGHT_SIZE, 1.0);
             return (weights, Quantization::default());
         };
-        let (is_picture, bit_depth) = (sequence.single_picture, sequence.info.bit_depth);
+        let is_picture = sequence.single_picture;
         let masking = match (repeats, is_picture) {
             (Some(_), _) => Masking::TEXT,
             (_, true) => Masking::PHOTO,
@@ -308,7 +300,7 @@ impl Task<'_> {
         let texture = (is_picture && repeats.is_none())
             .then(|| fine_texture(&source[0], &weights, size, bit_depth));
         let index = choose_index(usual, &mut weights, bit_depth);
-        let is_rgb = self.frame.color().matrix == 0;
+        let is_rgb = color.matrix == 0;
         (weights, quality::quantization(sequence, is_rgb, index, usual, texture))
     }
 }
@@ -389,10 +381,10 @@ fn write_tiles(
 
 pub(super) const NO_ERRORS: &str = "the encoder only makes choices that are possible";
 
-/// Copies the samples of the first planes of a frame. They are filled up to whole superblocks with
-/// the samples at the edges.
-fn fill_up(frame: &Frame, size: &FrameSize, count: usize) -> Vec<Grid<u16>> {
-    let planes = frame.planes().take(count).enumerate().map(|(i, plane)| {
+/// Copies the samples of a frame. The planes are filled up to whole superblocks with the samples at
+/// the edges.
+fn fill_up(frame: &Frame, size: &FrameSize) -> Vec<Grid<u16>> {
+    let planes = frame.planes().enumerate().map(|(i, plane)| {
         let (shift_x, shift_y) = if i > 0 { frame.layout().shifts() } else { (0, 0) };
         let height = (4 * size.rows).next_multiple_of(256) >> shift_y;
         let width = (4 * size.columns).next_multiple_of(256) >> shift_x;
