@@ -271,6 +271,8 @@ struct Lines<'a> {
     /// blocks at the edges, that can be before the first sample, and then it is a huge number.
     start: usize,
     stride: usize,
+    /// Whether samples have 8 bits.
+    has_bytes: bool,
 }
 
 impl Lines<'_> {
@@ -361,28 +363,26 @@ pub(crate) fn interpolate(
         // Vectors also load samples that do not count, but they have to be in memory.
         && PADDED <= stride
         && needed_rows.1 as usize + 1 < source.plane.rows();
+    let has_bytes = source.bit_depth == 8;
     let lines = if is_inside {
         let start = (row as isize * stride as isize + column as isize) as usize;
-        Lines { samples: source.plane.tail(0, 0), start, stride }
+        Lines { samples: source.plane.tail(0, 0), start, stride, has_bytes }
     } else {
         for i in needed_rows.0..=needed_rows.1 {
             source.read(i, column, &mut buffers.padded[(i - row) as usize][..width + 8]);
         }
-        Lines { samples: buffers.padded.as_flattened(), start: 0, stride: PADDED }
+        Lines { samples: buffers.padded.as_flattened(), start: 0, stride: PADDED, has_bytes }
     };
-    let has_bytes = source.bit_depth == 8;
-    filter_block(&lines, (width, height), filters, rounding, has_bytes, &mut buffers.rows, output);
+    filter_block(&lines, (width, height), filters, rounding, &mut buffers.rows, output);
 }
 
 dispatch! {
-    /// Filters a block that starts in the fourth row and column of `lines`. `has_bytes` tells that
-    /// samples have 8 bits.
+    /// Filters a block that starts in the fourth row and column of `lines`.
     fn filter_block(
         lines: &Lines,
         size: (usize, usize),
         filters: [Factors; 2],
         rounding: Rounding,
-        has_bytes: bool,
         rows: &mut Rows,
         output: &mut Layer,
     ) = filter_block_with;
@@ -410,12 +410,12 @@ fn filter_block_with<S: Simd>(
     size: (usize, usize),
     [horizontal, vertical]: [Factors; 2],
     rounding: Rounding,
-    has_bytes: bool,
     rows: &mut Rows,
     output: &mut Layer,
 ) {
     let first = Rounding { shift: FIRST_SHIFT, add: 1 << (FIRST_SHIFT - 1) };
     let (width, height) = size;
+    let has_bytes = lines.has_bytes;
     if vertical.pairs == 0 {
         // Without a second filter, there is only something to round.
         let last = Rounding { shift: rounding.shift - 7, add: rounding.add >> 7 };
