@@ -21,11 +21,66 @@ pub(super) struct Levels {
     levels: [u8; STRIDE * 37],
     /// For coefficients without a transform: -1, 0 or 1.
     signs: [i8; STRIDE * 37],
+    /// For transforms in both directions, see [`Place::cell`]: each level up to 3, and 256 times
+    /// the level up to 5. Sums of some of them do not mix.
+    cells: [u16; CELLS],
+    /// The levels in the order of the stream.
+    sorted: [u8; 1024],
+}
+
+/// More than enough for 32x32 coefficients, with two more columns and two more rows.
+const CELLS: usize = 2048;
+
+/// What the contexts of a coefficient depend on, for transforms in both directions.
+#[derive(Clone, Copy)]
+struct Place {
+    /// The position in the transform.
+    position: u16,
+    /// The place in `Levels::cells`, which have two more columns than the transform.
+    cell: u16,
+    /// Where the contexts start, and the largest one after that.
+    context: u8,
+    most: u8,
+    is_low: bool,
+}
+
+type Places = [[Vec<Place>; 4]; 4];
+
+/// The places in the order of the stream for luma, like [`DIAGONAL_SCANS`].
+static LUMA_PLACES: LazyLock<Places> = LazyLock::new(|| places(0));
+static CHROMA_PLACES: LazyLock<Places> = LazyLock::new(|| places(1));
+
+fn places(plane: usize) -> Places {
+    let places = |width_log2: usize, height_log2: usize| {
+        let coded = TxSize::new(width_log2 + 2, height_log2 + 2);
+        let place = |&position: &u16| {
+            let (row, column) = split_position(usize::from(position), coded);
+            let is_low = is_low_frequency(row, column, TxClass::TwoD, plane);
+            let (context, most) = match row + column {
+                _ if plane > 0 => (0, 3),
+                0 => (0, 8),
+                1 => (9, 6),
+                2..=3 => (16, 4),
+                4..=5 => (0, 4),
+                6..=7 => (5, 4),
+                _ => (10, 4),
+            };
+            let cell = (row * (coded.width() + 2) + column) as u16;
+            Place { position, cell, context, most, is_low }
+        };
+        diagonal_order(coded).iter().map(place).collect()
+    };
+    std::array::from_fn(|width| std::array::from_fn(|height| places(width, height)))
 }
 
 impl Default for Box<Levels> {
     fn default() -> Self {
-        Box::new(Levels { levels: [0; STRIDE * 37], signs: [0; STRIDE * 37] })
+        Box::new(Levels {
+            levels: [0; STRIDE * 37],
+            signs: [0; STRIDE * 37],
+            cells: [0; CELLS],
+            sorted: [0; 1024],
+        })
     }
 }
 
@@ -162,7 +217,7 @@ impl<S: Coder> Tile<'_, S> {
             if S::HAS_SAMPLES && !S::IS_ENCODER {
                 coefficients.values[..area].fill(0);
             }
-            self.levels.levels[..(coded.height() + 5) * STRIDE].fill(0);
+            let class = coefficients.kind.class();
             let dc_context = contexts.dc_sign;
             let reader = Reader { coded, plane, size_context, dc_context };
             let is_identity = coefficients.kind == TxType::Identity;
@@ -171,13 +226,20 @@ impl<S: Coder> Tile<'_, S> {
                 && (is_skip_coded || is_copy)
                 && self.sequence.transform.skip_coding
             {
+                self.levels.levels[..(coded.height() + 5) * STRIDE].fill(0);
                 self.levels.signs[..(coded.height() + 1) * STRIDE].fill(0);
                 coefficients.count = area;
                 self.read_samples(&reader, count, &mut coefficients.values)
             } else {
                 let kind = coefficients.kind;
                 let is_lossless = block.lossless;
-                self.read_levels(&reader, count, kind, is_lossless, &mut coefficients.values)
+                let values = &mut coefficients.values;
+                if class == TxClass::TwoD {
+                    self.read_square_levels(&reader, count, kind, is_lossless, values)
+                } else {
+                    self.levels.levels[..(coded.height() + 5) * STRIDE].fill(0);
+                    self.read_levels(&reader, count, kind, is_lossless, values)
+                }
             };
             self.coefficients[plane] = coefficients;
         }
@@ -385,6 +447,183 @@ impl<S: Coder> Tile<'_, S> {
         (level_sum as u8, dc_sign)
     }
 
+    /// Does the same as `read_levels` for transforms that work in both directions. Most do, so this
+    /// one is made to be fast.
+    fn read_square_levels(
+        &mut self,
+        reader: &Reader,
+        count: usize,
+        kind: TxType,
+        is_lossless: bool,
+        values: &mut [i32],
+    ) -> (u8, u8) {
+        let &Reader { coded, plane, size_context, dc_context } = reader;
+        let is_luma = plane == 0;
+        let quantization = &self.header.quantization;
+        let hides_parity =
+            quantization.parity_hiding && !is_lossless && is_luma && kind != TxType::Identity;
+        let has_states = quantization.trellis && !is_lossless && is_luma;
+        let places = if is_luma { &LUMA_PLACES } else { &CHROMA_PLACES };
+        let places = &places[coded.width_log2() - 2][coded.height_log2() - 2][..count];
+
+        let level_of = |value: i32, state: u8, is_hidden: bool| {
+            let value = value.unsigned_abs() as usize;
+            match has_states {
+                true => (value + usize::from(state >> 1 & 1)) >> 1,
+                false => value >> usize::from(is_hidden),
+            }
+        };
+        let symbols_of = |level: usize, is_low: bool| {
+            let max = if is_low { BASE_LEVELS_LOW } else { BASE_LEVELS } + LEVEL_RANGE;
+            match has_states && level > max {
+                true => max + (level - max) % 2,
+                false => level,
+            }
+        };
+
+        let down = coded.width() + 2;
+        let Levels { cells, sorted, .. } = &mut *self.levels;
+        cells[..(coded.height() + 2) * down].fill(0);
+        let sorted = &mut sorted[..count];
+        let (symbols, cdfs) = (&mut self.symbols, &mut self.cdfs.coeffs);
+        let mut state = 0;
+        let mut parity = 0;
+        let mut nonzero = 0;
+        for (i, (place, sorted)) in places.iter().zip(&mut *sorted).enumerate().rev() {
+            let &Place { position, cell, context, most, is_low } = place;
+            let is_hidden = i == 0 && hides_parity && nonzero >= HIDING_THRESHOLD;
+            let known = match S::IS_ENCODER {
+                true => {
+                    symbols_of(level_of(values[usize::from(position)], state, is_hidden), is_low)
+                }
+                false => 0,
+            };
+            // The next ones to the right, below, and below to the right
+            let cell = usize::from(cell);
+            let at = |place: usize| u32::from(cells[place % CELLS]);
+            let near = at(cell + 1) + at(cell + down) + at(cell + down + 1);
+            let mut level = if i == count - 1 {
+                let context = last_context(coded, i);
+                let known = known.wrapping_sub(1);
+                1 + match (is_luma, is_low) {
+                    (true, true) => symbols
+                        .code_up_to(&mut cdfs.coeff_base_lf_eob[size_context][context], known),
+                    (true, false) => {
+                        symbols.code_up_to(&mut cdfs.coeff_base_eob[size_context][context], known)
+                    }
+                    (false, true) => {
+                        symbols.code_up_to(&mut cdfs.coeff_base_lf_eob_uv[context], known)
+                    }
+                    (false, false) => {
+                        symbols.code_up_to(&mut cdfs.coeff_base_eob_uv[context], known)
+                    }
+                }
+            } else if is_luma {
+                let sum = near + at(cell + 2) + at(cell + 2 * down);
+                let choice = usize::from(state >> 1 & 1);
+                // Nearby levels at low frequencies can be larger.
+                let sum = if is_low && !is_hidden { sum >> 8 } else { sum & 255 };
+                let sum = (sum + 1) >> 1;
+                let context = sum.min(most.into()) as usize + usize::from(context);
+                if is_hidden {
+                    symbols.code_up_to(&mut cdfs.coeff_base_ph[sum.min(4) as usize], known)
+                } else if is_low {
+                    let cdf = &mut cdfs.coeff_base_lf[size_context][context][choice];
+                    symbols.code_up_to(cdf, known)
+                } else {
+                    let cdf = &mut cdfs.coeff_base[size_context][context][choice];
+                    symbols.code_up_to(cdf, known)
+                }
+            } else {
+                let sum = if is_low { near >> 8 } else { near & 255 };
+                let context = ((sum + 1) >> 1).min(3) as usize + 4 * (plane - 1);
+                match is_low {
+                    true => symbols.code_up_to(&mut cdfs.coeff_base_lf_uv[context], known),
+                    false => symbols.code_up_to(&mut cdfs.coeff_base_uv[context], known),
+                }
+            };
+            let base = if is_low { BASE_LEVELS_LOW } else { BASE_LEVELS };
+            if level > base && (is_luma || !is_low) {
+                let context = (((near >> 8) + 1) >> 1).min(6) as usize;
+                let known = known.wrapping_sub(level);
+                level += if !is_luma {
+                    symbols.code_up_to(&mut cdfs.coeff_br_uv[context.min(3)], known)
+                } else if is_low {
+                    let context = if i == 0 { context } else { context + 7 };
+                    symbols.code_up_to(&mut cdfs.coeff_br_lf[context], known)
+                } else {
+                    symbols.code_up_to(&mut cdfs.coeff_br[context], known)
+                };
+            }
+            if has_states {
+                state = NEXT_STATE[usize::from(state)][level & 1];
+            }
+            if i > 0 {
+                parity ^= level.min(BASE_LEVELS + LEVEL_RANGE + 1) & 1;
+                nonzero += usize::from(level != 0);
+            }
+            cells[cell % CELLS] = (level.min(3) | level.min(5) << 8) as u16;
+            *sorted = level as u8;
+        }
+
+        let is_hidden_first = hides_parity && nonzero >= HIDING_THRESHOLD;
+        state = 0;
+        let mut large = LargeLevels { average: 0 };
+        let mut level_sum = 0;
+        let mut dc_sign = 0;
+        for (i, (place, &level)) in places.iter().zip(&*sorted).enumerate().rev() {
+            let level = u32::from(level);
+            let is_hidden = i == 0 && is_hidden_first;
+            if level == 0 && !(is_hidden && parity > 0) {
+                if has_states {
+                    state = NEXT_STATE[usize::from(state)][0];
+                }
+                continue;
+            }
+            let position = usize::from(place.position);
+            let known = S::IS_ENCODER && values[position] < 0;
+            let is_negative = if i == 0 && is_luma {
+                let signs = &mut cdfs.dc_sign[0][usize::from(is_hidden_first)];
+                symbols.code_flag(&mut signs[dc_context], known)
+            } else {
+                symbols.code_bit(known)
+            };
+            let max = if is_hidden {
+                BASE_LEVELS + 1
+            } else if !place.is_low {
+                BASE_LEVELS + LEVEL_RANGE + 1
+            } else if is_luma {
+                BASE_LEVELS_LOW + LEVEL_RANGE + 1
+            } else {
+                BASE_LEVELS_LOW + 1
+            };
+            let shifts = (u32::from(is_hidden), u32::from(has_states));
+            let known = match S::IS_ENCODER {
+                true => level_of(values[position], state, is_hidden) as u32,
+                false => 0,
+            };
+            let mut value = large.finish(symbols, level, max as u32, shifts, known);
+            if is_hidden {
+                value = 2 * value + parity as u32;
+            }
+            if i == 0 && value > 0 {
+                dc_sign = if is_negative { 1 } else { 2 };
+            }
+            level_sum = (level_sum + value).min(4);
+            if has_states {
+                let is_shifted = u32::from(state) >> 1 & 1;
+                state = NEXT_STATE[usize::from(state)][value as usize & 1];
+                if value > 0 {
+                    value = 2 * value - is_shifted;
+                }
+            }
+            let value = if is_negative { -(value as i32) } else { value as i32 };
+            values[position] = value;
+            symbols.keep_coefficient(position, value);
+        }
+        (level_sum as u8, dc_sign)
+    }
+
     /// Reads the coefficients of a transform, from the last one to the first.
     ///
     /// Gives the sum of the levels and the kind of sign of the first coefficient.
@@ -524,16 +763,7 @@ impl<S: Coder> Tile<'_, S> {
         index: usize,
         known: usize,
     ) -> usize {
-        let area = 1 << (reader.coded.width_log2() + reader.coded.height_log2());
-        let context = if index == 0 {
-            0
-        } else if index <= area / 8 {
-            1
-        } else if index <= area / 4 {
-            2
-        } else {
-            3
-        };
+        let context = last_context(reader.coded, index);
         let cdfs = &mut self.cdfs.coeffs;
         let size = reader.size_context;
         match (reader.plane > 0, at.is_low) {
@@ -676,6 +906,18 @@ struct Coefficient {
     class: TxClass,
     is_low: bool,
     is_hidden: bool,
+}
+
+/// The context for the last level that is not zero, given its number.
+#[inline(always)]
+fn last_context(coded: TxSize, index: usize) -> usize {
+    let area = 1 << (coded.width_log2() + coded.height_log2());
+    match index {
+        0 => 0,
+        _ if index <= area / 8 => 1,
+        _ if index <= area / 4 => 2,
+        _ => 3,
+    }
 }
 
 #[inline(always)]
