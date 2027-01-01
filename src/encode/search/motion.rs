@@ -8,6 +8,7 @@ use super::motion_costs::VectorCosts;
 use crate::block::Vector;
 use crate::encode::copies::Offset;
 use crate::encode::headers::SUPERBLOCK;
+use crate::encode::logarithm::log2;
 use crate::encode::motion::Guesses;
 use crate::encode::pyramid::{Reference, SmallPlane};
 use crate::motion::scale;
@@ -116,6 +117,11 @@ impl Field {
     pub fn best_for(&self, block: Target) -> Option<(Vector, &Differences)> {
         let best = usize::from(self.best[block.number]);
         Some((*self.vectors.get(best)?, &self.differences[best]))
+    }
+
+    /// The differences for a vector, if it has been tried.
+    pub fn differences_for(&self, vector: Vector) -> Option<&Differences> {
+        self.differences.get(usize::from(self.table[self.find_place(vector)]))
     }
 
     /// The place of a vector in the table. The last one that was looked at is free if it is new.
@@ -351,7 +357,60 @@ impl MotionSearch {
     /// What the differences between a block and the average of the samples that two vectors lead to
     /// cost. Vectors that lead too far away have none.
     pub fn cost_of_pair(&self, sources: [(&Reference, Vector); 2], block: Target) -> Option<f32> {
-        let Target { number, place: (row, column), sides: (rows, columns) } = block;
+        let (sum, _) = self.compare_with_pair(sources, block)?;
+        Some(sum as f32 * self.prices[block.number])
+    }
+
+    /// Like `cost_of`, but closer to the real cost of a block. It matters how even the differences
+    /// are: if most of them are in a small part of a block, they are hard to encode together with the
+    /// rest.
+    pub fn cost_of_block(&self, differences: &Differences, block: Target) -> f32 {
+        let Target { place: (row, column), sides: (rows, columns), .. } = block;
+        let (mut all, mut squares) = (0, 0);
+        for line in differences.chunks_exact(UNITS / 2).skip(row / 2).take(rows / 2) {
+            for &sum in &line[column / 2..(column + columns) / 2] {
+                all += u32::from(sum);
+                squares += u64::from(sum) * u64::from(sum);
+            }
+        }
+        self.cost_of_squares(all, squares, block)
+    }
+
+    /// The same for the average of two predictions, see `cost_of_pair`.
+    pub fn cost_of_block_with_pair(
+        &self,
+        sources: [(&Reference, Vector); 2],
+        block: Target,
+    ) -> Option<f32> {
+        let (sum, squares) = self.compare_with_pair(sources, block)?;
+        Some(self.cost_of_squares(sum, squares, block))
+    }
+
+    /// Estimates the cost of a block with the sum of what `Differences` has for it, and that of the
+    /// squares. The numbers in here pick the best blocks most often, compared with the real estimates
+    /// for the superblocks of some videos.
+    fn cost_of_squares(&self, sum: u32, squares: u64, block: Target) -> f32 {
+        let price = self.prices[block.number];
+        let (rows, columns) = block.sides;
+        let squares = price * price * squares as f32;
+        let plain = 0.075 * squares;
+        // Transforms have at most 32 coefficients in each direction. Finer details get lost in
+        // larger blocks.
+        let count = (16 * rows.min(8) * columns.min(8)) as f32;
+        let lost = if rows.max(columns) > 8 { 0.13 * plain } else { 0.0 };
+        let start = 4.0 + 9.0 * log2((rows * columns) as f32 / 4.0);
+        let coded = 0.12 * price * sum as f32 + 0.25 * count * log2(1.0 + 0.025 * squares / count);
+        plain.min(start + coded + lost)
+    }
+
+    /// Compares a block with the average of the samples that two vectors lead to. Gives the sum of
+    /// the differences, and that of the squares of the sums in squares of 8x8 samples.
+    fn compare_with_pair(
+        &self,
+        sources: [(&Reference, Vector); 2],
+        block: Target,
+    ) -> Option<(u32, u64)> {
+        let Target { place: (row, column), sides: (rows, columns), .. } = block;
         let mut lines: [&[u8]; 4] = [&[]; 4];
         for ((reference, vector), lines) in sources.into_iter().zip(lines.chunks_exact_mut(2)) {
             let [y, x] = self.source_of(vector);
@@ -364,8 +423,7 @@ impl MotionSearch {
         let stride = sources[0].0.halves[0].stride;
         let samples = &self.samples[4 * (row * SUPERBLOCK + column)..];
         let size = (4 * columns, 4 * rows);
-        let sum = compare_with_averages(samples, lines, stride, size);
-        Some(sum as f32 * self.prices[number])
+        Some(compare_with_averages(samples, lines, stride, size))
     }
 
     /// Where the superblock comes from with a vector: the row and the column in units of a quarter
@@ -393,13 +451,13 @@ dispatch! {
     ) -> Differences = compare_with_average_with;
     /// Adds up the absolute differences between a block and the average of two predictions. Each of
     /// them is the average of two others. The size has a width, which is 8 or a multiple of 16, and
-    /// a height.
+    /// a height. The second result is the sum of the squares of the sums in squares of 8x8 samples.
     fn compare_with_averages(
         samples: &[u8],
         others: [&[u8]; 4],
         stride: usize,
         size: (usize, usize),
-    ) -> u32 = compare_with_averages_with;
+    ) -> (u32, u64) = compare_with_averages_with;
 }
 
 #[inline(always)]
@@ -462,7 +520,7 @@ fn compare_with_averages_with<S: Simd>(
     others: [&[u8]; 4],
     stride: usize,
     size: (usize, usize),
-) -> u32 {
+) -> (u32, u64) {
     /// Does this for some rows at once, with so many samples of each.
     #[inline(always)]
     fn add_up<S: Simd, const WIDTH: usize>(
@@ -471,20 +529,34 @@ fn compare_with_averages_with<S: Simd>(
         [a, b, c, d]: [&[u8]; 4],
         stride: usize,
         (width, height): (usize, usize),
-    ) -> u32 {
-        let mut sums = simd.ints(0);
-        for y in (0..height).step_by(32 / WIDTH) {
+    ) -> (u32, u64) {
+        let (mut all, mut squares) = (0, 0);
+        for top in (0..height).step_by(8) {
             for x in (0..width).step_by(WIDTH) {
-                let own = simd.load_rows::<WIDTH>(&samples[y * SUPERBLOCK + x..], SUPERBLOCK);
-                let place = y * stride + x;
-                let a = simd.load_rows::<WIDTH>(&a[place..], stride);
-                let b = simd.load_rows::<WIDTH>(&b[place..], stride);
-                let c = simd.load_rows::<WIDTH>(&c[place..], stride);
-                let d = simd.load_rows::<WIDTH>(&d[place..], stride);
-                sums = sums + own.differences(a.average(b).average(c.average(d)));
+                let mut sums = simd.ints(0);
+                for y in (top..top + 8).step_by(32 / WIDTH) {
+                    let own = simd.load_rows::<WIDTH>(&samples[y * SUPERBLOCK + x..], SUPERBLOCK);
+                    let place = y * stride + x;
+                    let a = simd.load_rows::<WIDTH>(&a[place..], stride);
+                    let b = simd.load_rows::<WIDTH>(&b[place..], stride);
+                    let c = simd.load_rows::<WIDTH>(&c[place..], stride);
+                    let d = simd.load_rows::<WIDTH>(&d[place..], stride);
+                    sums = sums + own.differences(a.average(b).average(c.average(d)));
+                }
+                // Every second number is the sum for eight bytes of a row.
+                let mut numbers = [0; 8];
+                sums.store(&mut numbers);
+                let mut parts = [0u32; 4];
+                for i in 0..4 {
+                    parts[i % (WIDTH / 8)] += numbers[2 * i] as u32;
+                }
+                for sum in parts {
+                    all += sum;
+                    squares += u64::from(sum * sum);
+                }
             }
         }
-        sums.sum() as u32
+        (all, squares)
     }
     match size.0 {
         8 => add_up::<S, 8>(simd, samples, others, stride, size),

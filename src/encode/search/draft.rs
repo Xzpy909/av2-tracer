@@ -61,6 +61,10 @@ const CLOSER: usize = 4;
 const INTRA_DETAILS: f32 = 0.5;
 const INTRA_BITS: f32 = 12.0;
 
+/// Without other frames, blocks seem to cost this much before they get a closer look.
+const GUESS_DETAILS: f32 = 2.0;
+const GUESS_BITS: f32 = 12.0;
+
 /// How many bits must have exact costs until half of the correction for other blocks comes from
 /// those with the same size.
 const TRUST: f32 = 200.0;
@@ -289,12 +293,17 @@ impl Drafter<'_, '_, '_> {
     }
 
     /// Compares what blocks cost that come from other frames, and lists ways to predict those that
-    /// may be good. Intra modes do not matter yet.
+    /// may be good. There is only a rough guess for intra modes.
     fn compare_motion(&mut self, survey: &mut Survey, motion: &mut MotionDraft) {
-        let blocks = &self.draft.blocks;
+        let Draft { blocks, details, .. } = &*self.draft;
+        let without_motion = |number: usize, node: &Node| match details.fits(number, node) {
+            true => GUESS_DETAILS * details.sum(node) + GUESS_BITS,
+            false => TOO_MUCH,
+        };
         let [first, second] = self.tile.symbols.effort.margins;
-        for number in 0..blocks.nodes.len() {
-            survey.compare(blocks, motion.cost_of_new_vector(number));
+        for (number, node) in blocks.nodes.iter().enumerate() {
+            let cost = motion.cost_of_new_vector((number, node));
+            survey.compare(blocks, cost.min(without_motion(number, node)));
         }
         survey.select(blocks, first);
         let root = (self.root.row, self.root.column);
@@ -304,7 +313,7 @@ impl Drafter<'_, '_, '_> {
                 continue;
             }
             let cost = motion.list(self.tile, root, (number, node));
-            if survey.compare(blocks, cost) {
+            if survey.compare(blocks, cost.min(without_motion(number, node))) {
                 motion.remember_first(number, node);
             }
         }

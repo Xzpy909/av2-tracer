@@ -128,6 +128,9 @@ const DIFFERENCE_PRICE: f32 = 3.0;
 /// How many bits a block with a new vector takes about, besides those for the vector.
 const OTHER_BITS: f32 = 2.0;
 
+/// Many blocks find a vector that takes fewer bits. This is about their share on average.
+const VECTOR_SHARE: f32 = 0.65;
+
 /// The vectors of so many blocks with one reference are tried with the next one, starting with the
 /// largest.
 const LARGE_BLOCKS: usize = 17;
@@ -207,13 +210,18 @@ impl MotionDraft {
 
     /// About the lowest cost of a block with a new vector, which comes from the differences between
     /// the samples.
-    pub fn cost_of_new_vector(&self, number: usize) -> f32 {
-        let costs = self.fields.iter().map(|field| field.costs[number]);
+    pub fn cost_of_new_vector(&self, (number, node): (usize, &Node)) -> f32 {
+        let block = Target::new(number, node);
+        let costs = self.fields.iter().filter_map(|field| {
+            let (_, differences) = field.best_for(block)?;
+            let bits = field.costs[number] - self.search.cost_of(differences, block);
+            Some(VECTOR_SHARE * bits + self.search.cost_of_block(differences, block))
+        });
         costs.fold(TOO_MUCH, f32::min) + OTHER_BITS
     }
 
     /// Lists the best ways to predict a block for `estimate`. They are compared by the differences
-    /// between the samples. Gives the lowest cost.
+    /// between the samples. Gives about the lowest cost.
     pub fn list(
         &mut self,
         tile: &mut Tile<Search>,
@@ -230,13 +238,27 @@ impl MotionDraft {
         *count = ways.len().min(tile.symbols.effort.motions).min(MOST_LISTED);
         list[..*count].copy_from_slice(&ways[..*count]);
         self.ways = ways;
+        let Some(best) = list[..*count].first() else { return TOO_MUCH };
+        let sources = sources(tile);
+        let ends = best.references.map(|number| sources.find(number));
+        let vectors = best.vectors.map(nearest_quarter);
+        let block = Target::new(number, node);
+        let cost = match ends {
+            [Some(first), Some(second)] => {
+                let places = [(first.samples, vectors[0]), (second.samples, vectors[1])];
+                self.search.cost_of_block_with_pair(places, block)
+            }
+            _ => {
+                let place =
+                    sources.references.iter().position(|end| end.number == best.references[0]);
+                let field = place.map(|place| &self.fields[place]);
+                let differences = field.and_then(|field| field.differences_for(vectors[0]));
+                differences.map(|differences| self.search.cost_of_block(differences, block))
+            }
+        };
         let flag =
             self.costs.as_ref().map_or(0.0, |costs| costs.is_inter[near.context_of_inter()][1]);
-        if *count > 0 {
-            list[0].cost + flag
-        } else {
-            TOO_MUCH
-        }
+        best.bits + cost.unwrap_or(TOO_MUCH) + flag
     }
 
     /// Lets the blocks after this one use the best way in its list.
