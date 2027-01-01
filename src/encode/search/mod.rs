@@ -24,6 +24,7 @@ mod ranking;
 mod samples;
 mod secondary;
 mod transforms;
+mod trellis;
 
 use super::effort::Effort;
 use super::plan::{Modes, Plan, PlanReader};

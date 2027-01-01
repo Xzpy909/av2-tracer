@@ -2,6 +2,7 @@
 //! close to the exact ones.
 
 use super::costs::{bits_of_rest, CoefficientCosts, CountCosts, HIGH_CONTEXTS, TOO_MUCH};
+use super::trellis::{self, Trellis};
 use crate::block::{TxClass, TxSize};
 use crate::tile::{Order, NEXT_STATE};
 use std::sync::LazyLock;
@@ -18,7 +19,6 @@ struct Place {
     /// Where the coefficient is in rows of the width of the transform, and in rows of `STRIDE`.
     position: u16,
     index: u16,
-    row: u8,
     /// The number of the first context in `LevelTable::levels`, and how many there are after it.
     context: u8,
     context_limit: u8,
@@ -28,8 +28,6 @@ struct Place {
     is_low: bool,
     /// Whether the sign has probabilities.
     has_sign_context: bool,
-    /// Whether this is the last place of its diagonal.
-    ends_diagonal: bool,
 }
 
 /// The places of the coefficients of a transform, in the order of the stream.
@@ -76,14 +74,12 @@ impl Places {
             Place {
                 position: position as u16,
                 index: (row * STRIDE + column) as u16,
-                row: row as u8,
                 context,
                 context_limit,
                 last_context,
                 is_low,
                 has_sign_context: !is_chroma && class != TxClass::TwoD && line == 0
                     || position == 0,
-                ends_diagonal: row == 0 || column == width - 1,
             }
         });
         Places(places.collect())
@@ -146,247 +142,14 @@ pub struct Choice {
     pub cost: f32,
 }
 
-/// How a coefficient changes the paths.
-#[derive(Clone, Copy, Default)]
-struct Step {
-    /// For each state, whether its path comes from the second one of the two states before it. For
-    /// states from 4 on, these are in the second list.
-    is_second: [Four<u32>; 2],
-    /// Whether the even level is not zero, in the order of `Paths`.
-    is_nonzero: [Four<u32>; 2],
-    /// The levels: even ones for both quantizers, and then odd ones.
-    levels: [u16; 4],
-    /// Whether the paths start here that lead to the states 0 and 4, and with which level.
-    starts: [u16; 2],
-}
-
-impl Step {
-    /// Goes back from a state. Gives the state before and the level between them.
-    #[inline(always)]
-    fn back(&self, state: usize) -> (usize, u16) {
-        let is_second = self.is_second[state >> 2 & 1].0[state & 3] as usize & 1;
-        let before = 2 * (state & 3) + is_second;
-        let is_odd = is_second ^ state >> 2 & 1 ^ state >> 1 & 1;
-        let is_nonzero = self.is_nonzero[is_second].0[state & 3] > 0;
-        let level = self.levels[2 * is_odd + (state & 1)];
-        (before, if is_odd > 0 || is_nonzero { level } else { 0 })
-    }
-
-    /// The level with which the path to a state starts, or zero.
-    #[inline(always)]
-    fn start(&self, state: usize) -> u16 {
-        if state & 3 == 0 {
-            self.starts[state >> 2 & 1]
-        } else {
-            0
-        }
-    }
-}
-
-/// The best paths to the eight states: first to 0, 2, 4 and 6, and then to 1, 3, 5 and 7. `N` is
-/// the number of rows divided by eight.
-#[derive(Clone, Copy)]
-struct Paths<const N: usize> {
-    costs: [Four<f32>; 2],
-    /// The levels on the current diagonal up to 5, with three bits for each row. The highest byte
-    /// of the first number says which path of the last diagonal this one comes from.
-    levels: [[Four<u32>; 2]; N],
-    /// Decides how large levels are written.
-    averages: [Four<u32>; 2],
-}
-
-/// The number of a path without any levels.
-const EMPTY: usize = 8;
-
-/// The place of the number of the last path in `Paths::levels`.
-const ORIGIN: u32 = 24;
-
-impl<const N: usize> Paths<N> {
-    /// The levels when a diagonal starts.
-    const START: [[Four<u32>; 2]; N] = {
-        let mut levels = [[Four([0; 4]); 2]; N];
-        levels[0] = [
-            Four([0, 1 << ORIGIN, 2 << ORIGIN, 3 << ORIGIN]),
-            Four([4 << ORIGIN, 5 << ORIGIN, 6 << ORIGIN, 7 << ORIGIN]),
-        ];
-        levels
-    };
-
-    fn new() -> Self {
-        let mut levels = [[Four([0; 4]); 2]; N];
-        levels[0] = [Four([(EMPTY as u32) << ORIGIN; 4]); 2];
-        Paths { costs: [Four([TOO_MUCH; 4]); 2], levels, averages: [Four([0; 4]); 2] }
-    }
-}
-
-/// What is around the places of a diagonal, by the path on the last diagonal. Each byte is for
-/// one row.
-struct Surroundings<const N: usize> {
-    /// The levels of the last diagonal.
-    levels: [[u64; EMPTY + 1]; N],
-    /// The contexts from the sums of the levels around each place. The first ones are only for the
-    /// three nearest places.
-    near: [[[u8; 8]; EMPTY + 1]; N],
-    all: [[[u8; 8]; EMPTY + 1]; N],
-}
-
-/// Puts numbers of three bits into one byte each.
-#[inline(always)]
-fn spread(numbers: u32) -> u64 {
-    let numbers = u64::from(numbers & 0xFF_FFFF);
-    let numbers = (numbers | numbers << 20) & 0x0000_0FFF_0000_0FFF;
-    let numbers = (numbers | numbers << 10) & 0x003F_003F_003F_003F;
-    (numbers | numbers << 5) & 0x0707_0707_0707_0707
-}
-
-impl<const N: usize> Surroundings<N> {
-    fn new(place: &Place) -> Self {
-        let context = place.context;
-        Surroundings {
-            levels: [[0; EMPTY + 1]; N],
-            near: [[[0; 8]; EMPTY + 1]; N],
-            all: [[[context; 8]; EMPTY + 1]; N],
-        }
-    }
-
-    /// Goes on with the diagonal of a place, after the last one is complete.
-    #[inline(always)]
-    fn advance(&mut self, paths: &Paths<N>, place: &Place) {
-        /// Gives each row the number of the next one.
-        #[inline(always)]
-        fn next<const N: usize>(lines: &[[u64; 8]; N]) -> [[u64; 8]; N] {
-            let mut output = *lines;
-            for i in 0..N {
-                for path in 0..8 {
-                    let after = if i + 1 < N { lines[i + 1][path] } else { 0 };
-                    output[i][path] = lines[i][path] >> 8 | after << 56;
-                }
-            }
-            output
-        }
-        /// Limits numbers to 3. None of them may be larger than 7.
-        #[inline(always)]
-        fn limited(numbers: u64) -> u64 {
-            let is_large = numbers >> 2 & repeat(1);
-            (numbers | is_large | is_large << 1) & repeat(3)
-        }
-        let (mut last, mut older) = ([[0; 8]; N], [[0; 8]; N]);
-        for path in 0..8 {
-            let (list, place) = (path >> 2, path & 3);
-            let origin = (paths.levels[0][list].0[place] >> ORIGIN) as usize;
-            for i in 0..N {
-                last[i][path] = spread(paths.levels[i][list].0[place]);
-                older[i][path] = self.levels[i][origin.min(EMPTY)];
-            }
-        }
-        for i in 0..N {
-            self.levels[i][..8].copy_from_slice(&last[i]);
-        }
-        let (next_last, next_older) = (next(&last), next(&older));
-        let mut near = last;
-        for i in 0..N {
-            for path in 0..8 {
-                near[i][path] += next_last[i][path] + next_older[i][path];
-            }
-        }
-        let mut all = near;
-        let farthest = next(&next_older);
-        for i in 0..N {
-            for path in 0..8 {
-                all[i][path] = match place.is_low {
-                    true => all[i][path] + older[i][path] + farthest[i][path],
-                    false => {
-                        limited(last[i][path])
-                            + limited(next_last[i][path])
-                            + limited(next_older[i][path])
-                            + limited(older[i][path])
-                            + limited(farthest[i][path])
-                    }
-                };
-            }
-        }
-        // Contexts are half of the sums, rounded up and with a limit.
-        let halves = |sums: u64, limit: u8| {
-            let halves = (sums + repeat(1)) >> 1 & repeat(0x7F);
-            let is_large = ((halves | repeat(0x80)) - repeat(limit)) >> 7 & repeat(1);
-            let mask = ((is_large << 7) - is_large) | (is_large << 7);
-            halves & !mask | repeat(limit) & mask
-        };
-        for i in 0..N {
-            for path in 0..8 {
-                self.near[i][path] = halves(near[i][path], 6).to_le_bytes();
-                let contexts = halves(all[i][path], place.context_limit) + repeat(place.context);
-                self.all[i][path] = contexts.to_le_bytes();
-            }
-            self.all[i][EMPTY] = [place.context; 8];
-        }
-    }
-}
-
 /// The same number in each byte.
 const fn repeat(value: u8) -> u64 {
     u64::from_ne_bytes([value; 8])
 }
 
-/// Four numbers that belong together. Compilers turn work on them into vector instructions.
-#[derive(Clone, Copy, Default)]
-#[repr(align(16))]
-struct Four<T>([T; 4]);
-
-impl Four<f32> {
-    #[inline(always)]
-    fn plus(self, other: Self) -> Self {
-        let (a, b) = (self.0, other.0);
-        Four([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]])
-    }
-
-    #[inline(always)]
-    fn times(self, other: Self) -> Self {
-        let (a, b) = (self.0, other.0);
-        Four([a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]])
-    }
-
-    /// The lower one of each two numbers.
-    #[inline(always)]
-    fn min(self, other: Self) -> Self {
-        let min = |a: f32, b: f32| if a < b { a } else { b };
-        let (a, b) = (self.0, other.0);
-        Four([min(a[0], b[0]), min(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])])
-    }
-
-    /// Whether numbers are lower than others. All bits are set if they are.
-    #[inline(always)]
-    fn is_below(self, other: Self) -> Four<u32> {
-        let mask = |a: f32, b: f32| if a < b { u32::MAX } else { 0 };
-        let (a, b) = (self.0, other.0);
-        Four([mask(a[0], b[0]), mask(a[1], b[1]), mask(a[2], b[2]), mask(a[3], b[3])])
-    }
-}
-
-impl Four<u32> {
-    #[inline(always)]
-    fn and(self, other: Self) -> Self {
-        let (a, b) = (self.0, other.0);
-        Four([a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]])
-    }
-
-    #[inline(always)]
-    fn or(self, other: Self) -> Self {
-        let (a, b) = (self.0, other.0);
-        Four([a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]])
-    }
-
-    /// Takes bits from `a` where they are set here, and otherwise from `b`.
-    #[inline(always)]
-    fn select(self, a: Self, b: Self) -> Self {
-        let not = self.0.map(|mask| !mask);
-        self.and(a).or(Four(not).and(b))
-    }
-}
-
 /// Chooses levels, with room for its steps.
 pub struct LevelChooser {
-    steps: Vec<Step>,
+    trellis: Trellis,
     levels: Vec<u8>,
     chosen: Vec<u16>,
 }
@@ -394,7 +157,7 @@ pub struct LevelChooser {
 impl Default for LevelChooser {
     fn default() -> Self {
         LevelChooser {
-            steps: vec![Step::default(); MAX_COUNT],
+            trellis: Trellis::default(),
             levels: vec![0; STRIDE * 37],
             chosen: vec![0; MAX_COUNT],
         }
@@ -430,7 +193,7 @@ fn split_level(level: u32, max: u32, has_states: bool) -> (u32, Option<u32>) {
 
 /// Bits of a level and its sign, if the sign has no probabilities. The table has the sign in it.
 #[inline(always)]
-fn bits_of_level(
+pub(super) fn bits_of_level(
     level: u32,
     base: impl Fn(u32) -> f32,
     increase: &[f32; 4],
@@ -449,7 +212,7 @@ fn bits_of_level(
 
 /// The average after a level.
 #[inline(always)]
-fn next_average(level: u32, is_low: bool, has_states: bool, average: u32) -> u32 {
+pub(super) fn next_average(level: u32, is_low: bool, has_states: bool, average: u32) -> u32 {
     let max = if is_low { 8 } else { 6 };
     if level + 1 < max {
         return average;
@@ -457,307 +220,19 @@ fn next_average(level: u32, is_low: bool, has_states: bool, average: u32) -> u32
     split_level(level, max, has_states).1.map_or(average, |rest| (rest + average) >> 1)
 }
 
-/// Goes on to the next states with one more coefficient. There are costs for even and odd levels,
-/// and what they add to a line of `Paths::levels`. All lines after that one are still empty.
-#[inline(never)]
-fn go_on<const N: usize>(
-    before: &Paths<N>,
-    after: &mut Paths<N>,
-    [even_costs, odd_costs]: &[[Four<f32>; 2]; 2],
-    (line, words): (usize, &[[Four<u32>; 2]; 2]),
-    step: &mut Step,
-) {
-    /// The states in the order of `Paths`, from those below 4 and the others.
-    #[inline(always)]
-    fn sort<T: Copy>(low: Four<T>, high: Four<T>) -> [Four<T>; 2] {
-        let (a, b) = (low.0, high.0);
-        [Four([a[0], a[2], b[0], b[2]]), Four([a[1], a[3], b[1], b[3]])]
-    }
-    let [a, b] = before.costs;
-    let (first, second) =
-        (a.plus(mix(even_costs[0], odd_costs[0])), b.plus(mix(odd_costs[1], even_costs[1])));
-    let low_mask = second.is_below(first);
-    let low = second.min(first);
-    let (first, second) =
-        (a.plus(mix(odd_costs[0], even_costs[0])), b.plus(mix(even_costs[1], odd_costs[1])));
-    let high_mask = second.is_below(first);
-    let high = second.min(first);
-    after.costs = sort(low, high);
-    step.is_second = [low_mask, high_mask];
-    for i in 0..line {
-        let [a, b] = before.levels[i];
-        after.levels[i] = sort(low_mask.select(b, a), high_mask.select(b, a));
-    }
-    let [a, b] = before.levels[line];
-    let low = low_mask.select(b.or(words[0][1]), a.or(words[0][0]));
-    let high = high_mask.select(b.or(words[1][1]), a.or(words[1][0]));
-    after.levels[line] = sort(low, high);
-}
-
-/// The first half of one list, and the second half of another one.
-#[inline(always)]
-const fn mix<T: Copy>(a: Four<T>, b: Four<T>) -> Four<T> {
-    Four([a.0[0], a.0[1], b.0[2], b.0[3]])
-}
-
-/// What `go_on` needs for levels of zero and one, by the row in its line.
-static ZERO_OR_ONE: [[[Four<u32>; 2]; 2]; 8] = {
-    let mut all = [[[Four([0; 4]); 2]; 2]; 8];
-    let mut row = 0;
-    while row < 8 {
-        let (zeros, ones) = (Four([0; 4]), Four([1 << (3 * row); 4]));
-        all[row] = [[mix(zeros, ones), mix(ones, zeros)], [mix(ones, zeros), mix(zeros, ones)]];
-        row += 1;
-    }
-    all
-};
-
-/// What decides how the next large levels are written.
-#[inline(never)]
-fn averages<const N: usize>(before: &Paths<N>, step: &Step, is_low: bool) -> [Four<u32>; 2] {
-    let mut averages = [Four([0; 4]); 2];
-    for state in 0..8 {
-        let (from, level) = step.back(state);
-        let average = before.averages[from & 1].0[from >> 1 & 3];
-        averages[state & 1].0[state >> 1] = next_average(level.into(), is_low, true, average);
-    }
-    averages
-}
-
-/// Finds the state with the lowest cost.
-#[inline(always)]
-fn best_state(states: &[Four<f32>; 2]) -> (usize, f32) {
-    let [even, odd] = [states[0].0, states[1].0];
-    let mut best = (0, TOO_MUCH);
-    for n in 0..4 {
-        if even[n] < best.1 {
-            best = (2 * n, even[n]);
-        }
-        if odd[n] < best.1 {
-            best = (2 * n + 1, odd[n]);
-        }
-    }
-    best
-}
-
 impl LevelChooser {
     /// Finds the levels with the lowest cost for a transform that has some. Gives nothing if all
     /// coefficients are close to zero.
     pub fn choose(&mut self, task: &Task, costs: &CoefficientCosts) -> Option<Choice> {
+        let counts = task.counts(costs);
+        if task.has_states {
+            return trellis::choose(&mut self.trellis, task, costs, &counts, &mut self.chosen);
+        }
         let places = places(task.coded, task.class, task.plane > 0);
         let sizes = &task.coefficients[..places.len()];
         let last =
             places.iter().rposition(|place| sizes[usize::from(place.position)].abs() >= 0.5)?;
-        let counts = task.counts(costs);
-        match task.has_states {
-            true => match task.coded.height() {
-                ..=8 => self.walk_states::<1>(task, costs, &counts, &places[..=last]),
-                16 => self.walk_states::<2>(task, costs, &counts, &places[..=last]),
-                _ => self.walk_states::<4>(task, costs, &counts, &places[..=last]),
-            },
-            false => self.walk(task, costs, &counts, places, last),
-        }
-    }
-
-    /// Finds the best way through the eight states. `N` is the number of rows divided by eight.
-    fn walk_states<const N: usize>(
-        &mut self,
-        task: &Task,
-        costs: &CoefficientCosts,
-        counts: &CountCosts,
-        places: &[Place],
-    ) -> Option<Choice> {
-        let table = &costs.luma[task.size_context];
-        let weight = task.weight;
-        let mut around = Surroundings::<N>::new(places.last()?);
-        // The paths before and after a coefficient take turns.
-        let mut paths = [Paths::<N>::new(); 2];
-        let mut has_averages = false;
-        // What the errors of all coefficients after the current one cost if they are zero.
-        let mut zero_error = 0.0;
-        // The same for all coefficients that round to zero, without those that were visited.
-        let mut small_error = small_error(task);
-        for (i, place) in places.iter().enumerate().rev() {
-            if place.ends_diagonal {
-                around.advance(&paths[!i & 1], place);
-                for paths in &mut paths {
-                    paths.levels = Paths::START;
-                }
-            }
-            let [first, second] = &mut paths;
-            let (before, next) = if i & 1 > 0 { (&*first, second) } else { (&*second, first) };
-            let coefficient = task.coefficients[usize::from(place.position)];
-            let size = coefficient.abs();
-            let own_error = size * size * weight;
-            let row = usize::from(place.row);
-            let (line, shift) = ((row >> 3).min(N - 1), 3 * (row as u32 & 7));
-            let is_low = place.is_low;
-            let contexts = &around.all[line];
-            let origin = |path: usize| {
-                let first = before.levels[0][path >> 2 & 1].0[path & 3];
-                ((first >> ORIGIN) as usize).min(EMPTY)
-            };
-            let base = |path: usize| {
-                &table.levels[usize::from(contexts[origin(path)][row & 7]) % table.levels.len()]
-            };
-            let bases = [base(0), base(1), base(2), base(3), base(4), base(5), base(6), base(7)];
-            // Bits for levels with an even and an odd number, for a list of paths.
-            let bits = |list: usize, even: u32, odd: u32| {
-                let [even, odd] = [even as usize & 7, odd as usize & 7];
-                let [a, b, c, d] = [
-                    bases[4 * list],
-                    bases[4 * list + 1],
-                    bases[4 * list + 2],
-                    bases[4 * list + 3],
-                ];
-                Four([a[even][0], b[odd][1], c[even][0], d[odd][1]])
-            };
-            let zeros = [bits(0, 0, 0), bits(1, 0, 0)].map(|bits| bits.plus(Four([own_error; 4])));
-
-            let step = &mut self.steps[i];
-            if size < 0.5 && i > 0 {
-                // Only zero and one are possible.
-                let errors = [size - 1.0, size - 0.5].map(|error| error * error * weight);
-                let errors = Four([errors[0], errors[1], errors[0], errors[1]]);
-                let ones = [bits(0, 1, 1), bits(1, 1, 1)].map(|bits| bits.plus(errors));
-                step.levels = [0, 0, 1, 1];
-                step.starts = [0; 2];
-                small_error -= own_error;
-                go_on(before, next, &[zeros, ones], (line, &ZERO_OR_ONE[row & 7]), step);
-                if has_averages {
-                    next.averages = averages(before, step, is_low);
-                }
-            } else {
-                let below = [size as i32, (size + 0.5) as i32];
-                let numbers =
-                    [(below[0] + 1) & !1, (below[1] + 1) & !1, below[0] | 1, below[1] | 1];
-                let errors = Four([
-                    numbers[0] as f32 - size,
-                    numbers[1] as f32 - 0.5 - size,
-                    numbers[2] as f32 - size,
-                    numbers[3] as f32 - 0.5 - size,
-                ]);
-                let errors = errors.times(errors).times(Four([weight; 4])).0;
-                let numbers = numbers.map(|level| level as u32);
-                let sign_bits = match place.has_sign_context {
-                    true => {
-                        let is_negative = usize::from(coefficient < 0.0);
-                        costs.dc_signs[0][task.sign_context][is_negative] - 1.0
-                    }
-                    false => 0.0,
-                };
-                let even_errors = [0, 1].map(|n| match numbers[n] {
-                    0 => TOO_MUCH,
-                    _ => errors[n] + sign_bits,
-                });
-                let odd_errors = [errors[2] + sign_bits, errors[3] + sign_bits];
-                let top = if is_low { 5 } else { 3 };
-                let (evens, odds);
-                if numbers[1].max(numbers[3]) < top {
-                    evens = [bits(0, numbers[0], numbers[1]), bits(1, numbers[0], numbers[1])];
-                    odds = [bits(0, numbers[2], numbers[3]), bits(1, numbers[2], numbers[3])];
-                } else {
-                    let (mut all_evens, mut all_odds) = ([Four([0.0; 4]); 2], [Four([0.0; 4]); 2]);
-                    for path in 0..8 {
-                        let near = usize::from(around.near[line][origin(path)][row & 7]);
-                        let increase = match is_low {
-                            true => &costs.increase_low[if i == 0 { 0 } else { 7 } + near],
-                            false => &costs.increase_high[near],
-                        };
-                        let average = before.averages[path >> 2].0[path & 3];
-                        let base = |level: u32| bases[path][level as usize & 7][path & 1];
-                        let bits = |level: u32| match level {
-                            0 => 0.0,
-                            _ => bits_of_level(level, base, increase, is_low, true, average),
-                        };
-                        all_evens[path >> 2].0[path & 3] = bits(numbers[path & 1]);
-                        all_odds[path >> 2].0[path & 3] = bits(numbers[2 + (path & 1)]);
-                    }
-                    (evens, odds) = (all_evens, all_odds);
-                }
-                let errors = Four([even_errors[0], even_errors[1], even_errors[0], even_errors[1]]);
-                let evens = evens.map(|bits| bits.plus(errors));
-                let errors = Four([odd_errors[0], odd_errors[1], odd_errors[0], odd_errors[1]]);
-                let odds = odds.map(|bits| bits.plus(errors));
-                // Even levels can always be zero.
-                step.is_nonzero = [evens[0].is_below(zeros[0]), evens[1].is_below(zeros[1])];
-                step.levels = numbers.map(|level| level as u16);
-                step.starts = [0; 2];
-                let words = numbers.map(|level| level.min(5) << shift);
-                let even_words = Four([words[0], words[1], words[0], words[1]]);
-                let odd_words = Four([words[2], words[3], words[2], words[3]]);
-                let [a, b] = step.is_nonzero.map(|mask| mask.and(even_words));
-                let words = [
-                    [mix(a, odd_words), mix(odd_words, b)],
-                    [mix(odd_words, a), mix(b, odd_words)],
-                ];
-                let lowest = [evens[0].min(zeros[0]), evens[1].min(zeros[1])];
-                go_on(before, next, &[lowest, odds], (line, &words), step);
-                if has_averages || numbers[3] > 4 {
-                    has_averages = true;
-                    next.averages = averages(before, step, is_low);
-                }
-
-                // Everything after this coefficient could be zero.
-                if size >= 0.5 && (i > 0 || task.extra[0] < TOO_MUCH) {
-                    let extra = match i {
-                        0 => task.extra[0],
-                        _ if i < task.limit => task.extra[1],
-                        _ => task.extra[2],
-                    };
-                    let start = zero_error + counts.get(i + 1) + extra + sign_bits;
-                    let last_context = usize::from(place.last_context) & 3;
-                    let (base, increase) = match is_low {
-                        true => {
-                            let context = if i == 0 { 0 } else { 7 };
-                            (&table.last_low[last_context], &costs.increase_low[context])
-                        }
-                        false => (&table.last_high[last_context], &costs.increase_high[0]),
-                    };
-                    for parity in 0..2 {
-                        let level = numbers[2 * parity];
-                        if level == 0 {
-                            continue;
-                        }
-                        let base = |level: u32| base[level as usize & 7][0];
-                        let bits = bits_of_level(level, base, increase, is_low, true, 0);
-                        let error = level as f32 - size;
-                        let cost = start + bits + error * error * weight;
-                        // These lead to the states 0 and 4.
-                        if cost < next.costs[0].0[2 * parity] {
-                            next.costs[0].0[2 * parity] = cost;
-                            for levels in &mut next.levels {
-                                levels[0].0[2 * parity] = 0;
-                            }
-                            next.levels[line][0].0[2 * parity] = level.min(5) << shift;
-                            next.levels[0][0].0[2 * parity] |= (EMPTY as u32) << ORIGIN;
-                            next.averages[0].0[2 * parity] = next_average(level, is_low, true, 0);
-                            step.starts[parity] = level as u16;
-                        }
-                    }
-                }
-                if size < 0.5 {
-                    small_error -= own_error;
-                }
-            }
-            zero_error += own_error;
-        }
-
-        let (mut state, best) = best_state(&paths[0].costs);
-        if best >= TOO_MUCH {
-            return None;
-        }
-        let mut count = 0;
-        for (chosen, step) in self.chosen.iter_mut().zip(&self.steps[..places.len()]) {
-            count += 1;
-            let start = step.start(state);
-            if start > 0 {
-                *chosen = start;
-                break;
-            }
-            (state, *chosen) = step.back(state);
-        }
-        Some(Choice { count, cost: best + small_error })
+        self.walk(task, costs, &counts, places, last)
     }
 
     /// Chooses one level after the other, starting with the last one.
@@ -1184,8 +659,10 @@ mod tests {
             let mut values = vec![0; coefficients.len()];
             chooser.read(&task, &choice, &mut values);
             let cost = cost_of(&task, &costs, &values, choice.count);
+            // With states, costs are rounded, and all paths have the same average.
+            let limit = if task.has_states { 0.05 * choice.count as f32 } else { 0.01 };
             assert!(
-                (cost - choice.cost).abs() < 0.01 + cost * 1e-4,
+                (cost - choice.cost).abs() < limit + cost * 1e-4,
                 "round {round}, {coded:?}, {class:?}, plane {plane}, {} coefficients: {cost} instead of {}",
                 choice.count,
                 choice.cost

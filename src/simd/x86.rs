@@ -1,9 +1,11 @@
 //! Vectors for x86 processors.
 #![allow(unsafe_code)]
 
-use super::{first, first_mut, Bytes, FloatSimd, Floats, Ints, Short, Shorts, Simd, LANES};
+use super::{
+    first, first_mut, Bytes, Eights, FloatSimd, Floats, Ints, Short, Shorts, Simd, Sixteens, LANES,
+};
 use std::arch::x86_64::*;
-use std::ops::{Add, BitAnd, Mul, Sub};
+use std::ops::{Add, BitAnd, BitOr, Mul, Sub};
 
 /// Vectors with 256 bits. The processor has AVX2.
 #[derive(Clone, Copy)]
@@ -46,10 +48,23 @@ pub(crate) struct Bytes32(__m256i);
 #[derive(Clone, Copy)]
 pub(crate) struct Floats8(__m256);
 
+#[derive(Clone, Copy)]
+pub(crate) struct Shorts8(__m128i);
+
+/// Two places for the bytes of each number.
+#[derive(Clone, Copy)]
+pub(crate) struct Places8(__m128i);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Bytes16(__m128i);
+
 impl Simd for Avx2 {
     type Shorts = Shorts16;
     type Ints = Ints8;
     type Bytes = Bytes32;
+    type Eights = Shorts8;
+    type Places = Places8;
+    type Sixteens = Bytes16;
 
     #[inline(always)]
     fn pairs(self, first: i16, second: i16) -> Shorts16 {
@@ -116,6 +131,57 @@ impl Simd for Avx2 {
     fn bits_of(self, values: Floats8) -> Ints8 {
         run!(Ints8(_mm256_castps_si256(values.0)))
     }
+
+    #[inline(always)]
+    fn to_ints(self, values: Floats8) -> Ints8 {
+        run!(Ints8(_mm256_cvttps_epi32(values.0)))
+    }
+
+    #[inline(always)]
+    fn eights(self, both: i32) -> Shorts8 {
+        run!(Shorts8(_mm_set1_epi32(both)))
+    }
+
+    #[inline(always)]
+    fn load_eights(self, values: &[i16; 8]) -> Shorts8 {
+        run!(Shorts8(_mm_loadu_si128(values.as_ptr().cast())))
+    }
+
+    #[inline(always)]
+    fn closest_eights(self, value: i32) -> Shorts8 {
+        run!(
+            let value = _mm_cvtsi32_si128(value);
+            Shorts8(_mm_broadcastw_epi16(_mm_packs_epi32(value, value)))
+        )
+    }
+
+    #[inline(always)]
+    fn places(self, table: Bytes16, numbers: Shorts8) -> Places8 {
+        run!(
+            let first = _mm_shuffle_epi8(table.0, numbers.0);
+            Places8(_mm_or_si128(first, _mm_set1_epi16(0x0100)))
+        )
+    }
+
+    #[inline(always)]
+    fn sixteens(self, value: u8) -> Bytes16 {
+        run!(Bytes16(_mm_set1_epi8(value as i8)))
+    }
+
+    #[inline(always)]
+    fn load_sixteens(self, values: &[u8; 16]) -> Bytes16 {
+        run!(Bytes16(_mm_loadu_si128(values.as_ptr().cast())))
+    }
+
+    #[inline(always)]
+    fn spread(self, bits: u32) -> Bytes16 {
+        run!(
+            let order = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+            let single = _mm_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+            let all = _mm_shuffle_epi8(_mm_cvtsi32_si128(bits as i32), order);
+            Bytes16(_mm_cmpeq_epi8(_mm_and_si128(all, single), single))
+        )
+    }
 }
 
 impl FloatSimd for Avx2 {
@@ -153,6 +219,12 @@ operators! {
     Add::add for Floats8 = _mm256_add_ps;
     Sub::sub for Floats8 = _mm256_sub_ps;
     Mul::mul for Floats8 = _mm256_mul_ps;
+    Add::add for Shorts8 = _mm_adds_epi16;
+    Sub::sub for Shorts8 = _mm_subs_epi16;
+    Add::add for Bytes16 = _mm_add_epi8;
+    Sub::sub for Bytes16 = _mm_sub_epi8;
+    BitAnd::bitand for Bytes16 = _mm_and_si128;
+    BitOr::bitor for Bytes16 = _mm_or_si128;
 }
 
 /// A number of bits for instructions that shift.
@@ -294,6 +366,11 @@ impl Ints for Ints8 {
     }
 
     #[inline(always)]
+    fn signs(self) -> u32 {
+        run!(_mm256_movemask_ps(_mm256_castsi256_ps(self.0)) as u32)
+    }
+
+    #[inline(always)]
     fn pack(self, other: Self) -> Shorts16 {
         run!(Shorts16(_mm256_packs_epi32(self.0, other.0)))
     }
@@ -330,6 +407,16 @@ impl Floats for Floats8 {
     #[inline(always)]
     fn min(self, other: Self) -> Self {
         run!(Floats8(_mm256_min_ps(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        run!(Floats8(_mm256_andnot_ps(_mm256_set1_ps(-0.0), self.0)))
+    }
+
+    #[inline(always)]
+    fn if_below(self, limits: Self) -> Self {
+        run!(Floats8(_mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(self.0, limits.0), self.0)))
     }
 
     #[inline(always)]
@@ -373,5 +460,109 @@ impl Floats for Floats8 {
                 rows[4 + i] = Floats8(_mm256_permute2f128_ps::<0x31>(first[i], second[i]));
             }
         )
+    }
+}
+
+impl Eights for Shorts8 {
+    type Places = Places8;
+
+    #[inline(always)]
+    fn store(self, output: &mut [i16; 8]) {
+        run!(_mm_storeu_si128(output.as_mut_ptr().cast(), self.0))
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        run!(Shorts8(_mm_min_epi16(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn lowest(self) -> Self {
+        run!(Shorts8(_mm_broadcastw_epi16(_mm_minpos_epu16(self.0))))
+    }
+
+    #[inline(always)]
+    fn first(self) -> i16 {
+        run!(_mm_cvtsi128_si32(self.0) as i16)
+    }
+
+    #[inline(always)]
+    fn shift_left(self, bits: u32) -> Self {
+        run!(Shorts8(_mm_sll_epi16(self.0, count(bits))))
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Self {
+        run!(Shorts8(_mm_cmpgt_epi16(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn choose(self, first: Self, second: Self) -> Self {
+        run!(Shorts8(_mm_blendv_epi8(first.0, second.0, self.0)))
+    }
+
+    #[inline(always)]
+    fn mix<const OTHERS: i32>(self, other: Self) -> Self {
+        run!(Shorts8(_mm_blend_epi16::<OTHERS>(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn separate(self, other: Self) -> [Self; 2] {
+        run!(
+            let order = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+            let (one, other) = (_mm_shuffle_epi8(self.0, order), _mm_shuffle_epi8(other.0, order));
+            [Shorts8(_mm_unpacklo_epi64(one, other)), Shorts8(_mm_unpackhi_epi64(one, other))]
+        )
+    }
+
+    #[inline(always)]
+    fn pick(self, places: Places8) -> Self {
+        run!(Shorts8(_mm_shuffle_epi8(self.0, places.0)))
+    }
+
+    #[inline(always)]
+    fn signs(self, other: Self) -> u32 {
+        run!(_mm_movemask_epi8(_mm_packs_epi16(self.0, other.0)) as u32)
+    }
+
+    #[inline(always)]
+    fn has_signs<const NUMBERS: u32>(self) -> bool {
+        /// Two bits for each number, the upper one of them for its sign.
+        const fn double(numbers: u32) -> i32 {
+            let (mut result, mut i) = (0, 0);
+            while i < 8 {
+                result |= (numbers >> i & 1) << (2 * i + 1);
+                i += 1;
+            }
+            result as i32
+        }
+        run!(_mm_movemask_epi8(self.0) & const { double(NUMBERS) } != 0)
+    }
+}
+
+impl Sixteens for Bytes16 {
+    #[inline(always)]
+    fn store(self, output: &mut [u8; 16]) {
+        run!(_mm_storeu_si128(output.as_mut_ptr().cast(), self.0))
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        run!(Bytes16(_mm_min_epu8(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn half(self) -> Self {
+        run!(Bytes16(_mm_avg_epu8(self.0, _mm_setzero_si128())))
+    }
+
+    #[inline(always)]
+    fn upper(self) -> Self {
+        run!(Bytes16(_mm_srli_si128::<8>(self.0)))
+    }
+
+    #[inline(always)]
+    fn look_up(self, table: Self) -> Self {
+        run!(Bytes16(_mm_shuffle_epi8(table.0, self.0)))
     }
 }

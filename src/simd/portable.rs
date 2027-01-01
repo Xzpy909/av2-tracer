@@ -1,7 +1,9 @@
 //! Vectors for all processors. The compiler finds the right instructions for the loops.
 
-use super::{first, first_mut, Bytes, FloatSimd, Floats, Ints, Short, Shorts, Simd, LANES};
-use std::ops::{Add, BitAnd, Mul, Sub};
+use super::{
+    first, first_mut, Bytes, Eights, FloatSimd, Floats, Ints, Short, Shorts, Simd, Sixteens, LANES,
+};
+use std::ops::{Add, BitAnd, BitOr, Mul, Sub};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Portable;
@@ -34,11 +36,16 @@ type Shorts16 = Vector<i16, LANES>;
 type Ints8 = Vector<i32, { LANES / 2 }>;
 type Floats8 = Vector<f32, { LANES / 2 }>;
 type Bytes32 = Vector<u8, { 2 * LANES }>;
+type Shorts8 = Vector<i16, 8>;
+type Bytes16 = Vector<u8, 16>;
 
 impl Simd for Portable {
     type Shorts = Shorts16;
     type Ints = Ints8;
     type Bytes = Bytes32;
+    type Eights = Shorts8;
+    type Places = Vector<u8, 8>;
+    type Sixteens = Bytes16;
 
     #[inline(always)]
     fn pairs(self, first: i16, second: i16) -> Shorts16 {
@@ -79,6 +86,46 @@ impl Simd for Portable {
     #[inline(always)]
     fn bits_of(self, values: Floats8) -> Ints8 {
         vector!(|i| values.0[i].to_bits() as i32)
+    }
+
+    #[inline(always)]
+    fn to_ints(self, values: Floats8) -> Ints8 {
+        vector!(|i| values.0[i] as i32)
+    }
+
+    #[inline(always)]
+    fn eights(self, both: i32) -> Shorts8 {
+        vector!(|i| (both >> (16 * (i % 2))) as i16)
+    }
+
+    #[inline(always)]
+    fn load_eights(self, values: &[i16; 8]) -> Shorts8 {
+        Vector(*values)
+    }
+
+    #[inline(always)]
+    fn closest_eights(self, value: i32) -> Shorts8 {
+        Vector([value.clamp(i16::MIN.into(), i16::MAX.into()) as i16; 8])
+    }
+
+    #[inline(always)]
+    fn places(self, table: Bytes16, numbers: Shorts8) -> Vector<u8, 8> {
+        vector!(|i| table.0[numbers.0[i] as usize % 16] / 2)
+    }
+
+    #[inline(always)]
+    fn sixteens(self, value: u8) -> Bytes16 {
+        Vector([value; 16])
+    }
+
+    #[inline(always)]
+    fn load_sixteens(self, values: &[u8; 16]) -> Bytes16 {
+        Vector(*values)
+    }
+
+    #[inline(always)]
+    fn spread(self, bits: u32) -> Bytes16 {
+        vector!(|i| if bits >> i & 1 > 0 { 255 } else { 0 })
     }
 }
 
@@ -292,6 +339,15 @@ impl Ints for Ints8 {
     }
 
     #[inline(always)]
+    fn signs(self) -> u32 {
+        let mut signs = 0;
+        for (i, &value) in self.0.iter().enumerate() {
+            signs |= u32::from(value < 0) << i;
+        }
+        signs
+    }
+
+    #[inline(always)]
     fn pack(self, other: Self) -> Shorts16 {
         vector!(|i| {
             let place = i / 8 * 4 + i % 4;
@@ -344,6 +400,16 @@ impl<const L: usize> Floats for Vector<f32, L> {
     }
 
     #[inline(always)]
+    fn abs(self) -> Self {
+        vector!(|i| self.0[i].abs())
+    }
+
+    #[inline(always)]
+    fn if_below(self, limits: Self) -> Self {
+        vector!(|i| if self.0[i] < limits.0[i] { self.0[i] } else { 0.0 })
+    }
+
+    #[inline(always)]
     fn sum(self) -> f32 {
         // The order matters for the last digits. This one is fast with vector instructions.
         let mut sums = self.0;
@@ -386,5 +452,149 @@ impl Bytes for Bytes32 {
             sums[2 * i] = sum;
         }
         Vector(sums)
+    }
+}
+
+impl Add for Shorts8 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        vector!(|i| self.0[i].saturating_add(other.0[i]))
+    }
+}
+
+impl Sub for Shorts8 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        vector!(|i| self.0[i].saturating_sub(other.0[i]))
+    }
+}
+
+impl Eights for Shorts8 {
+    type Places = Vector<u8, 8>;
+
+    #[inline(always)]
+    fn store(self, output: &mut [i16; 8]) {
+        *output = self.0;
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        vector!(|i| self.0[i].min(other.0[i]))
+    }
+
+    #[inline(always)]
+    fn lowest(self) -> Self {
+        let mut lowest = self.0[0];
+        for value in self.0 {
+            lowest = lowest.min(value);
+        }
+        Vector([lowest; 8])
+    }
+
+    #[inline(always)]
+    fn first(self) -> i16 {
+        self.0[0]
+    }
+
+    #[inline(always)]
+    fn shift_left(self, bits: u32) -> Self {
+        vector!(|i| self.0[i] << bits)
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Self {
+        vector!(|i| -i16::from(self.0[i] > other.0[i]))
+    }
+
+    #[inline(always)]
+    fn choose(self, first: Self, second: Self) -> Self {
+        vector!(|i| first.0[i] & !self.0[i] | second.0[i] & self.0[i])
+    }
+
+    #[inline(always)]
+    fn mix<const OTHERS: i32>(self, other: Self) -> Self {
+        vector!(|i| if OTHERS >> i & 1 > 0 { other.0[i] } else { self.0[i] })
+    }
+
+    #[inline(always)]
+    fn separate(self, other: Self) -> [Self; 2] {
+        let mut result = [[0; 8]; 2];
+        for (odd, half) in result.iter_mut().enumerate() {
+            for i in 0..4 {
+                half[i] = self.0[2 * i + odd];
+                half[4 + i] = other.0[2 * i + odd];
+            }
+        }
+        [Vector(result[0]), Vector(result[1])]
+    }
+
+    #[inline(always)]
+    fn pick(self, places: Vector<u8, 8>) -> Self {
+        vector!(|i| self.0[usize::from(places.0[i]) % 8])
+    }
+
+    #[inline(always)]
+    fn signs(self, other: Self) -> u32 {
+        let mut signs = 0;
+        for i in 0..8 {
+            signs |= u32::from(self.0[i] < 0) << i | u32::from(other.0[i] < 0) << (8 + i);
+        }
+        signs
+    }
+
+    #[inline(always)]
+    fn has_signs<const NUMBERS: u32>(self) -> bool {
+        let mut result = false;
+        for (i, value) in self.0.into_iter().enumerate() {
+            result |= value < 0 && NUMBERS >> i & 1 > 0;
+        }
+        result
+    }
+}
+
+macro_rules! byte_operators {
+    ($($trait:ident::$method:ident = $function:ident;)*) => {$(
+        impl $trait for Bytes16 {
+            type Output = Self;
+            #[inline(always)]
+            fn $method(self, other: Self) -> Self {
+                vector!(|i| u8::$function(self.0[i], other.0[i]))
+            }
+        }
+    )*};
+}
+byte_operators! {
+    Add::add = wrapping_add;
+    Sub::sub = wrapping_sub;
+    BitAnd::bitand = bitand;
+    BitOr::bitor = bitor;
+}
+
+impl Sixteens for Bytes16 {
+    #[inline(always)]
+    fn store(self, output: &mut [u8; 16]) {
+        *output = self.0;
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        vector!(|i| self.0[i].min(other.0[i]))
+    }
+
+    #[inline(always)]
+    fn half(self) -> Self {
+        vector!(|i| self.0[i] / 2 + self.0[i] % 2)
+    }
+
+    #[inline(always)]
+    fn upper(self) -> Self {
+        vector!(|i| if i < 8 { self.0[8 + i] } else { 0 })
+    }
+
+    #[inline(always)]
+    fn look_up(self, table: Self) -> Self {
+        vector!(|i| if self.0[i] < 128 { table.0[usize::from(self.0[i]) % 16] } else { 0 })
     }
 }
