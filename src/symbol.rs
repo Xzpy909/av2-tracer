@@ -115,6 +115,15 @@ impl<'a> SymbolDecoder<'a> {
     #[inline]
     fn refill(&mut self) {
         let mut shift = REFILL_SHIFT - self.ahead;
+        if let Some(&bytes) = self.data.get(self.position..).and_then(|data| data.first_chunk()) {
+            // As many bytes as there is room for, at once
+            let count = shift / 8 + 1;
+            let bytes = u64::from_be_bytes(bytes) >> (64 - 8 * count);
+            self.window ^= bytes << (shift - 8 * (count - 1));
+            self.position += count as usize;
+            self.ahead += 8 * count;
+            return;
+        }
         while shift >= 0 {
             // The window holds the complement of the data, and new bits start out as ones.
             if let Some(&byte) = self.data.get(self.position) {
@@ -126,6 +135,34 @@ impl<'a> SymbolDecoder<'a> {
             shift -= 8;
             self.ahead += 8;
         }
+    }
+
+    /// A symbol with four possible values. Nobody can guess most of them, so this has no jumps that
+    /// depend on them. Only very likely first values are faster with one.
+    #[inline(always)]
+    fn code_four(&mut self, cdf: &mut [u16; 5]) -> usize {
+        /// The first value is likely if its probability is at least this, divided by 32768.
+        const LIKELY: u16 = 28000;
+        let value = (self.window >> 48) as u32;
+        let first = part_start(self.range, cdf, 0);
+        if cdf[0] >= LIKELY && value >= first {
+            self.narrow(first, self.range);
+            if self.adapt {
+                adapt(cdf, 0);
+            }
+            return 0;
+        }
+        let (second, third) = (part_start(self.range, cdf, 1), part_start(self.range, cdf, 2));
+        let (is_first, is_second, is_third) = (value >= first, value >= second, value >= third);
+        let low = select(is_third, third, 0);
+        let low = select(is_first, first, select(is_second, second, low));
+        let high = select(is_second, first, select(is_third, second, third));
+        self.narrow(low, select(is_first, self.range, high));
+        let symbol = 3 - usize::from(is_first) - usize::from(is_second) - usize::from(is_third);
+        if self.adapt {
+            adapt(cdf, symbol);
+        }
+        symbol
     }
 
     /// Narrows the range to the part from `low` to `high`, and doubles it until it is large again.
@@ -146,6 +183,10 @@ impl<'a> SymbolDecoder<'a> {
 impl Symbols for SymbolDecoder<'_> {
     #[inline(always)]
     fn code<const N: usize>(&mut self, cdf: &mut [u16; N], _: usize) -> usize {
+        // Most symbols have four values.
+        if let Ok(cdf) = <&mut [u16; 5]>::try_from(&mut cdf[..]) {
+            return self.code_four(cdf);
+        }
         let count = N - 1;
         let value = (self.window >> 48) as u32;
         let mut high = self.range;
@@ -171,9 +212,7 @@ impl Symbols for SymbolDecoder<'_> {
     fn code_bit(&mut self, _: bool) -> bool {
         let half = self.range >> 1;
         let result = ((self.window >> 48) as u32) < half;
-        if !result {
-            self.window -= u64::from(half) << 48;
-        }
+        self.window -= u64::from(select(result, 0, half)) << 48;
         self.window = self.window << 1 | 1;
         self.ahead -= 1;
         if self.ahead < 0 {
@@ -197,20 +236,63 @@ pub(crate) fn part_size<const N: usize>(cdf: &[u16; N], symbol: usize) -> u32 {
     ((32768 - u32::from(cdf[symbol])) >> 7 << 4) + u32::from(steps[symbol])
 }
 
+/// One of two numbers, without a jump.
+#[inline(always)]
+fn select(is_first: bool, first: u32, second: u32) -> u32 {
+    second ^ ((first ^ second) & u32::from(is_first).wrapping_neg())
+}
+
+/// What to add to the rate of a row, see [`ADAPTATION`]. Each row of four is for the same index.
+static RATES: [u8; 4 * 128] = {
+    let mut rates = [0; 4 * 128];
+    let mut i = 0;
+    while i < 3 * ADAPTATION.len() {
+        let (row, stage) = (i / 3, i % 3);
+        // The rate itself is at least three.
+        rates[4 * row + stage] = (3 + stage as i8 + ADAPTATION[row][stage]) as u8;
+        i += 1;
+    }
+    rates
+};
+
 /// Makes the last symbol more likely. The first uses of a row change it the most.
 #[inline(always)]
 pub(crate) fn adapt<const N: usize>(cdf: &mut [u16; N], symbol: usize) {
     let count = N - 1;
     let uses = cdf[N - 1];
-    let stage = usize::from(uses > 15) + usize::from(uses > 31);
-    let change = ADAPTATION[usize::from(cdf[N - 2])][stage];
-    let rate = (3 + stage as i32 + count.ilog2().min(2) as i32 + i32::from(change)) as u32;
-    for (i, part) in cdf[..count - 1].iter_mut().enumerate() {
-        if i < symbol {
-            *part -= *part >> rate;
-        } else {
-            *part += (32768 - *part) >> rate;
+    let stage = usize::from(uses >> 4);
+    let rate =
+        u32::from(RATES[usize::from(cdf[N - 2]) % 128 * 4 + stage % 4]) + count.ilog2().min(2);
+    if count <= 4 {
+        adapt_few(cdf, symbol, rate);
+    } else {
+        for (i, part) in cdf[..count - 1].iter_mut().enumerate() {
+            if i < symbol {
+                *part -= *part >> rate;
+            } else {
+                *part += (32768 - *part) >> rate;
+            }
         }
     }
     cdf[N - 1] = uses + u16::from(uses < 32);
+}
+
+/// Changes up to three numbers of a row. They are in one number with 64 bits, which changes all of
+/// them at once.
+#[inline(always)]
+fn adapt_few<const N: usize>(cdf: &mut [u16; N], symbol: usize, rate: u32) {
+    const EACH: u64 = 1 | 1 << 16 | 1 << 32;
+    let mut all = 0;
+    for (i, &part) in cdf[..N - 2].iter().enumerate() {
+        all |= u64::from(part) << (16 * i);
+    }
+    // Without the bits that come from the number above
+    let kept = u64::from(u16::MAX >> rate) * EACH;
+    let smaller = all >> rate & kept;
+    let larger = ((EACH << 15) - all) >> rate & kept;
+    let before = (1 << (16 * symbol)) - 1;
+    let all = all + larger - ((smaller + larger) & before);
+    for (i, part) in cdf[..N - 2].iter_mut().enumerate() {
+        *part = (all >> (16 * i)) as u16;
+    }
 }
