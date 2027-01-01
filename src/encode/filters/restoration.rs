@@ -346,7 +346,15 @@ impl FilterSearch<'_> {
         let map = FrameFilters::new(vec![[0; 18]; CLASSES], base_index).choices;
         let tiles = tiles(header);
         let measure = |region: &Area, rows: &Range<usize>| {
-            let source = Source::new(&context, deblocked, planes, region, rows, planes.len() > 1);
+            let source = Source::new(
+                &context,
+                deblocked,
+                planes,
+                region,
+                rows,
+                planes.len() > 1,
+                Source::default(),
+            );
             let mut classes = Vec::new();
             classes.resize_with(CLASSES, <(Sums<LUMA>, Samples<LUMA>)>::default);
             let mut parts = Vec::new();
@@ -395,7 +403,7 @@ impl FilterSearch<'_> {
         area: &Area,
         sums: &mut Sums<CHROMA>,
     ) {
-        let Some(luma) = &source.luma_for_chroma else { return };
+        let luma = &source.luma_for_chroma;
         let (mut row, mut waiting) = (Samples::default(), Samples::default());
         let width = area.x.len();
         for y in area.y.clone() {

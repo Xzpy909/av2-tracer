@@ -225,7 +225,7 @@ mod tests {
         let plane = Grid::new(64, 64, 100);
         let area = Area { x: 0..64, y: 0..56 };
         let region = Area { x: 0..64, y: 0..64 };
-        let stripe = Stripe::new(&plane, &plane, &region, 0..56);
+        let stripe = Stripe::new(&plane, &plane, &region, 0..56, Stripe::default());
         for is_chroma in [false, true] {
             let mut output = Grid::new(64, 64, 0);
             let filter = std::array::from_fn(|i| i as i8 - 8);
