@@ -2,7 +2,7 @@
 
 use super::estimate::{cost_of_coefficients, cost_of_visible, energy, visible_energy};
 use super::levels::Task;
-use super::{lossless, samples, secondary, Search};
+use super::{estimate, lossless, samples, secondary, PlaneScale, Search};
 use crate::block::{Mode, TxClass, TxSize, TxType};
 use crate::encode::symbol::bits_of;
 use crate::encode::transform::{transform, transform_lossless};
@@ -15,16 +15,11 @@ use crate::transform::{secondary_limit, Secondary};
 /// Puts the differences between the source and the prediction in a plane into `whole`.
 fn subtract(tile: &mut Tile<Search>, plane: usize, place: (usize, usize), size: TxSize) {
     let search = &mut tile.symbols;
-    let columns = 4 * place.0..4 * place.0 + size.width();
-    let rows = search.whole.chunks_exact_mut(size.width()).take(size.height());
-    for (y, row) in rows.enumerate() {
-        let y = 4 * place.1 + y;
-        let source = search.source[plane].row(y, columns.clone());
-        let predicted = tile.output.planes[plane].row(y, columns.clone());
-        for ((difference, &source), &predicted) in row.iter_mut().zip(source).zip(predicted) {
-            *difference = f32::from(source as i16 - predicted as i16);
-        }
-    }
+    let (x, y) = (4 * place.0, 4 * place.1);
+    let (width, height) = (size.width(), size.height());
+    let [source, predicted] = [&search.source[plane], &tile.output.planes[plane]]
+        .map(|grid| (grid.tail(y, x), grid.stride()));
+    estimate::subtract(source, predicted, width, &mut search.whole[..width * height]);
 }
 
 /// The bits for whether there are coefficients, first for no and then for yes.
@@ -185,7 +180,7 @@ pub fn choose_luma(tile: &mut Tile<Search>, block: &Block, place: (usize, usize)
     let costs = choose_type(search, &types, size, &contexts, zero_bits, has_states, count, output);
     search.error_cost += lost + costs.errors;
     if cfg!(debug_assertions) {
-        search.expect_bits(costs);
+        search.expect_bits(costs, has_states.then(|| tile.coefficients[0].count));
     }
 }
 
@@ -526,18 +521,18 @@ struct ChromaFacts {
 }
 
 /// Chooses the levels of a color plane. The coefficients are in the list with this number, in
-/// units of the step. Gives their number and the cost.
+/// units of the step, and `weight` is the cost of a squared error of one step. Gives their number and
+/// the cost.
 fn choose_plane(
     search: &mut Search,
     facts: &ChromaFacts,
-    (plane, list): (usize, usize),
+    (plane, list, weight): (usize, usize, f32),
     zero_bits: [f32; 2],
     extra: [f32; 3],
     output: Option<&mut Coefficients>,
 ) -> (usize, f32) {
     let coded = facts.size.coded();
     let area = coded.width() * coded.height();
-    let weight = search.scales[plane].step_weight;
     let coefficients = &search.coefficients[list][..area];
     let nothing = energy(coefficients) * weight;
     let task = Task {
@@ -584,15 +579,16 @@ fn choose_planes(
     let mut rotation = 0;
     if let Some(bits) = &facts.rotations {
         let mut lowest = super::TOO_MUCH;
-        let scale = search.scales[1];
-        let factor = scale.log_factor / scale.inverse_step;
         for (i, bits) in bits.iter().enumerate() {
             let first = if i > 0 { 2 } else { 0 };
             if i > 0 {
                 rotate(search, area, i);
             }
-            let lists = search.coefficients[first..first + 2].iter();
-            let costs = lists.map(|values| cost_of_coefficients(&values[..area], factor));
+            let scales = mix_scales([search.scales[1], search.scales[2]], i);
+            let lists = search.coefficients[first..first + 2].iter().zip(scales);
+            let costs = lists.map(|(values, scale)| {
+                cost_of_coefficients(&values[..area], scale.log_factor / scale.inverse_step)
+            });
             let estimate = costs.sum::<f32>() + bits;
             if estimate < lowest {
                 (rotation, lowest) = (i, estimate);
@@ -602,39 +598,67 @@ fn choose_planes(
             rotate(search, area, rotation);
         }
     }
+    let scales = [search.scales[1], search.scales[2]];
     if rotation > 0 {
+        let [weight_u, weight_v] = mix_scales(scales, rotation).map(|scale| scale.step_weight);
         // This is not possible with a single coefficient in U.
         let bits = facts.rotations.map_or(0.0, |bits| bits[rotation]);
         let extra = [super::TOO_MUCH, bits, bits];
         let output = output_u.as_deref_mut();
         let error_cost = search.error_cost;
         let (count, cost_u) =
-            choose_plane(search, facts, (1, 2), facts.zero_bits[0], extra, output);
+            choose_plane(search, facts, (1, 2, weight_u), facts.zero_bits[0], extra, output);
         if count > 0 {
-            let zero_bits = facts.zero_bits[2];
-            let (_, cost_v) = choose_plane(search, facts, (2, 3), zero_bits, [0.0; 3], output_v);
+            let plane = (2, 3, weight_v);
+            let (_, cost_v) =
+                choose_plane(search, facts, plane, facts.zero_bits[2], [0.0; 3], output_v);
             return (rotation, cost_u + cost_v);
         }
         search.error_cost = error_cost;
     }
     let bits = facts.rotations.map_or(0.0, |bits| bits[0]);
     let extra = [0.0, bits, bits];
-    let (count, cost_u) = choose_plane(search, facts, (1, 0), facts.zero_bits[0], extra, output_u);
+    let [weight_u, weight_v] = scales.map(|scale| scale.step_weight);
+    let (count, cost_u) =
+        choose_plane(search, facts, (1, 0, weight_u), facts.zero_bits[0], extra, output_u);
     let zero_bits = facts.zero_bits[1 + usize::from(count > 0)];
-    let (_, cost_v) = choose_plane(search, facts, (2, 1), zero_bits, [0.0; 3], output_v);
+    let (_, cost_v) = choose_plane(search, facts, (2, 1, weight_v), zero_bits, [0.0; 3], output_v);
     (0, cost_u + cost_v)
 }
 
 /// Mixes the first two lists of coefficients, and puts the result into the two lists after them.
 fn rotate(search: &mut Search, area: usize, rotation: usize) {
-    let (cosine, sine) = ANGLES[rotation];
+    let step_ratio = search.scales[1].inverse_step / search.scales[2].inverse_step;
     let [u, v, turned_u, turned_v, ..] = &mut search.coefficients[..] else { return };
-    let values = u[..area].iter().zip(&v[..area]);
-    let turned = turned_u[..area].iter_mut().zip(&mut turned_v[..area]);
-    for ((turned_u, turned_v), (&u, &v)) in turned.zip(values) {
-        *turned_u = u * cosine + v * sine;
-        *turned_v = v * cosine - u * sine;
+    let output = [&mut turned_u[..area], &mut turned_v[..area]];
+    mix([&u[..area], &v[..area]], output, rotation, step_ratio);
+}
+
+/// Mixes the coefficients of the color planes, each in units of its step. `step_ratio` is the step of
+/// V divided by that of U.
+fn mix([u, v]: [&[f32]; 2], output: [&mut [f32]; 2], rotation: usize, step_ratio: f32) {
+    let (cosine, sine) = ANGLES[rotation];
+    let (from_v, from_u) = (sine * step_ratio, sine / step_ratio);
+    let [turned_u, turned_v] = output;
+    for ((turned_u, turned_v), (&u, &v)) in turned_u.iter_mut().zip(turned_v).zip(u.iter().zip(v)) {
+        *turned_u = u * cosine + v * from_v;
+        *turned_v = v * cosine - u * from_u;
     }
+}
+
+/// Finds out how errors count after the color planes have been mixed, given how they count in U and V.
+fn mix_scales([u, v]: [PlaneScale; 2], rotation: usize) -> [PlaneScale; 2] {
+    let (_, sine) = ANGLES[rotation];
+    [(u, v), (v, u)].map(|(own, other)| {
+        // Each error is spread over both color planes.
+        let growth = 1.0 + sine * sine * (other.weight / own.weight - 1.0);
+        PlaneScale {
+            weight: growth * own.weight,
+            step_weight: growth * own.step_weight,
+            log_factor: growth.sqrt() * own.log_factor,
+            ..own
+        }
+    })
 }
 
 /// Transforms the differences between the source and the prediction in a color plane. The result
@@ -725,7 +749,8 @@ pub fn choose_chroma(
     let search = &mut tile.symbols;
     if let &[plane] = planes {
         let output = Some(&mut tile.coefficients[plane]);
-        choose_plane(search, &facts, (plane, 0), facts.zero_bits[0], [0.0; 3], output);
+        let weight = search.scales[plane].step_weight;
+        choose_plane(search, &facts, (plane, 0, weight), facts.zero_bits[0], [0.0; 3], output);
         return;
     }
     for has_coefficients in [false, true] {
@@ -776,4 +801,57 @@ fn set_lossless(
     };
     output.kind = kind;
     output.secondary = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::tests::Random;
+    use crate::transform::rotate_chroma;
+
+    /// The color planes can have different steps, and errors in one of them can count more.
+    #[test]
+    fn mixed_color_planes() {
+        const COUNT: usize = 4096;
+        let mut random = Random::new(1);
+        let steps = [300.0, 120.0];
+        let scales = [(steps[0], 0.01), (steps[1], 0.2)].map(|(step, weight)| PlaneScale {
+            inverse_step: 1.0 / step,
+            weight,
+            step_weight: weight * step * step,
+            ..Default::default()
+        });
+        let source = [0; 2].map(|_| {
+            let sample = |_| random.below(4001) as f32 - 2000.0;
+            (0..COUNT).map(sample).collect::<Vec<_>>()
+        });
+        let values = [0, 1].map(|i| {
+            let scaled = source[i].iter().map(|value| value / steps[i]);
+            scaled.collect::<Vec<_>>()
+        });
+        for rotation in 1..ROTATIONS {
+            let [mut u, mut v] = [(); 2].map(|_| vec![0.0; COUNT]);
+            let step_ratio = steps[1] / steps[0];
+            mix([&values[0], &values[1]], [&mut u, &mut v], rotation, step_ratio);
+            // What the levels lose, and what decoders make of them
+            let mut expected = 0.0;
+            let mixed = mix_scales(scales, rotation);
+            for (values, scale) in [&mut u, &mut v].into_iter().zip(mixed) {
+                for value in values.iter_mut() {
+                    expected += (*value - value.round()).powi(2) * scale.step_weight;
+                    *value = value.round();
+                }
+            }
+            let [mut u, mut v]: [Vec<i32>; 2] = [(u, steps[0]), (v, steps[1])]
+                .map(|(levels, step)| levels.iter().map(|level| (level * step) as i32).collect());
+            rotate_chroma(rotation, 10, &mut u, &mut v);
+            let mut cost = 0.0;
+            for ((decoded, source), scale) in [u, v].iter().zip(&source).zip(scales) {
+                for (&decoded, source) in decoded.iter().zip(source) {
+                    cost += (decoded as f32 - source).powi(2) * scale.weight;
+                }
+            }
+            assert!((cost / expected - 1.0).abs() < 0.05, "{rotation}: {cost} and {expected}");
+        }
+    }
 }

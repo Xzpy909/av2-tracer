@@ -22,7 +22,8 @@ pub fn search_block(tile: &mut Tile<Search>, block: &Block, limit: f32) -> f32 {
         let cost = super::inter::search_block(tile, block, &mut comparison);
         // Intra modes are only good if they have a much lower estimate.
         let found = tile.symbols.draft.find(block.row, block.column, block.size);
-        let modes = found.map_or(TOO_MUCH, |found| found.cost_of_modes());
+        let modes =
+            found.map_or(TOO_MUCH, |found| found.cost_of_modes().min(found.cost_of_palette()));
         if modes > cost && cost < TOO_MUCH {
             return comparison.settle(tile);
         }
@@ -130,7 +131,8 @@ fn search_modes(
     comparison: &mut Comparison,
 ) -> Modes {
     let effort = tile.symbols.effort;
-    let can_skip_coding = tile.sequence.transform.intra_identity
+    let can_skip_coding = tile.header.screen_content
+        && tile.sequence.transform.intra_identity
         && block.size.width() <= 32
         && block.size.height() <= 32;
     let mut best = (TOO_MUCH, Modes::default());

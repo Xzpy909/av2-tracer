@@ -1,13 +1,15 @@
 //! How well the parts of a frame should look, and what bits may cost for that.
 
 use super::logarithm::{exp2, log2};
+use super::visibility::WEIGHT_SIZE;
 use crate::block::TxSize;
 use crate::grid::Grid;
 use crate::header::{
-    max_index, Choice, ChromaLayout, Quantization, Segment, SegmentFeatures, Segmentation,
-    SequenceHeader, MATRIX_NONE,
+    max_index, Choice, ChromaLayout, ColorInfo, Quantization, Segment, SegmentFeatures,
+    Segmentation, SequenceHeader, MATRIX_NONE,
 };
 use crate::transform::{all_matrices, matrix_offset, quantizer_step};
+use std::iter;
 
 /// How much the sum of all squared errors may grow to save one bit. The unit is the square of the
 /// step between the levels of coefficients. If a frame is predicted from others, most of its bits
@@ -48,17 +50,19 @@ pub(super) fn choose_index(index: usize, weights: &mut Grid<f32>, bit_depth: u8)
 /// `usual_index` is what the quantizer index would be without looking at the texture in luma.
 pub(super) fn quantization(
     sequence: &SequenceHeader,
-    is_rgb: bool,
+    color: &ColorInfo,
     base_index: usize,
     usual_index: usize,
     fine_texture: Option<f32>,
 ) -> Quantization {
-    let layout = sequence.info.layout;
+    let (layout, is_rgb) = (sequence.info.layout, color.matrix == 0);
     // Texture in luma does not hide errors in color.
     let usual = usual_index as i32 - base_index as i32;
+    // Usual colors are only a part of what HDR has, so there are fewer levels for them.
+    let finer = if color.is_hdr() && !is_rgb { [9, 14] } else { [0; 2] };
     // People see less detail in color. If there are fewer samples than for luma, each of them is
     // seen in a larger area.
-    let color = match layout {
+    let change = match layout {
         ChromaLayout::Monochrome => 0,
         ChromaLayout::Yuv420 => usual - 12,
         ChromaLayout::Yuv422 => usual - 3,
@@ -66,14 +70,9 @@ pub(super) fn quantization(
         ChromaLayout::Yuv444 if is_rgb => 17,
         ChromaLayout::Yuv444 => usual + 13,
     };
-    let color = color.clamp(-64, 63);
-    let mut quantization = Quantization {
-        base_index,
-        trellis: sequence.transform.trellis == Choice::On,
-        dc_change: [0, color, color],
-        ac_change: [0, color, color],
-        ..Default::default()
-    };
+    let trellis = sequence.transform.trellis == Choice::On;
+    let mut quantization = Quantization { base_index, trellis, ..Default::default() };
+    set_color_changes(&mut quantization, finer.map(|finer| change - finer));
     if let Some(fine_texture) = fine_texture {
         let bit_depth = sequence.info.bit_depth;
         let step = step_size(base_index, 0, bit_depth) / f32::from(1u16 << (bit_depth - 8));
@@ -91,6 +90,24 @@ pub(super) fn quantization(
         quantization.large_matrix_levels = levels;
     }
     quantization
+}
+
+/// Changes the quantizer index for U and V. The steps are those for luma if the change is 0.
+fn set_color_changes(quantization: &mut Quantization, changes: [i32; 2]) {
+    let [u, v] = changes.map(|change| change.clamp(-64, 63));
+    (quantization.dc_change, quantization.ac_change) = ([0, u, v], [0, u, v]);
+}
+
+/// Changes the steps for U and V. `choose` gets their usual squares, compared with those for luma, and
+/// gives others.
+pub(super) fn change_color_steps(
+    quantization: &mut Quantization,
+    choose: impl FnOnce([f32; 2]) -> [f32; 2],
+) {
+    let [_, u, v] = quantization.ac_change;
+    let steps = choose([u, v].map(|change| exp2(change as f32 / DOUBLE as f32)));
+    let changes = steps.map(|step| (log2(step) * DOUBLE as f32).round() as i32);
+    set_color_changes(quantization, changes);
 }
 
 /// The level of the matrices for luma. Lower levels have larger steps for high frequencies.
@@ -112,11 +129,40 @@ const FINER_SEGMENTS: i32 = 3;
 /// How much larger the quantizer index is in each segment than in the one before.
 const SPACING: i32 = 12;
 
+/// How much squared errors count in each 8x8 luma samples. A weight of 1 goes with the usual steps.
+pub(super) struct Weights {
+    pub luma: Grid<f32>,
+    /// The weights for U and V, if they are not the same as for luma.
+    pub color: Option<[Grid<f32>; 2]>,
+}
+
+impl Weights {
+    /// The weights for a plane.
+    #[inline]
+    pub fn of(&self, plane: usize) -> &Grid<f32> {
+        match &self.color {
+            Some(color) if plane > 0 => &color[plane - 1],
+            _ => &self.luma,
+        }
+    }
+
+    /// Errors outside of the frame do not count at all. Blocks can have samples there.
+    pub fn hide_outside(&mut self, (width, height): (usize, usize)) {
+        let (rows, columns) = (height.div_ceil(WEIGHT_SIZE), width.div_ceil(WEIGHT_SIZE));
+        for weights in iter::once(&mut self.luma).chain(self.color.iter_mut().flatten()) {
+            let stride = weights.stride();
+            let start = rows * stride;
+            weights.values_mut().skip(start).for_each(|weight| *weight = 0.0);
+            for row in 0..rows {
+                weights.row_mut(row, columns..stride).fill(0.0);
+            }
+        }
+    }
+}
+
 /// How well the parts of a frame should look.
 pub(super) struct FrameQuality {
-    /// How much squared errors count in each 8x8 luma samples. A weight of 1 goes with the usual
-    /// steps.
-    pub weights: Grid<f32>,
+    pub weights: Weights,
     pub segments: Segments,
 }
 
@@ -136,15 +182,42 @@ pub(super) struct Segments {
     matrices: Vec<[Option<Vec<f32>>; 2]>,
 }
 
+/// The segments for all frames of a video. The header of the video has them, so that each frame only
+/// has to say that it uses them.
+pub(super) fn usual_segments() -> SegmentFeatures {
+    let segments = -FINER_SEGMENTS..MAX_SEGMENTS - FINER_SEGMENTS;
+    features(segments.map(|segment| SPACING * segment))
+}
+
+/// Segments with changes of the quantizer index.
+fn features(changes: impl Iterator<Item = i32>) -> SegmentFeatures {
+    let mut segments = SegmentFeatures::default();
+    for (segment, change) in segments.iter_mut().zip(changes) {
+        *segment = Segment { quantizer_change: Some(change), ..Default::default() };
+    }
+    segments
+}
+
 impl Segments {
-    /// Chooses segments for the weights that the blocks of a frame can have.
-    pub fn new(quantization: &Quantization, weights: &Grid<f32>, bit_depth: u8) -> Self {
+    /// Chooses segments for the weights that the blocks of a frame can have. If `uses_all` is set,
+    /// these are `usual_segments`, unless a frame needs none or cannot have all of them.
+    pub fn new(
+        quantization: &Quantization,
+        weights: &Grid<f32>,
+        bit_depth: u8,
+        uses_all: bool,
+    ) -> Self {
         let max = max_index(bit_depth) as i32;
         let base = quantization.base_index as i32;
         let lowest = weights.values().copied().fold(f32::INFINITY, f32::min);
         let highest = weights.values().copied().fold(0.0, f32::max);
-        let first = wanted_segment(highest).clamp(-FINER_SEGMENTS, 0);
-        let last = wanted_segment(lowest).clamp(0, MAX_SEGMENTS - 1 - FINER_SEGMENTS);
+        let limits = [-FINER_SEGMENTS, MAX_SEGMENTS - 1 - FINER_SEGMENTS];
+        let mut first = wanted_segment(highest).clamp(limits[0], 0);
+        let mut last = wanted_segment(lowest).clamp(0, limits[1]);
+        let can_have_all = limits.iter().all(|limit| (1..=max).contains(&(base + limit * SPACING)));
+        if uses_all && can_have_all && first < last {
+            [first, last] = limits;
+        }
         // Nothing would be lost with an index of 0.
         let change = |segment: i32| (base + segment * SPACING).clamp(base.min(1), max) - base;
         let changes: Vec<i32> = (first..=last).map(change).collect();
@@ -179,13 +252,9 @@ impl Segments {
         if self.changes.len() == 1 {
             return Segmentation::default();
         }
-        let mut segments = SegmentFeatures::default();
-        for (segment, &change) in segments.iter_mut().zip(&self.changes) {
-            *segment = Segment { quantizer_change: Some(change), ..Default::default() };
-        }
         Segmentation {
             enabled: true,
-            segments,
+            segments: features(self.changes.iter().copied()),
             updates: true,
             last_active: self.changes.len() - 1,
             ..Default::default()
@@ -228,8 +297,23 @@ mod tests {
     use crate::encode::effort::{Effort, Kind};
     use crate::encode::headers::sequence_header;
 
+    const YUV: ColorInfo = ColorInfo::SRGB;
+
     fn sequence(bit_depth: u8, layout: ChromaLayout) -> SequenceHeader {
         sequence_header((64, 64), bit_depth, layout, None, &Effort::new(2, Kind::Picture))
+    }
+
+    #[test]
+    fn nothing_outside_counts() {
+        let grid = Grid::new(4, 5, 2.0);
+        let mut weights = Weights { luma: grid.clone(), color: Some([grid.clone(), grid]) };
+        weights.hide_outside((25, 16));
+        for weights in (0..3).map(|plane| weights.of(plane)) {
+            for place in (0..4).flat_map(|row| (0..5).map(move |column| (row, column))) {
+                let is_inside = place.0 < 2 && place.1 < 4;
+                assert_eq!(weights[place], if is_inside { 2.0 } else { 0.0 }, "{place:?}");
+            }
+        }
     }
 
     #[test]
@@ -245,8 +329,8 @@ mod tests {
                 assert!((after / before / growth.powi(2) - 1.0).abs() < 0.05);
             }
             let sequence = sequence(bit_depth, ChromaLayout::Yuv444);
-            let quantization = quantization(&sequence, false, index, index, Some(1.0));
-            let segments = Segments::new(&quantization, &weights, bit_depth);
+            let quantization = quantization(&sequence, &YUV, index, index, Some(1.0));
+            let segments = Segments::new(&quantization, &weights, bit_depth, false);
             let header = segments.header();
             assert!(header.enabled && header.last_active == 7);
             for (i, &weight) in weights.values().enumerate() {
@@ -272,10 +356,10 @@ mod tests {
     fn only_the_segments_that_are_needed() {
         let sequence = sequence(8, ChromaLayout::Yuv420);
         for index in 0..=255 {
-            let quantization = quantization(&sequence, false, index, index, None);
+            let quantization = quantization(&sequence, &YUV, index, index, None);
             let changes = |weights: [f32; 2]| {
                 let weights = Grid::from_data(2, weights.to_vec());
-                let segments = Segments::new(&quantization, &weights, 8);
+                let segments = Segments::new(&quantization, &weights, 8, false);
                 assert_eq!(segments.changes[segments.usual], 0);
                 let indexes = segments.changes.iter().map(|change| index as i32 + change);
                 assert!(indexes.clone().all(|index| (0..=255).contains(&index)));
@@ -291,9 +375,31 @@ mod tests {
     }
 
     #[test]
+    fn videos_have_the_same_segments_in_all_frames() {
+        let sequence = sequence(10, ChromaLayout::Yuv420);
+        let find = |index: usize, weights: [f32; 2]| {
+            let quantization = quantization(&sequence, &YUV, index, index, None);
+            let weights = Grid::from_data(2, weights.to_vec());
+            let segments = Segments::new(&quantization, &weights, 10, true);
+            (segments.header(), segments.usual)
+        };
+        for index in [37, 120, 255] {
+            let (header, usual) = find(index, [1.0, 1.5]);
+            assert_eq!((header.segments, header.last_active, usual), (usual_segments(), 7, 3));
+            assert_eq!(header.segments[usual].quantizer_change, Some(0));
+            // One is enough here.
+            assert!(!find(index, [1.0, 1.1]).0.enabled);
+        }
+        // This would be without any loss in the first segments.
+        let (header, usual) = find(36, [1.0, 1.5]);
+        assert!(header.enabled && header.segments != usual_segments() && usual < 3);
+    }
+
+    #[test]
     fn color_does_not_depend_on_texture_in_luma() {
         let color_index = |layout, is_rgb, base_index| {
-            let quantization = quantization(&sequence(8, layout), is_rgb, base_index, 100, None);
+            let color = ColorInfo { matrix: if is_rgb { 0 } else { 6 }, ..YUV };
+            let quantization = quantization(&sequence(8, layout), &color, base_index, 100, None);
             assert_eq!(quantization.dc_change, quantization.ac_change);
             assert_eq!(quantization.ac_change[1], quantization.ac_change[2]);
             base_index as i32 + quantization.ac_change[1]
@@ -310,10 +416,29 @@ mod tests {
     }
 
     #[test]
+    fn color_has_finer_steps_in_hdr() {
+        for layout in [ChromaLayout::Yuv420, ChromaLayout::Yuv444] {
+            let sequence = sequence(10, layout);
+            let [sdr, hdr] =
+                [YUV, ColorInfo::HDR].map(|color| quantization(&sequence, &color, 120, 120, None));
+            assert!(hdr.ac_change[0] == 0 && hdr.ac_change[1] < sdr.ac_change[1]);
+            assert!(hdr.ac_change[2] < hdr.ac_change[1]);
+            // Others can be chosen: here one half and twice the squares for luma.
+            let mut changed = hdr;
+            change_color_steps(&mut changed, |usual| {
+                assert!(usual[1] < usual[0]);
+                [0.5, 2.0]
+            });
+            assert_eq!(changed.ac_change, [0, -12, 12]);
+            assert_eq!(changed.dc_change, changed.ac_change);
+        }
+    }
+
+    #[test]
     fn pictures_have_matrices() {
         let sequence = sequence(8, ChromaLayout::Yuv444);
         let level = |index, texture| {
-            let quantization = quantization(&sequence, false, index, index, Some(texture));
+            let quantization = quantization(&sequence, &YUV, index, index, Some(texture));
             let levels = quantization.matrix_levels.unwrap();
             assert_eq!(levels[0], quantization.large_matrix_levels);
             levels[0][0]
@@ -324,7 +449,7 @@ mod tests {
         // More so if there are many of them.
         let levels = [0.0, 0.7, 1.4, 2.8, 100.0].map(|texture| level(120, texture));
         assert_eq!(levels, [10, 8, 7, 6, 4]);
-        let quantization = quantization(&sequence, false, 120, 120, None);
+        let quantization = quantization(&sequence, &YUV, 120, 120, None);
         assert_eq!(quantization.matrix_levels, None);
     }
 
@@ -333,9 +458,9 @@ mod tests {
     fn matrices_make_steps_larger() {
         for (bit_depth, index) in [(8, 60), (8, 100), (10, 200)] {
             let sequence = sequence(bit_depth, ChromaLayout::Yuv420);
-            let quantization = quantization(&sequence, false, index, index, Some(1.4));
+            let quantization = quantization(&sequence, &YUV, index, index, Some(1.4));
             let weights = Grid::from_data(2, vec![1.0, 0.1]);
-            let segments = Segments::new(&quantization, &weights, bit_depth);
+            let segments = Segments::new(&quantization, &weights, bit_depth, false);
             let size = TxSize::new(4, 3);
             for (segment, plane) in [(0, 0), (0, 1), (1, 2)] {
                 let level = quantization.large_matrix_levels[plane];

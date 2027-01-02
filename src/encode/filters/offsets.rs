@@ -153,7 +153,7 @@ impl FilterSearch<'_> {
                     }
                     let band = (middle >> (bit_depth - 3)) as usize;
                     let (first, second) = (kind(first - middle), kind(second - middle));
-                    let weight = self.visibility_at(0, (x << shift_x, y));
+                    let weight = self.visibility_at(plane, (x << shift_x, y));
                     let sum: &mut Sum = &mut sums[(band * KINDS + first) * KINDS + second];
                     sum.0 += weight;
                     sum.1 += weight * f32::from(error);
@@ -196,7 +196,7 @@ impl FilterSearch<'_> {
                 let offset =
                     i32::from(offsets.offset((middle >> band_shift) as usize, differences));
                 let gain = &mut row[x << shift_x >> unit_log2];
-                let weight = self.visibility_at(0, (x << shift_x, y));
+                let weight = self.visibility_at(plane, (x << shift_x, y));
                 *gain += weight * (offset * (offset - 2 * i32::from(error))) as f32;
             }
         };

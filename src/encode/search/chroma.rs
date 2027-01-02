@@ -8,7 +8,7 @@ use super::comparison::Comparison;
 use super::costs::TOO_MUCH;
 use super::estimate::cost_of_visible;
 use super::transforms::cost_of_chroma;
-use super::{try_block, Search};
+use super::{estimate, try_block, Search};
 use crate::block::{BlockSize, Mode, Partition, TxSize, TxType};
 use crate::encode::plan::Modes;
 use crate::encode::symbol::bits_of;
@@ -164,14 +164,9 @@ impl Estimator {
     fn subtract(&self, tile: &mut Tile<Search>, plane: usize) {
         let Around { x, y, width, height, .. } = self.around;
         let search = &mut tile.symbols;
-        let rows = search.whole.chunks_exact_mut(width).take(height);
-        for (i, row) in rows.enumerate() {
-            let source = search.source[plane].row(y + i, x..x + width);
-            let predicted = tile.output.planes[plane].row(y + i, x..x + width);
-            for ((difference, &source), &predicted) in row.iter_mut().zip(source).zip(predicted) {
-                *difference = f32::from(source as i16 - predicted as i16);
-            }
-        }
+        let [source, predicted] = [&search.source[plane], &tile.output.planes[plane]]
+            .map(|grid| (grid.tail(y, x), grid.stride()));
+        estimate::subtract(source, predicted, width, &mut search.whole[..width * height]);
     }
 }
 

@@ -12,6 +12,7 @@ mod sequence;
 mod tiles;
 
 pub use color::{ChromaPosition, ColorInfo};
+pub(crate) use color::{HLG, PQ};
 pub(crate) use filters::{
     coefficient_count, earlier_filters, filter_set, filter_shape, has_coefficient,
     offset_unit_log2, restoration_kinds, unit_fits, Cdef, CdefStrength, FilterContext,

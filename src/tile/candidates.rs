@@ -1,13 +1,14 @@
 //! Finds vectors and warps that a block could have. They come from the blocks around it, from
 //! earlier frames, and from what was used last.
 
-use super::{Block, Coder, Place, Tile};
+use super::{Block, Coder, Tile};
 use crate::block::{
     reference, BlockInfo, BlockMotion, BlockSize, MotionMode, Vector, EQUAL_WEIGHT,
 };
 use crate::header::{distance, CandidateOrder, InterHeader};
 use crate::motion::{scale, ReferencePair};
 use crate::warp::{self, Movement, Warp};
+use std::cell::RefCell;
 
 /// The most candidates for a vector.
 pub(crate) const MAX_CANDIDATES: usize = 6;
@@ -24,7 +25,7 @@ const STEPS_LOG2: u32 = 3;
 /// A candidate for the vectors of a block. If there is only one reference, the second one is
 /// zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Candidate {
+pub(crate) struct Candidate {
     pub vectors: [Vector; 2],
     /// How often it was found next to the block.
     count: u32,
@@ -269,11 +270,41 @@ pub(super) struct ModeContext {
 
 /// The vectors and warps that a block can choose from.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Choices {
+pub(crate) struct Choices {
     pub vectors: [Candidate; MAX_CANDIDATES],
     pub warps: [Warp; MAX_WARPS],
     /// The vectors of the motion of the whole frame.
     pub global: [Vector; 2],
+}
+
+/// The choices that were found before for a block, by its references and whether there are warps.
+/// Encoders need them again and again while they compare the ways to predict a block.
+#[derive(Default)]
+pub(crate) struct KnownChoices(RefCell<Option<Vec<KnownChoice>>>);
+
+/// The references, whether there are warps, and the choices.
+type KnownChoice = ([i8; 2], bool, Choices);
+
+impl KnownChoices {
+    /// Remembers all choices from now on. They have to be for the same block until `stop`.
+    pub fn start(&self) {
+        *self.0.borrow_mut() = Some(Vec::new());
+    }
+
+    pub fn stop(&self) {
+        *self.0.borrow_mut() = None;
+    }
+
+    fn find(&self, references: [i8; 2], wants_warps: bool) -> Option<Choices> {
+        let is_right = |known: &&KnownChoice| known.0 == references && known.1 >= wants_warps;
+        self.0.borrow().as_ref()?.iter().find(is_right).map(|known| known.2)
+    }
+
+    fn add(&self, references: [i8; 2], has_warps: bool, choices: Choices) {
+        if let Some(known) = &mut *self.0.borrow_mut() {
+            known.push((references, has_warps, choices));
+        }
+    }
 }
 
 /// The search for candidates for one block.
@@ -397,6 +428,10 @@ impl<S: Coder> Tile<'_, S> {
         references: [i8; 2],
         wants_warps: bool,
     ) -> Choices {
+        let known = self.symbols.known_choices();
+        if let Some(choices) = known.and_then(|known| known.find(references, wants_warps)) {
+            return choices;
+        }
         let is_copy = references[0] == reference::SAME_FRAME;
         let global = references.map(|number| self.global_vector(block, number));
         let search = Search {
@@ -412,7 +447,11 @@ impl<S: Coder> Tile<'_, S> {
             derived: Derived::default(),
             warps: wants_warps.then(Vec::new),
         };
-        search.run()
+        let choices = search.run();
+        if let Some(known) = known {
+            known.add(references, wants_warps, choices);
+        }
+        choices
     }
 
     /// The vector of a block if it moves like the whole frame.
@@ -459,9 +498,8 @@ impl<S: Coder> Tile<'_, S> {
             let highest = steps(end) - steps(start) + MARGIN;
             value.clamp(-steps(start + length) - MARGIN, highest)
         };
-        let Place { first_row, rows } = self.place;
         Vector {
-            y: limit(vector.y, y / 4 + first_row, block_size.rows(), rows),
+            y: limit(vector.y, y / 4, block_size.rows(), size.rows),
             x: limit(vector.x, x / 4, block_size.columns(), size.columns),
         }
     }
@@ -853,8 +891,7 @@ impl<S: Coder> Search<'_, S> {
             start > -(length as i32) && start < 4 * end as i32
         };
         let (block, size, frame) = (self.block, self.block.size, &self.tile.header.size);
-        let Place { first_row, rows } = self.tile.place;
-        is_inside(block.row + first_row, vector.y, size.height(), rows)
+        is_inside(block.row, vector.y, size.height(), frame.rows)
             && is_inside(block.column, vector.x, size.width(), frame.columns)
     }
 

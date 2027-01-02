@@ -57,6 +57,13 @@ impl PairSearch<'_> {
         Some(best)
     }
 
+    /// The way that takes the fewest bits, with the first known vectors.
+    pub fn expected(&self) -> Option<Way> {
+        let mut way = Way::default();
+        self.attempt([self.known[0][0], self.known[1][0]], &mut way);
+        (way.cost < TOO_MUCH).then_some(way)
+    }
+
     /// Finds the best way with one difference to the known vectors for both. `start` has vectors
     /// that are good without this.
     pub fn run_joint(&self, start: &Way) -> Option<Way> {

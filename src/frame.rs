@@ -68,7 +68,12 @@ impl Frame {
 
     /// A frame that shows a picture as it is.
     pub(crate) fn from_picture(picture: Picture) -> Self {
-        Frame { picture: Arc::new(picture), version: 0, stream: 0 }
+        Self::from_shared(&Arc::new(picture))
+    }
+
+    /// The same with a picture that other frames may need too.
+    pub(crate) fn from_shared(picture: &Arc<Picture>) -> Self {
+        Frame { picture: picture.clone(), version: 0, stream: 0 }
     }
 
     /// A frame that shows a picture that other frames may need too.

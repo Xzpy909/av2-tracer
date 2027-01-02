@@ -8,14 +8,15 @@
 # av2-tracer
 
 An AV2 video and AVIF image decoder and encoder in pure Rust, with no dependencies. The only unsafe code
-is for vector instructions, in one small module.
+is for vector instructions, in one small module, and one line that lets the threads of the encoder share
+their work.
 
 It is still in development.
 
 - **Videos:** decodes IVF and OBU files with 8 or 10 bits, in all chroma layouts, with all coding tools
   of the specification. Every pixel is the same as with the reference software in 650 test videos. The
-  encoder predicts frames from both sides. It does not start new scenes with key frames yet, and has
-  no target for the bitrate.
+  encoder predicts frames from both sides, and starts new scenes with key frames. It has no target for
+  the bitrate yet.
 - **Images:** decodes and encodes AVIF images with transparency, ICC profile, Exif and XMP, also
   without any loss. It decodes animated ones too. This is experimental, because the AVIF specification
   does not say yet how to store AV2.
@@ -63,7 +64,8 @@ threads, and all programs.
 **Encoder:** Photos are 11 to 13 % smaller than those from AVM, the reference encoder, with the same
 SSIMULACRA2 score, which measures how different pictures look to people. Screenshots and drawings are
 35 % smaller. Both take 4 to 6 % of its time. Videos are about as large as those from
-[av1-tracer](https://github.com/Xzpy909/av1-tracer) so far.
+[av1-tracer](https://github.com/Xzpy909/av1-tracer) so far, and take 1.5 to 1.7 times as long. Anime is
+6 % smaller.
 [All measurements of the encoder](docs/encoder-benchmarks.md)
 
 ## Development

@@ -1,44 +1,107 @@
 //! How well people see errors in the parts of a frame. Texture hides them, and a bright area does a
-//! bit too.
+//! bit too, but not in HDR.
 
 use super::logarithm::{exp2, log2};
+use super::threads::Threads;
 use super::transform::transform;
 use crate::block::{TxSize, TxType};
 use crate::grid::Grid;
-use crate::threads::Threads;
+use crate::header::{HLG, PQ};
 
 /// So many luma samples on each side of a square have the same weight.
 pub(super) const WEIGHT_SIZE: usize = 8;
 
-/// What hides errors.
+/// What hides errors in a kind of pictures.
 #[derive(Clone, Copy)]
 pub(super) struct Masking {
     /// How strongly texture does it, as a power of its variance.
     texture: f32,
-    /// The share of this that belongs to the texture around a square. One half is always for the
-    /// quarters of the square, and the rest is for the square as a whole.
+    /// This is added to each variance. Texture that is much weaker hides nothing.
+    weakest: f32,
+    /// The shares of this that belong to the quarters of a square and to the texture around it. The
+    /// rest is for the square as a whole.
+    quarters: f32,
     surroundings: f32,
     /// Edges can have a much higher variance than any texture. A square with one hides no more than
     /// with this.
     limit: f32,
+    /// How much more errors count in smooth squares and in those with strong texture than the power
+    /// says. It goes with the square of the logarithm.
+    extremes: f32,
+    /// How much more errors count in weak texture in black, as a power of 2, and less in brighter
+    /// areas. Half of it is left in dark gray, and nothing in middle gray. They are not just added to
+    /// such texture: most of it disappears.
+    weak_in_dark: f32,
     /// How much less errors count in white than in middle gray, and there than in black, as a power
     /// of 2.
     light: f32,
+    /// Darker areas count as if they were as bright as this. It is a sample with 8 bits.
+    darkest: f32,
 }
 
 impl Masking {
+    pub const VIDEO: Masking = Masking {
+        texture: 0.33,
+        weakest: 12.0,
+        quarters: 0.5,
+        surroundings: 0.0,
+        limit: 1000.0,
+        extremes: 0.0,
+        weak_in_dark: 0.0,
+        light: 0.3,
+        darkest: 0.0,
+    };
     pub const PHOTO: Masking =
-        Masking { texture: 0.35, surroundings: 0.2, limit: f32::MAX, light: 0.265 };
+        Masking { texture: 0.35, surroundings: 0.2, limit: f32::MAX, light: 0.265, ..Self::VIDEO };
     /// Texture hides less in letters and symbols.
-    pub const TEXT: Masking =
-        Masking { texture: 0.3, surroundings: 0.0, limit: f32::MAX, light: 0.0 };
-    pub const VIDEO: Masking =
-        Masking { texture: 0.33, surroundings: 0.0, limit: 1000.0, light: 0.3 };
+    pub const TEXT: Masking = Masking { texture: 0.3, limit: f32::MAX, light: 0.0, ..Self::VIDEO };
+
+    /// The same for samples with a certain transfer function.
+    ///
+    /// For the brighter half of its light, SDR has 5 times as many levels as from 1 to 2 nits. That
+    /// is about how well people see errors. PQ has only twice as many from 500 to 1000 nits, so
+    /// errors are easier to see in bright areas. The same goes for the bright half of HLG, but the
+    /// dark half is like SDR. In both, texture is a smaller difference between samples than in SDR.
+    /// What the others say about weak texture was only measured for SDR.
+    pub fn adapted_to(self, transfer: u8) -> Self {
+        let darkest = match transfer {
+            PQ => 0.0,
+            HLG => 128.0,
+            _ => return self,
+        };
+        Masking {
+            texture: self.texture.min(0.35),
+            weakest: 0.2 * self.weakest,
+            quarters: (self.quarters + 0.2).min(1.0 - self.surroundings),
+            extremes: self.extremes + 0.02,
+            weak_in_dark: 0.0,
+            light: -1.6,
+            darkest,
+            ..self
+        }
+    }
+
+    /// The base 2 logarithm of how strong texture is, compared with a usual amount.
+    #[inline(always)]
+    fn strength(&self, variance: f32) -> f32 {
+        log2((variance.min(self.limit) + self.weakest) / (100.0 + self.weakest))
+    }
 
     /// The base 2 logarithm of how well errors are seen in texture with a certain variance.
     #[inline(always)]
     fn visibility(&self, variance: f32) -> f32 {
-        -self.texture * log2((variance.min(self.limit) + 12.0) / 112.0)
+        -self.texture * self.strength(variance)
+    }
+
+    /// How close a variance is to that of weak texture: from 0 for smooth areas and strong texture to
+    /// 1 where the samples are about 3 levels away from their average.
+    #[inline(always)]
+    fn weakness(variance: f32) -> f32 {
+        /// The base 2 logarithm of that variance, and how far away from it half of the effect is
+        /// left.
+        const CENTER: f32 = 3.5;
+        const WIDTH: f32 = 1.5;
+        exp2(-((log2(variance + 1.0) - CENTER) / WIDTH).powi(2))
     }
 }
 
@@ -63,7 +126,7 @@ pub(super) fn weights(
     (width, height): (usize, usize),
     bit_depth: u8,
     masking: Masking,
-    threads: Threads,
+    threads: &Threads,
 ) -> Grid<f32> {
     let (rows, columns) = (height.div_ceil(WEIGHT_SIZE), width.div_ceil(WEIGHT_SIZE));
     let all_columns = luma.stride() / WEIGHT_SIZE;
@@ -123,9 +186,15 @@ fn weigh(
     let count = (WEIGHT_SIZE * WEIGHT_SIZE) as f32;
     let sum = sums.iter().sum::<u32>();
     let variance = variance(sum, squares.iter().sum(), count);
-    let in_all = (0.5 - masking.surroundings) * masking.visibility(variance);
-    let light = masking.light * (1.0 - sum as f32 / (count * 128.0 * unit));
-    Square { weight: (parts / 4.0).sqrt() * exp2(in_all + light), variance }
+    let in_quarters = masking.quarters * log2(parts / 4.0);
+    let share = 1.0 - masking.quarters - masking.surroundings;
+    let in_all = share * masking.visibility(variance);
+    let extreme = masking.extremes * masking.strength(variance).powi(2);
+    let average = (sum as f32 / (count * unit)).max(masking.darkest);
+    let darkness = 1.0 - average / 128.0;
+    let light = masking.light * darkness;
+    let weak = masking.weak_in_dark * darkness.max(0.0) * Masking::weakness(variance);
+    Square { weight: exp2(in_quarters + in_all + extreme + light + weak), variance }
 }
 
 /// How strong the high frequencies in a picture are, on average for each coefficient. They count
@@ -179,7 +248,7 @@ mod tests {
 
     /// The weights in a row of 8x8 samples.
     fn row(picture: &Grid<u16>, row: usize, masking: Masking) -> [f32; 8] {
-        let weights = weights(picture, SIZE, 8, masking, Threads::new(2));
+        let weights = weights(picture, SIZE, 8, masking, &Threads::new(2));
         assert_eq!((weights.values().len(), weights.stride()), (64, 8));
         weights.row(row, 0..8).try_into().unwrap()
     }
@@ -223,11 +292,29 @@ mod tests {
     }
 
     #[test]
+    fn errors_are_easier_to_see_in_bright_parts_of_hdr() {
+        let picture = picture(|_, column| [20, 60, 100, 140, 180, 220, 220, 220][column / 8]);
+        for transfer in [PQ, HLG] {
+            for masking in [Masking::VIDEO, Masking::PHOTO, Masking::TEXT] {
+                let weights = row(&picture, 1, masking.adapted_to(transfer));
+                let (dark, bright) = weights[..6].split_at(3);
+                assert!(bright.windows(2).all(|pair| pair[1] > 1.1 * pair[0]), "{weights:?}");
+                // The dark half of HLG has about as many levels as SDR.
+                match transfer {
+                    PQ => assert!(dark.windows(2).all(|pair| pair[1] > 1.1 * pair[0])),
+                    _ => assert!(dark[0] == dark[1] && dark[1] == dark[2]),
+                }
+                assert!(bright[0] > dark[2], "{weights:?}");
+            }
+        }
+    }
+
+    #[test]
     fn samples_with_more_bits() {
         let picture = picture(|row, column| (row * column % 256) as u16);
         let [low, high] = [8, 10].map(|bit_depth| {
             let picture = picture.map(|&sample| sample << (bit_depth - 8));
-            let weights = weights(&picture, SIZE, bit_depth, Masking::PHOTO, Threads::new(1));
+            let weights = weights(&picture, SIZE, bit_depth, Masking::PHOTO, &Threads::new(1));
             let texture = fine_texture(&picture, &weights, SIZE, bit_depth);
             (weights, texture)
         });
@@ -240,7 +327,7 @@ mod tests {
     fn fine_texture_is_bright_and_sharp() {
         let texture = |sample: fn(usize, usize) -> u16| {
             let picture = picture(sample);
-            let weights = weights(&picture, SIZE, 8, Masking::PHOTO, Threads::new(1));
+            let weights = weights(&picture, SIZE, 8, Masking::PHOTO, &Threads::new(1));
             fine_texture(&picture, &weights, SIZE, 8)
         };
         assert_eq!(texture(|_, _| 100), 0.0);

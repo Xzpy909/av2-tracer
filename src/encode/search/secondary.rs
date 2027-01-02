@@ -1,6 +1,7 @@
 //! Secondary transforms mix the coefficients with the lowest frequencies once more, so that fewer
 //! of them are needed. There are many kernels to choose from.
 
+use crate::simd::{dispatch, Floats, Simd};
 use crate::transform::Kernel;
 use std::sync::OnceLock;
 
@@ -41,15 +42,24 @@ fn factors(kernel: &Kernel) -> &'static [f32] {
 }
 
 /// Adds up the products of two lists.
-#[inline(always)]
 fn product(a: &[f32], b: &[f32]) -> f32 {
-    let mut sums = [0.0; 4];
-    for (a, b) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-        for i in 0..4 {
-            sums[i] += a[i] * b[i];
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+dispatch! {
+    /// Multiplies each row of a matrix with a list, whose length is a multiple of 8.
+    fn multiply(rows: &[f32], values: &[f32], output: &mut [f32]) = multiply_with;
+}
+
+#[inline(always)]
+fn multiply_with<S: Simd>(simd: S, rows: &[f32], values: &[f32], output: &mut [f32]) {
+    for (output, row) in output.iter_mut().zip(rows.chunks_exact(values.len())) {
+        let mut sums = simd.floats(0.0);
+        for (factors, values) in row.chunks_exact(8).zip(values.chunks_exact(8)) {
+            sums = sums + simd.load_floats(factors) * simd.load_floats(values);
         }
+        *output = sums.sum();
     }
-    sums[0] + sums[1] + sums[2] + sums[3]
 }
 
 /// Computes the coefficients in the stream for those of the first transform. Gives the sum of
@@ -59,14 +69,9 @@ pub fn apply(kernel: &Kernel, input: &[f32], output: &mut [f32; MAX_COUNT]) -> f
     for (value, &place) in values.iter_mut().zip(&kernel.places[..kernel.length]) {
         *value = input[usize::from(place)];
     }
-    let values = &values[..kernel.length];
-    let rows = factors(kernel).chunks_exact(kernel.length);
-    let mut sum = 0.0;
-    for (output, row) in output.iter_mut().zip(rows).take(kernel.count) {
-        *output = product(row, values);
-        sum += *output * *output;
-    }
-    sum
+    let output = &mut output[..kernel.count];
+    multiply(factors(kernel), &values[..kernel.length], output);
+    output.iter().map(|value| value * value).sum()
 }
 
 /// Like `apply`, but with the best coefficients for the kernel as decoders have it.
@@ -83,10 +88,9 @@ pub fn apply_exactly(kernel: &Kernel, input: &[f32], output: &mut [f32; MAX_COUN
             *rest -= value * (1.0 / 128.0) * f32::from(factor);
         }
     }
-    let rows = factors(kernel).chunks_exact(kernel.length);
-    for (output, row) in output.iter_mut().zip(rows).take(kernel.count) {
-        *output += product(row, &rest[..kernel.length]);
-    }
+    let mut corrections = [0.0; MAX_COUNT];
+    multiply(factors(kernel), &rest[..kernel.length], &mut corrections[..kernel.count]);
+    output.iter_mut().zip(corrections).for_each(|(value, correction)| *value += correction);
 }
 
 #[cfg(test)]

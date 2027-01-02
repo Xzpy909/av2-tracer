@@ -1,8 +1,8 @@
 //! Rows of superblocks, which several threads search at the same time.
 //!
 //! A superblock needs what is on its left, above it, and above the next one. So a thread can start
-//! with a row while another one is still busy with the row before. Each row is a small frame of its
-//! own, and the lower end of the row above is copied into it.
+//! with a row while another one is still busy with the row before. Each row has its own part of the
+//! frame, and the lower end of the row above is copied into it.
 
 use super::copies::Finished;
 use super::effort::Effort;
@@ -12,16 +12,17 @@ use super::progress::ImageProgress;
 use super::quality::FrameQuality;
 use super::repeats::Repeats;
 use super::search::{MotionSources, Search, Sources};
+use super::threads::Threads;
 use crate::grid::Grid;
-use crate::header::FrameSize;
-use crate::threads::{lock, Shared, Threads};
-use crate::tile::{Border, Decoded, FrameContext, Place, Tile};
+use crate::threads::lock;
+use crate::tile::{Border, Decoded, FrameContext, Tile};
 use std::ops::Range;
 use std::sync::Mutex;
 
-/// A row starts with the probabilities after so many superblocks of the row above. The data has
-/// those at the end of that row, but nobody wants to wait for them. The choices get a bit worse.
-const LEAD: usize = 3;
+/// Each row stays so many superblocks behind the one above, and starts with the probabilities that
+/// are there then. The data has those at the end of that row, but nobody wants to wait for them. The
+/// choices get a bit worse.
+pub(super) const LEAD: usize = 3;
 
 /// A frame whose blocks are not chosen yet.
 pub(super) struct Rows<'a> {
@@ -39,156 +40,131 @@ pub(super) struct Rows<'a> {
     pub motion: Option<&'a MotionSources<'a>>,
 }
 
-/// A row of superblocks in a tile.
-struct Row<'a> {
-    /// The first row of the tile, in units of four luma samples.
-    tile_start: usize,
-    /// The rows from here to the end of the tile, in units of four luma samples.
-    rows: Range<usize>,
-    columns: Range<usize>,
-    /// The border of the row above, if that is in the same tile.
-    above: Option<&'a Shared<Border>>,
-    border: &'a Shared<Border>,
-}
-
-/// If a thread panics, others do not have to wait for its row.
-struct Guard<'a>(&'a Shared<Border>);
-
-impl Drop for Guard<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.fail();
-        }
-    }
+/// The state of a row of superblocks.
+enum Row<'a> {
+    /// The room for its part of the frame, which is empty.
+    Waiting(&'a mut Decoded),
+    /// The search, and the number of superblocks that are done.
+    InWork(Box<Tile<'a, Search<'a>>>, usize),
+    Done(Plan),
 }
 
 impl Rows<'_> {
     /// Finds out how to encode the blocks of all tiles. `decoded` has their samples before filters
     /// afterwards.
-    pub fn plan(&self, decoded: &mut Decoded, threads: Threads) -> Vec<Plan> {
-        let header = self.context.header;
-        let units = header.superblock_size / 4;
-        let areas: Vec<(Range<usize>, Range<usize>)> = tile_areas(header).collect();
-        let count = |rows: &Range<usize>| rows.len().div_ceil(units);
-        let has_motion = header.has_vectors();
-        let new_borders = |rows| {
-            (0..count(rows)).map(|_| Shared::new(Border::new(decoded, has_motion))).collect()
-        };
-        let borders: Vec<Vec<Shared<Border>>> =
-            areas.iter().map(|(rows, _)| new_borders(rows)).collect();
-        let mut rows = Vec::new();
-        for ((area, columns), borders) in areas.iter().zip(&borders) {
-            for (i, border) in borders.iter().enumerate() {
-                let above = i.checked_sub(1).map(|above| &borders[above]);
-                rows.push(Row {
-                    tile_start: area.start,
-                    rows: area.start + i * units..area.end,
-                    columns: columns.clone(),
-                    above,
-                    border,
-                });
-            }
-        }
+    pub fn plan(&self, decoded: &mut Decoded, threads: &Threads) -> Vec<Plan> {
+        let areas = tile_areas(self.context.header).collect();
         let decoded = Mutex::new(decoded);
-        let mut parts = threads.in_parallel(rows, |row| self.plan_row(&row, &decoded)).into_iter();
-        let mut plan_tile = |(rows, _): &(Range<usize>, _)| {
-            let mut plan = Plan::default();
-            parts.by_ref().take(count(rows)).for_each(|part| plan.append(&part));
-            plan
-        };
-        areas.iter().map(&mut plan_tile).collect()
+        threads.in_parallel(areas, |area| self.plan_tile(area, &decoded, threads))
     }
 
-    fn plan_row(&self, row: &Row, decoded: &Mutex<&mut Decoded>) -> Plan {
-        let _guard = Guard(row.border);
-        let FrameContext { sequence, header: whole, .. } = *self.context;
-        let units = whole.superblock_size / 4;
-        let count = row.columns.len().div_ceil(units);
-        // The place of the row in its own frame, which starts there in the whole one
-        let top = if row.above.is_some() { units } else { 0 };
-        let first = row.rows.start - top;
-        let frame = first..first + top + units;
-
-        let mut header = whole.clone();
-        header.size = part_of(&whole.size, &frame);
-        let cdfs = row.above.map(|above| above.wait_for(|above| above.cdfs.take()));
-        let context = FrameContext {
-            header: &header,
-            cdfs: cdfs.as_deref().unwrap_or(self.context.cdfs),
-            scales: self.context.scales.clone(),
-            place: Place { first_row: first, rows: whole.size.rows },
-            ..*self.context
-        };
-        let layout = sequence.info.layout;
-        let part_of_plane = |(i, plane): (usize, &Grid<u16>)| {
-            let shift = if i > 0 { layout.shifts().1 } else { 0 };
-            plane.part((4 * frame.start) >> shift..(4 * frame.end) >> shift)
-        };
-        let parts = [self.source, self.rough]
-            .map(|planes| planes.iter().enumerate().map(part_of_plane).collect::<Vec<_>>());
-        let details = self.details.iter().enumerate().map(|(i, details)| {
-            let shift = if i > 0 { layout.shifts().1 } else { 0 };
-            details.part((frame.start / 2) >> shift..(frame.end / 2) >> shift)
-        });
-        let details: Vec<Grid<f32>> = details.collect();
-        let weights = self.quality.weights.part(frame.start / 2..frame.end / 2);
-        let [source, rough] = &parts;
-        let segments = &self.quality.segments;
-        let mut search =
-            Search::new(source, rough, &details, &weights, segments, self.effort, self.progress);
-        search.sources = self.copies.as_ref().map(|(repeats, finished)| Sources {
-            finished,
-            repeats,
-            rows: row.tile_start..row.rows.end,
-        });
-        search.motion_sources = self.motion;
-        let mut output = Decoded::new(sequence, &header, context.references);
-        let rows = 0..row.rows.end.min(frame.end) - first;
-        let mut tile = Tile::new(&context, &mut output, rows, row.columns.clone(), search);
-
-        let superblock = |number: usize| {
-            let start = row.columns.start + number * units;
-            start..start + units
-        };
-        tile.start_row(top);
-        for number in 0..count {
-            if let Some(above) = row.above {
-                // The others have been copied before.
-                let new = if number == 0 { 0 } else { number + 1 }..(number + 2).min(count);
-                above.wait_for(|above| {
-                    (above.finished >= new.end).then(|| {
-                        new.clone().for_each(|i| tile.load_border(top, superblock(i), above));
-                    })
-                });
-            }
-            tile.decode_superblock(top, superblock(number).start, true).expect(NO_ERRORS);
-            if let Some((_, finished)) = &self.copies {
-                let start = superblock(number).start;
-                let columns = 4 * start..4 * (start + units);
-                let has_color = !sequence.partition.separate_chroma && layout.shifts() == (0, 0);
-                let planes = &tile.output.planes[..if has_color { layout.planes() } else { 1 }];
-                let lines = planes.iter().flat_map(|plane| {
-                    (4 * top..4 * (top + units)).flat_map(|y| plane.row(y, columns.clone()))
-                });
-                finished.add((row.rows.start / units, start / units), lines.copied().collect());
-            }
-            row.border.change(|border| {
-                tile.save_border(top + units, superblock(number), border);
-                border.finished = number + 1;
-                if border.finished == LEAD.min(count) {
-                    border.cdfs = Some(tile.cdfs.clone());
+    fn plan_tile(
+        &self,
+        (rows, columns): (Range<usize>, Range<usize>),
+        decoded: &Mutex<&mut Decoded>,
+        threads: &Threads,
+    ) -> Plan {
+        let FrameContext { sequence, header, .. } = *self.context;
+        let units = header.superblock_size / 4;
+        let starts: Vec<usize> = rows.clone().step_by(units).collect();
+        let new_border = |_| Mutex::new(Border::new(&lock(decoded), header.has_vectors()));
+        let borders: Vec<Mutex<Border>> = starts.iter().map(new_border).collect();
+        // Rows use the memory of others that are done.
+        let unused: Mutex<Vec<Decoded>> = Mutex::default();
+        let mut outputs: Vec<Decoded> = starts.iter().map(|_| Decoded::empty()).collect();
+        let waiting = outputs.iter_mut().map(Row::Waiting).collect();
+        let count = columns.len().div_ceil(units);
+        let found = threads.in_rows(waiting, count, LEAD, |number, row: &mut Row| {
+            let start = starts[number];
+            let above = number.checked_sub(1).map(|above| &borders[above]);
+            let (mut tile, done) = match std::mem::replace(row, Row::Done(Plan::default())) {
+                Row::Waiting(output) => {
+                    // The units above are only for what comes from the border.
+                    let first = if above.is_some() { start - units } else { start };
+                    let own = first..start + units;
+                    let memory = lock(&unused).pop().unwrap_or_else(Decoded::empty);
+                    *output = Decoded::for_rows(sequence, header, &own, memory);
+                    let own = first..own.end.min(rows.end);
+                    let search = self.new_search(rows.start..rows.end);
+                    let tile = Tile::new(self.context, output, own, columns.clone(), search);
+                    let mut tile = Box::new(tile);
+                    if let Some(cdfs) = above.and_then(|above| lock(above).cdfs.take()) {
+                        tile.cdfs = cdfs;
+                    }
+                    tile.start_row(start);
+                    (tile, 0)
                 }
-            });
+                Row::InWork(tile, done) => (tile, done),
+                Row::Done(_) => unreachable!("there are no superblocks left"),
+            };
+            self.plan_superblock(&mut tile, (start, done), above, &borders[number]);
+            *row = if done + 1 < count {
+                Row::InWork(tile, done + 1)
+            } else {
+                let columns = columns.start..columns.start + count * units;
+                let layout = sequence.info.layout;
+                lock(decoded).copy_part(tile.output, start..start + units, columns, layout);
+                lock(&unused).push(std::mem::replace(tile.output, Decoded::empty()));
+                Row::Done(tile.symbols.plan)
+            };
+        });
+        let mut plan = Plan::default();
+        for row in found {
+            if let Row::Done(part) = row {
+                plan.append(&part);
+            }
         }
-        let plan = tile.symbols.plan;
-        let columns = row.columns.start..superblock(count).start;
-        lock(decoded).copy_part(first + top, &output, top..top + units, columns, layout);
         plan
     }
-}
 
-/// The size of some rows of a frame, which are in units of four samples.
-fn part_of(size: &FrameSize, rows: &Range<usize>) -> FrameSize {
-    let height = size.height.min(4 * rows.end) - 4 * rows.start;
-    FrameSize { height, rows: size.rows.min(rows.end) - rows.start, ..*size }
+    /// The search for a row in a tile with these rows.
+    fn new_search(&self, rows: Range<usize>) -> Search<'_> {
+        let FrameQuality { weights, segments } = self.quality;
+        let (effort, progress) = (self.effort, self.progress);
+        let mut search =
+            Search::new(self.source, self.rough, self.details, weights, segments, effort, progress);
+        let copies = self.copies.as_ref();
+        search.sources = copies.map(|(repeats, finished)| Sources { finished, repeats, rows });
+        search.motion_sources = self.motion;
+        search
+    }
+
+    /// Finds out how to encode the blocks of a superblock. Its place is the row in the frame, and the
+    /// number in that row. `border` is the lower end of the row, and `above` that of the one before.
+    fn plan_superblock(
+        &self,
+        tile: &mut Tile<Search>,
+        (row, number): (usize, usize),
+        above: Option<&Mutex<Border>>,
+        border: &Mutex<Border>,
+    ) {
+        let FrameContext { sequence, header, .. } = *self.context;
+        let units = header.superblock_size / 4;
+        let start = tile.columns.start;
+        let count = tile.columns.len().div_ceil(units);
+        let superblock = |number: usize| start + number * units..start + (number + 1) * units;
+        if let Some(above) = above {
+            // The others have been copied before.
+            let above = lock(above);
+            let new = if number == 0 { 0 } else { number + 1 }..(number + 2).min(count);
+            new.for_each(|i| tile.load_border(row, superblock(i), &above));
+        }
+        let columns = superblock(number);
+        tile.decode_superblock(row, columns.start, true).expect(NO_ERRORS);
+        if let Some((_, finished)) = &self.copies {
+            let layout = sequence.info.layout;
+            let has_color = !sequence.partition.separate_chroma && layout.shifts() == (0, 0);
+            let planes = &tile.output.planes[..if has_color { layout.planes() } else { 1 }];
+            let samples = 4 * columns.start..4 * columns.end;
+            let lines = planes.iter().flat_map(|plane| {
+                (4 * row..4 * (row + units)).flat_map(|y| plane.row(y, samples.clone()))
+            });
+            finished.add((row / units, columns.start / units), lines.copied().collect());
+        }
+        let mut border = lock(border);
+        tile.save_border(row + units, columns, &mut border);
+        if number + 1 == LEAD.min(count) {
+            border.cdfs = Some(tile.cdfs.clone());
+        }
+    }
 }

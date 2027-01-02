@@ -13,6 +13,9 @@ const STRENGTHS: [(i32, i32); 8] = [(0, 0), (0, 1), (0, 2), (0, 4), (1, 1), (2, 
 /// The most strengths that a frame can have.
 const MAX_CHOICES: usize = 8;
 
+/// About how many bits each part of the frame needs for its choice, by the number of choices.
+const CHOICE_BITS: [f32; MAX_CHOICES] = [0.0, 1.0, 1.5, 1.9, 2.2, 2.5, 2.7, 2.9];
+
 /// The size of the squares with their own strength.
 const UNIT: usize = 64;
 
@@ -23,7 +26,8 @@ type Costs = [[f32; STRENGTHS.len()]; 2];
 type Pair = (usize, usize);
 
 impl FilterSearch<'_> {
-    /// Finds the strengths that bring the frame closest to the source, and filters it.
+    /// Finds the strengths that bring the frame closest to the source, and filters it. This does
+    /// nothing if it would not help.
     pub(super) fn choose_cdef(
         &self,
         header: &mut FrameHeader,
@@ -57,6 +61,14 @@ impl FilterSearch<'_> {
         let context = Context::new(self.sequence, header, decoded);
         let mut bands: Vec<_> = planes.iter_mut().map(Grid::band).collect();
         cdef::filter(&context, &source, &mut bands, &(0..4 * header.size.rows));
+        // The costs come from just some of the blocks, and the lowest ones tend to be too low.
+        let bits =
+            if pairs.len() > 1 { CHOICE_BITS[pairs.len() - 1] * costs.len() as f32 } else { 0.0 };
+        if self.gain(header, planes, &source) < bits {
+            planes.iter_mut().zip(source).for_each(|(plane, source)| *plane = source);
+            header.filters.cdef = None;
+            decoded.filters.cdef = Grid::default();
+        }
     }
 
     /// Finds out how much each strength costs in a part of the frame.
@@ -82,7 +94,6 @@ impl FilterSearch<'_> {
             };
             for x in columns.clone().step_by(8).filter(is_used) {
                 let texture = Texture::new(&planes[0], x, y, depth_shift);
-                let factor = self.effort.cdef_blocks as f32 * self.visibility_at(0, (x, y));
                 for (plane, samples) in planes.iter().enumerate() {
                     if !can_filter(context, plane, (x, y)) {
                         continue;
@@ -97,6 +108,8 @@ impl FilterSearch<'_> {
                         source.iter_mut().zip(samples).for_each(|(a, &b)| *a = b as i16);
                     }
                     let count = width * block.y.len();
+                    let weight = self.weights[plane] * self.visibility_at(plane, (x, y));
+                    let weight = self.effort.cdef_blocks as f32 * weight;
                     let costs = &mut costs[plane.min(1)];
                     for (cost, &strength) in costs.iter_mut().zip(&STRENGTHS) {
                         let settings = if plane == 0 {
@@ -106,7 +119,7 @@ impl FilterSearch<'_> {
                         };
                         let output = surroundings.filter(&settings);
                         let error = square_error(&output[..count], &source[..count]);
-                        *cost += factor * error as f32 * self.weights[plane];
+                        *cost += weight * error as f32;
                     }
                 }
             }
@@ -136,8 +149,6 @@ fn choose_pairs(costs: &[Costs], has_chroma: bool) -> Vec<Pair> {
         pairs.extend(totals.min_by(|a, b| a.1.total_cmp(&b.1)).map(|best| best.0));
     };
     let total = |pairs: &[Pair]| {
-        // About how many bits each part of the frame needs for its choice.
-        const CHOICE_BITS: [f32; MAX_CHOICES] = [0.0, 1.0, 1.5, 1.9, 2.2, 2.5, 2.7, 2.9];
         let bits: f32 = pairs.iter().map(|&pair| bits_of(pair, has_chroma)).sum();
         let parts = costs.iter().map(|costs| best_pair(costs, pairs).1).sum::<f32>();
         parts + bits + CHOICE_BITS[pairs.len() - 1] * costs.len() as f32

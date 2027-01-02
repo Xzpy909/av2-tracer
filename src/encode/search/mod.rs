@@ -23,19 +23,24 @@ mod previews;
 mod ranking;
 mod samples;
 mod secondary;
+mod still;
+mod survey;
 mod transforms;
+mod trellis;
 
 use super::effort::Effort;
 use super::plan::{Modes, Plan, PlanReader};
 use super::progress::ImageProgress;
-use super::quality::{bit_price, Segments};
+use super::quality::{bit_price, Segments, Weights};
 use super::symbol::{bits_of, BitCounter};
 use super::transform::{shrink, Buffers};
 use super::visibility::WEIGHT_SIZE;
 use crate::block::{BlockSize, Partition, TxClass, TxSize, TxType};
 use crate::grid::Grid;
 use crate::symbol::Symbols;
-use crate::tile::{segment_difference, Area, Block, Coder, Part, SavedEdges, Tile, Tree};
+use crate::tile::{
+    segment_difference, Area, Block, Coder, KnownChoices, Part, SavedEdges, Tile, Tree,
+};
 use comparison::{Comparison, Slot};
 pub(super) use copies::Sources;
 use costs::{CoefficientCosts, ModeCosts, TOO_MUCH};
@@ -89,7 +94,7 @@ pub(super) struct Search<'a> {
     /// About how many bits the details in each square of 8x8 samples take, by plane.
     details: &'a [Grid<f32>],
     /// How much errors count in each square of 8x8 luma samples.
-    weights: &'a Grid<f32>,
+    weights: &'a Weights,
     segments: &'a Segments,
     /// The number of the segment of the current block.
     segment: u8,
@@ -105,6 +110,7 @@ pub(super) struct Search<'a> {
     /// If blocks can be predicted from other frames.
     pub motion_sources: Option<&'a MotionSources<'a>>,
     motion: Option<Box<MotionDraft>>,
+    known_choices: KnownChoices,
     progress: &'a ImageProgress,
     counter: BitCounter,
     stage: Stage,
@@ -134,7 +140,7 @@ impl<'a> Search<'a> {
         source: &'a [Grid<u16>],
         rough: &'a [Grid<u16>],
         details: &'a [Grid<f32>],
-        weights: &'a Grid<f32>,
+        weights: &'a Weights,
         segments: &'a Segments,
         effort: &Effort,
         progress: &'a ImageProgress,
@@ -154,6 +160,7 @@ impl<'a> Search<'a> {
             sources: None,
             motion_sources: None,
             motion: None,
+            known_choices: KnownChoices::default(),
             progress,
             counter: BitCounter::default(),
             stage: Stage::Following,
@@ -183,21 +190,39 @@ impl<'a> Search<'a> {
         sums.sum::<f32>() / count as f32
     }
 
+    /// The average weight of the part of a block that is inside of the frame. Only there, weights
+    /// are more than 0.
+    fn average_weight(grid: &Grid<f32>, place: (usize, usize), size: BlockSize) -> f32 {
+        const UNITS: usize = WEIGHT_SIZE / 4;
+        let rows = place.0 / UNITS..(place.0 + size.rows()).div_ceil(UNITS);
+        let columns = place.1 / UNITS..(place.1 + size.columns()).div_ceil(UNITS);
+        let weights = rows.flat_map(|row| grid.row(row, columns.clone()));
+        let (mut sum, mut count) = (0.0, 0);
+        for &weight in weights.filter(|&&weight| weight > 0.0) {
+            (sum, count) = (sum + weight, count + 1);
+        }
+        sum / count.max(1) as f32
+    }
+
     /// Prepares for a block without knowing the segments of the blocks around it.
     fn start_draft(&mut self, place: (usize, usize), size: BlockSize) {
-        let weight = Self::average(self.weights, place, size);
+        let weight = Self::average_weight(&self.weights.luma, place, size);
         self.start_block(place, size, self.segments.find(weight) as u8);
     }
 
     /// Prepares for a block in a certain segment: finds out how much its errors count.
     fn start_block(&mut self, place: (usize, usize), size: BlockSize, segment: u8) {
-        let weight = Self::average(self.weights, place, size);
+        let weight = Self::average_weight(&self.weights.luma, place, size);
         self.segment = segment;
         let steps = self.segments.steps[usize::from(self.segment)];
         let price = bit_price(self.motion_sources.is_some());
-        let root = weight.sqrt();
         for (plane, scale) in self.scales.iter_mut().enumerate() {
             let (step, usual) = (steps[plane], self.segments.usual_steps[plane]);
+            let weight = match &self.weights.color {
+                Some(color) if plane > 0 => Self::average_weight(&color[plane - 1], place, size),
+                _ => weight,
+            };
+            let root = weight.sqrt();
             let usual_weight = 1.0 / (price * usual * usual);
             let weight = weight * usual_weight;
             *scale = PlaneScale {
@@ -232,11 +257,16 @@ impl<'a> Search<'a> {
         factor * (whole - coded).max(0.0) * self.scales[plane].weight
     }
 
-    /// Makes sure that the coefficients that come next take as many bits as they should.
-    fn expect_bits(&mut self, costs: Costs) {
-        // Large numbers are not exact.
-        let tolerance = 0.1 + 1e-6 * costs.errors;
+    /// Makes sure that the coefficients that come next take as many bits as they should. `rounded`
+    /// is the number of coefficients if their costs are whole numbers of units.
+    fn expect_bits(&mut self, costs: Costs, rounded: Option<usize>) {
         let bits = costs.all - costs.errors;
+        // Large numbers are not exact.
+        let mut tolerance = 0.1 + 1e-6 * costs.errors;
+        if let Some(count) = rounded {
+            // The costs of large levels are only close then.
+            tolerance += count as f32 / costs::UNITS + 1.0 + 0.06 * bits;
+        }
         self.expected = Some(ExpectedBits { start: self.counter.peek(), bits, tolerance });
     }
 
@@ -275,6 +305,10 @@ impl Symbols for Search<'_> {
 
 impl Coder for Search<'_> {
     const IS_ENCODER: bool = true;
+
+    fn known_choices(&self) -> Option<&KnownChoices> {
+        Some(&self.known_choices)
+    }
 
     fn predict(tile: &mut Tile<Self>, block: &Block) -> bool {
         let is_copy = block.motion.is_copy();
@@ -342,28 +376,30 @@ impl Coder for Search<'_> {
 
 /// Decides about all blocks of a superblock, for luma, chroma or both.
 fn search_tree(tile: &mut Tile<Search>, root: &Part, tree: Tree) {
-    let modes = &tile.cdfs.modes;
-    let costs =
-        (CoefficientCosts::new(&tile.cdfs.coeffs), ModeCosts::new(modes), PaletteCosts::new(modes));
     let motion_count = tile.output.motions.len();
     let search = &mut tile.symbols;
     if tree != Tree::Chroma {
         search.progress.add_superblock();
     }
-    search.costs = Some(Box::new(costs));
     search.stage = Stage::Trying;
     search.counter.adapts = false;
     let area = Area::new((root.row, root.column), root.size, tree);
     let mut before = SavedEdges::default();
     tile.save_edges(&area, &mut before);
-    match tree {
-        Tree::Chroma => chroma::draft_chroma(tile, root),
-        _ => draft::draft_luma(tile, root, tree),
+    if tree != Tree::Shared || !still::take_whole(tile, root) {
+        let modes = &tile.cdfs.modes;
+        let costs = CoefficientCosts::new(&tile.cdfs.coeffs);
+        let costs = (costs, ModeCosts::new(modes), PaletteCosts::new(modes));
+        tile.symbols.costs = Some(Box::new(costs));
+        match tree {
+            Tree::Chroma => chroma::draft_chroma(tile, root),
+            _ => draft::draft_luma(tile, root, tree),
+        }
+        let Effort { slack, chroma_slack, .. } = tile.symbols.effort;
+        let slack = if tree == Tree::Chroma { chroma_slack } else { slack };
+        let cost = search_part(tile, root, tree, slack, TOO_MUCH);
+        debug_assert!(cost < TOO_MUCH);
     }
-    let Effort { slack, chroma_slack, .. } = tile.symbols.effort;
-    let slack = if tree == Tree::Chroma { chroma_slack } else { slack };
-    let cost = search_part(tile, root, tree, slack, TOO_MUCH);
-    debug_assert!(cost < TOO_MUCH);
     tile.restore_edges(&area, &before);
     tile.output.motions.truncate(motion_count);
     let search = &mut tile.symbols;
@@ -459,7 +495,7 @@ fn try_partition(
 fn choose_segment(tile: &Tile<Search>, block: &Block) -> u8 {
     let search = &tile.symbols;
     let place = (block.row, block.column);
-    let weight = Search::average(search.weights, place, block.size);
+    let weight = Search::average_weight(&search.weights.luma, place, block.size);
     let best = search.segments.find(weight) as u8;
     let (expected, context) = tile.predict_segment(block);
     if best == expected {

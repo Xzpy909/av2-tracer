@@ -28,16 +28,6 @@ pub(crate) struct FrameContext<'a> {
     pub motion_field: &'a MotionField,
     /// The segments of an earlier frame, if they are known.
     pub known_segments: Option<&'a Grid<u8>>,
-    pub place: Place,
-}
-
-/// Where the rows of `Decoded` are in the whole frame, in units of four luma samples. Decoders have
-/// all of them.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Place {
-    pub first_row: usize,
-    /// The number of rows of the whole frame.
-    pub rows: usize,
 }
 
 impl<'a> FrameContext<'a> {
@@ -64,7 +54,6 @@ impl<'a> FrameContext<'a> {
             scales: references.iter().map(scale).collect(),
             motion_field,
             known_segments: known_segments(header, references, blocks),
-            place: Place { first_row: 0, rows: header.size.rows },
         }
     }
 }

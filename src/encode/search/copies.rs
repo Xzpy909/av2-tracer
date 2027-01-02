@@ -83,13 +83,12 @@ fn is_allowed(
 /// The same for a block of a tile.
 fn can_copy_from(
     tile: &Tile<Search>,
-    (row, column): (usize, usize),
+    place: (usize, usize),
     size: BlockSize,
     offset: Offset,
     is_decoded: impl Fn((usize, usize)) -> bool,
 ) -> bool {
     let Some(sources) = &tile.symbols.sources else { return false };
-    let place = (row + tile.place.first_row, column);
     is_allowed((&sources.rows, &tile.columns), place, size, offset, is_decoded)
 }
 
@@ -153,12 +152,11 @@ pub fn load(
     offset: Offset,
     line: &mut [u16],
 ) {
-    let above = 4 * tile.place.first_row;
-    let source_y = (above + y).wrapping_add_signed(offset.0 as isize);
+    let source_y = y.wrapping_add_signed(offset.0 as isize);
     let source_x = x.wrapping_add_signed(offset.1 as isize);
     let columns = source_x..source_x + line.len();
-    if source_y / SUPERBLOCK == (above + y) / SUPERBLOCK {
-        line.copy_from_slice(tile.output.planes[plane].row(source_y - above, columns));
+    if source_y / SUPERBLOCK == y / SUPERBLOCK {
+        line.copy_from_slice(tile.output.planes[plane].row(source_y, columns));
     } else if let Some(sources) = &tile.symbols.sources {
         sources.finished.read(plane, source_y, columns, line);
     }

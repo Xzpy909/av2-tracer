@@ -2,6 +2,7 @@
 
 use super::bits::BitWriter;
 use super::effort::Effort;
+use super::quality::usual_segments;
 use crate::block::Precision;
 use crate::error::EncodeError;
 use crate::header::{
@@ -9,8 +10,8 @@ use crate::header::{
     CandidateOrder, Cdef, Choice, ChromaLayout, ChromaPosition, ColorInfo, Cropping, FilterSources,
     FilterTools, Filters, FrameFields, FrameHeader, FrameKind, GuidedFilter, InterHeader,
     IntraTools, Layers, MotionTools, PartitionTools, Quantization, Restoration, RestorationKind,
-    SampleOffsets, Segmentation, SequenceHeader, Slot, Slots, StreamInfo, TileInfo, TileLimits,
-    TransformTools, WienerFilter, FRAME_FILTER_COUNTS, MAX_REFERENCES, WIENER_RANGES,
+    SampleOffsets, Segment, Segmentation, SequenceHeader, Slot, Slots, StreamInfo, TileInfo,
+    TileLimits, TransformTools, WienerFilter, FRAME_FILTER_COUNTS, WIENER_RANGES,
 };
 
 /// The width and height of superblocks.
@@ -94,8 +95,8 @@ pub(super) fn sequence_header(
             max_aspect_ratio: effort.max_ratio,
         },
         max_segments: 8,
-        segments: None,
-        segments_can_change: false,
+        segments: (!single_picture).then(usual_segments),
+        segments_can_change: !single_picture,
         intra: IntraTools {
             matrix: false,
             edge_filter: true,
@@ -109,14 +110,16 @@ pub(super) fn sequence_header(
             vector_bits: 1,
             block_vector_bits: 1,
             vector_bank: true,
+            explicit_references: true,
             ..Default::default()
         }
         .without_vectors(single_picture),
         screen_content: Choice::PerFrame,
         integer_motion: Choice::PerFrame,
         transform: TransformTools {
-            skip_coding: false,
-            intra_identity: false,
+            // Single pictures only have these if they need them.
+            skip_coding: !single_picture,
+            intra_identity: !single_picture,
             intra_secondary: effort.secondary_sets > 0,
             inter_secondary: false,
             chroma_dct_only: false,
@@ -157,7 +160,10 @@ pub(super) fn sequence_header(
 impl MotionTools {
     /// Leaves out what single pictures do not have.
     fn without_vectors(self, single_picture: bool) -> Self {
-        MotionTools { vector_bits: if single_picture { 0 } else { self.vector_bits }, ..self }
+        match single_picture {
+            true => MotionTools { vector_bits: 0, explicit_references: false, ..self },
+            false => self,
+        }
     }
 }
 
@@ -225,7 +231,11 @@ pub(super) fn write_sequence(sequence: &SequenceHeader) -> Vec<u8> {
         w.flag(partition.max_aspect_ratio == 4);
     }
     w.flag(sequence.max_segments == 16);
-    w.flag(false); // Segments
+    w.flag(sequence.segments.is_some());
+    if let Some(segments) = &sequence.segments {
+        w.flag(sequence.segments_can_change);
+        write_segments(w, &segments[..sequence.max_segments]);
+    }
     let intra = &sequence.intra;
     w.flag(intra.matrix);
     w.flag(intra.edge_filter);
@@ -287,7 +297,7 @@ fn write_motion(w: &mut BitWriter, sequence: &SequenceHeader) {
     w.bits(sequence.fields.order_hint_bits - 1, 4);
     w.flag(motion.vector_bank);
     write_order(w);
-    w.flag(false); // Explicit references
+    w.flag(motion.explicit_references);
     w.flag(false); // Another number of references than eight
     w.bits(sequence.fields.long_term_id_bits, 3);
     w.below(motion.vector_bits as u32 - 1, MAX_VECTORS - 1);
@@ -420,6 +430,12 @@ pub(super) fn key_frame_header(
     })
 }
 
+/// Whether frames of this size can be encoded.
+pub(super) fn check_size(sequence: &SequenceHeader) -> Result<(), EncodeError> {
+    let size = (sequence.info.max_width as usize, sequence.info.max_height as usize);
+    fewest_tiles(size, sequence, sequence.tile_limits()).map(|_| ())
+}
+
 fn fewest_tiles(
     size: (usize, usize),
     sequence: &SequenceHeader,
@@ -429,19 +445,19 @@ fn fewest_tiles(
         .map_err(|_| EncodeError::Unsupported("frames of this size"))
 }
 
-/// Prepares the header of a frame that is predicted from those in the slots. It is shown at once,
-/// and does not go to any slot.
+/// Prepares the header of a frame that is predicted from others. `references` are their slots, with
+/// the best ones first. Only these have to be there. The frame is shown at once, and does not go to
+/// any slot.
 pub(super) fn inter_frame_header(
     sequence: &SequenceHeader,
     order: i32,
     size: (usize, usize),
     quantization: Quantization,
+    references: &[usize],
     slots: &Slots,
 ) -> Result<FrameHeader, EncodeError> {
     let wrong = |_| EncodeError::Unsupported("frames that are predicted from these ones");
-    let limit = MAX_REFERENCES.min(sequence.fields.references as usize);
-    let indices = slots.choose(order, limit, Some(size));
-    let mut inter = InterHeader::new(&indices, order, slots).map_err(wrong)?;
+    let mut inter = InterHeader::new(references, order, slots).map_err(wrong)?;
     inter.vector_bits = sequence.motion.vector_bits;
     inter.precision = Precision::QUARTER;
     inter.pairs = inter.references.len() > 1;
@@ -482,11 +498,12 @@ pub(super) fn write_frame(
         }
         w.flag(header.is_shown_now);
         w.flag(false); // Another size
-        w.bits(header.order as u32 & ((1 << fields.order_hint_bits) - 1), fields.order_hint_bits);
+        w.bits(order_hint(sequence, header.order), fields.order_hint_bits);
         if !header.is_intra() {
             w.flag(false); // A choice of the frame that the probabilities come from
             w.flag(false); // Other probabilities than those of earlier frames
             write_refreshes(w, fields, header.refreshes);
+            write_references(w, sequence, header);
         }
     }
     write_with_blocks(w, sequence, header, references)?;
@@ -514,13 +531,37 @@ fn write_refreshes(w: &mut BitWriter, fields: &FrameFields, refreshes: u32) {
     }
 }
 
-/// The payload of a unit that shows an earlier frame. Its place in the order stays the same.
-pub(super) fn write_existing_frame(sequence: &SequenceHeader, slot: usize) -> Vec<u8> {
+/// Writes the slots of the frames that this one is predicted from. Without this list, decoders choose
+/// them, and that depends on all frames in the slots.
+fn write_references(w: &mut BitWriter, sequence: &SequenceHeader, header: &FrameHeader) {
+    const COUNT_BITS: u32 = 3;
+    debug_assert!(sequence.motion.explicit_references);
+    let references = header.inter.iter().flat_map(|inter| &inter.references);
+    w.flag(true);
+    w.bits(references.clone().count() as u32, COUNT_BITS);
+    references.for_each(|other| w.bits(other.slot as u32, sequence.fields.slot_bits()));
+}
+
+/// The lowest bits of the place of a frame in the order.
+fn order_hint(sequence: &SequenceHeader, order: i32) -> u32 {
+    order as u32 & ((1 << sequence.fields.order_hint_bits) - 1)
+}
+
+/// The payload of a unit that shows an earlier frame. It can have a new place in the order of frames,
+/// to show it once more in place of another one.
+pub(super) fn write_existing_frame(
+    sequence: &SequenceHeader,
+    slot: usize,
+    order: Option<i32>,
+) -> Vec<u8> {
     let w = &mut BitWriter::default();
     w.variable_length(0); // A header for several frames
     w.variable_length(sequence.id);
     w.bits(slot as u32, sequence.fields.slot_bits());
-    w.flag(true); // The order of the frame
+    w.flag(order.is_none());
+    if let Some(order) = order {
+        w.bits(order_hint(sequence, order), sequence.fields.order_hint_bits);
+    }
     std::mem::take(w).finish_with_one()
 }
 
@@ -570,12 +611,16 @@ fn write_with_blocks(
         if header.segmentation.enabled {
             w.bits(0, 2);
         }
-        let [y, u, _] = quantization.large_matrix_levels;
+        let [y, u, v] = quantization.large_matrix_levels;
         w.bits(y.into(), 4);
         if sequence.info.layout.planes() > 1 {
-            w.flag(u == y);
-            if u != y {
+            let is_same = [u, v] == [y; 2];
+            w.flag(is_same);
+            if !is_same {
                 w.bits(u.into(), 4);
+            }
+            if !is_same && sequence.transform.separate_uv_delta {
+                w.bits(v.into(), 4);
             }
         }
     }
@@ -627,15 +672,20 @@ fn write_quantization(w: &mut BitWriter, sequence: &SequenceHeader, settings: &Q
     let tools = &sequence.transform;
     let bits = if sequence.info.bit_depth == 8 { 8 } else { 9 };
     w.bits(settings.base_index as u32, bits);
-    let mut write_change = |change: i32| {
-        w.flag(change != 0);
-        if change != 0 {
-            w.signed(change, 7);
-        }
-    };
-    debug_assert!(tools.equal_ac_dc && !tools.separate_uv_delta);
+    debug_assert!(tools.equal_ac_dc);
     if sequence.info.layout.planes() > 1 && tools.frame_uv_ac {
-        write_change(settings.ac_change[1] - tools.base_uv_ac);
+        let [_, u, v] = settings.ac_change;
+        debug_assert!(u == v || tools.separate_uv_delta);
+        if tools.separate_uv_delta {
+            w.flag(u != v);
+        }
+        for change in [u, v].into_iter().take(if u == v { 1 } else { 2 }) {
+            let change = change - tools.base_uv_ac;
+            w.flag(change != 0);
+            if change != 0 {
+                w.signed(change, 7);
+            }
+        }
     }
 }
 
@@ -650,19 +700,29 @@ fn write_segmentation(
     if !segmentation.enabled {
         return;
     }
-    for segment in &segmentation.segments[..sequence.max_segments] {
-        w.flag(segment.quantizer_change.is_some());
-        if let Some(change) = segment.quantizer_change {
-            w.signed(change, 10);
-        }
-        w.flag(segment.skip);
-        w.flag(segment.global_motion);
+    let is_known = sequence.segments == Some(segmentation.segments);
+    if sequence.segments_can_change {
+        w.flag(is_known);
+    }
+    if !is_known {
+        write_segments(w, &segmentation.segments[..sequence.max_segments]);
     }
     if has_map {
         w.flag(segmentation.updates);
         if segmentation.updates {
             w.flag(segmentation.temporal);
         }
+    }
+}
+
+fn write_segments(w: &mut BitWriter, segments: &[Segment]) {
+    for segment in segments {
+        w.flag(segment.quantizer_change.is_some());
+        if let Some(change) = segment.quantizer_change {
+            w.signed(change, 10);
+        }
+        w.flag(segment.skip);
+        w.flag(segment.global_motion);
     }
 }
 
@@ -1000,6 +1060,8 @@ mod tests {
                     let mut sequence =
                         sequence_header(size, bit_depth, layout, key_distance, &effort);
                     let single = sequence.single_picture;
+                    let is_different = layout != Monochrome && i % 2 == 0;
+                    sequence.transform.separate_uv_delta = is_different;
                     let parsed = SequenceHeader::parse(&write_sequence(&sequence)).unwrap();
                     assert_eq!(parsed, sequence);
                     if single {
@@ -1010,14 +1072,15 @@ mod tests {
                     let change = if has_chroma { [0, -3, 5, 40, -64, 0, 1][i] } else { 0 };
                     let [y, color] = [[1, 1], [15, 6], [14, 0]][i % 3];
                     let color = if has_chroma { color } else { y };
-                    let levels = [y, color, color];
+                    let more = i32::from(is_different && i > 0);
+                    let levels = [y, color, color + more as u8];
                     let has_matrices = [true, true, false, false, true, true, false][i];
                     let mut matrix_levels = [[MATRIX_NONE; 3]; 16];
                     matrix_levels[..sequence.max_segments].fill(levels);
                     let quantization = Quantization {
                         base_index: [1, 40, 255, 0, 100, 7, 77][i].min(max_index(bit_depth)),
-                        dc_change: [0, change, change],
-                        ac_change: [0, change, change],
+                        dc_change: [0, change, change + 2 * more],
+                        ac_change: [0, change, change + 2 * more],
                         block_change_shift: [None, Some(2), None, None, Some(0), None, None][i],
                         matrix_levels: has_matrices.then_some(matrix_levels),
                         large_matrix_levels: if has_matrices { levels } else { [0; 3] },
@@ -1044,6 +1107,10 @@ mod tests {
                             segmentation.segments.iter_mut().enumerate().take(i + 1)
                         {
                             segment.quantizer_change = Some(20 * number as i32 - 6);
+                        }
+                        if i == 1 {
+                            segmentation.segments = usual_segments();
+                            segmentation.last_active = 7;
                         }
                     }
                     let header =

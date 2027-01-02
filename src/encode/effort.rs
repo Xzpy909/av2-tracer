@@ -39,6 +39,15 @@ pub(super) struct Effort {
     /// How much lower than expected the estimates for blocks are.
     pub margin: f32,
 
+    /// If a superblock can be taken from other frames with known vectors, and no coefficient would be
+    /// worth more bits than this, the encoder does not look for anything else.
+    pub enough: f32,
+
+    /// For blocks with motion: how much more than the best way a way to split a superblock may seem
+    /// to cost, so that the draft looks at its blocks closely. First this is a guess from the
+    /// differences between samples with new vectors, and then with all ways to predict the blocks.
+    /// The numbers are a part of the cost of the block, and some bits.
+    pub margins: [(f32, f32); 2],
     /// How much more than the best way a way to split a superblock may seem to cost, so that it is
     /// tried too.
     pub slack: f32,
@@ -65,7 +74,8 @@ pub(super) struct Effort {
     pub tried_motions: usize,
     /// Whether other filters for places between samples are tried.
     pub motion_filters: bool,
-    /// The highest number of the ways to split the transform of such a block that are tried.
+    /// The highest number of the ways to split the transform of such a block. The best ones of them
+    /// are tried.
     pub motion_transforms: usize,
 
     /// How many types of transforms each mode tries.
@@ -113,6 +123,16 @@ impl Effort {
             draft_types: if speed < 5 { 1 } else { 0 },
             margin: if speed < 2 { 0.13 } else { 0.09 },
 
+            enough: [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 12.0, 12.0, 16.0][speed],
+
+            margins: match speed {
+                0 => [(1.5, 30.0); 2],
+                1 => [(0.8, 12.0); 2],
+                2 | 3 => [(0.5, 6.0), (0.5, 8.0)],
+                4 => [(0.4, 5.0), (0.4, 8.0)],
+                5 | 6 => [(0.3, 4.0), (0.4, 8.0)],
+                _ => [(0.2, 3.0), (0.3, 5.0)],
+            },
             slack: if speed == 0 { 2.0 } else { 0.0 },
             doubt: [0.15, 0.06, 0.05, 0.04, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0][speed],
             candidates: [6, 4, 4, 2, 2, 2, 2, 1, 1, 1][speed],
@@ -126,7 +146,7 @@ impl Effort {
             references: [6, 4, 3, 3, 2, 2, 2, 2, 2, 2][speed],
             vectors: [600, 400, 300, 200, 150, 100, 80, 60, 40, 30][speed],
             centers: [64, 32, 24, 16, 12, 8, 6, 4, 3, 2][speed],
-            motions: [6, 6, 5, 4, 4, 4, 2, 2, 2, 1][speed],
+            motions: [6, 6, 5, 4, 4, 4, 2, 2, 2, 2][speed],
             tried_motions: [4, 3, 3, 2, 2, 2, 1, 1, 1, 1][speed],
             motion_filters: speed < 6,
             motion_transforms: [3, 3, 3, 3, 3, 3, 2, 1, 0, 0][speed],
@@ -147,6 +167,24 @@ impl Effort {
             sample_offsets: speed < 4 && kind == Kind::Video,
             guided: speed < 7 && kind == Kind::Video,
             restoration: speed < 8,
+        }
+    }
+}
+
+/// How the noise of a frame is removed with the help of those around it.
+#[derive(Clone, Copy)]
+pub(super) struct Cleaning {
+    /// So many frames before and after it help.
+    pub reach: usize,
+    /// How far from the best vector to look for a better one, step by step, in eighths of a sample.
+    pub rings: &'static [i32],
+}
+
+impl Cleaning {
+    pub fn new(speed: u8) -> Self {
+        match speed {
+            0..8 => Cleaning { reach: 3, rings: &[4, 1] },
+            _ => Cleaning { reach: 2, rings: &[2] },
         }
     }
 }

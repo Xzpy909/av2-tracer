@@ -46,10 +46,73 @@ pub struct LevelTable {
     pub last_high: [[[f32; 2]; 8]; 4],
 }
 
+/// How many units a bit has where costs are whole numbers.
+pub const UNITS: f32 = 64.0;
+
+/// Turns bits into units, which are an even or an odd number.
+pub fn units_of(bits: f32, is_odd: bool) -> i16 {
+    let pairs = (bits * (UNITS / 2.0)).min(16383.0);
+    match is_odd {
+        false => 2 * (pairs + 0.5) as i16,
+        true => 2 * pairs as i16 + 1,
+    }
+}
+
+/// The costs of levels in luma transforms, for places with similar distances from the first
+/// coefficient. All of them are units by the context, which starts at zero here. Those of even
+/// levels are odd numbers, unless the level is zero.
+pub struct LevelGroup {
+    /// For each level and quantizer, with the first part of those that need more symbols.
+    pub levels: [[[i16; 8]; 2]; 8],
+    /// For coefficients with levels that don't need more, by their size in halves of a step: the
+    /// costs of the even levels next to it for both quantizers, and those of the odd ones.
+    pub small: [[[i16; 8]; 4]; 8],
+}
+
+/// The even levels next to a size for both quantizers, and then the odd ones. The size is in halves
+/// of a step and has no fraction.
+#[inline(always)]
+pub fn levels_around(halves: u32) -> [u32; 4] {
+    let below = [halves >> 1, (halves + 1) >> 1];
+    [(below[0] + 1) & !1, (below[1] + 1) & !1, below[0] | 1, below[1] | 1]
+}
+
+impl LevelGroup {
+    fn new(contexts: &[[[f32; 2]; 8]]) -> Self {
+        let levels: [[[i16; 8]; 2]; 8] = std::array::from_fn(|level| {
+            [0, 1].map(|quantizer| {
+                std::array::from_fn(|n| {
+                    let bits = contexts[n][level][quantizer];
+                    units_of(bits, level > 0 && level % 2 == 0)
+                })
+            })
+        });
+        let small = std::array::from_fn(|halves| {
+            let mut costs = [[i16::MAX; 8]; 4];
+            for (n, level) in levels_around(halves as u32).into_iter().enumerate() {
+                // Zero is always possible, so it is not in here.
+                if level > 0 && level < 6 {
+                    costs[n] = levels[level as usize][n % 2];
+                }
+            }
+            costs
+        });
+        LevelGroup { levels, small }
+    }
+}
+
+/// The first contexts of the groups.
+const GROUPS: [usize; 5] = [9, 16, HIGH_CONTEXTS, HIGH_CONTEXTS + 5, HIGH_CONTEXTS + 10];
+
 /// The costs of the symbols of coefficients, in bits.
 pub struct CoefficientCosts {
     /// By size.
     pub luma: [LevelTable; 5],
+    /// The same costs in another order, for all places but the first one.
+    luma_groups: [[LevelGroup; 5]; 5],
+    /// What is added to large levels in units, with more symbols or with none. By whether the place
+    /// is one with a high frequency, the number of the symbol and the context.
+    pub luma_increases: [[[i16; 8]; 8]; 2],
     pub chroma: LevelTable,
     /// What is added to large levels.
     pub increase_low: [[f32; 4]; 14],
@@ -77,6 +140,22 @@ impl CoefficientCosts {
             last_high: std::array::from_fn(|context| {
                 costs_of_last(&cdfs.coeff_base_eob[size][context])
             }),
+        });
+        let luma_groups = [0, 1, 2, 3, 4].map(|size: usize| {
+            let table: &LevelTable = &luma[size];
+            GROUPS.map(|first| LevelGroup::new(&table.levels[first..]))
+        });
+        let increase_low = std::array::from_fn(|context| costs(&cdfs.coeff_br_lf[context]));
+        let increase_high = std::array::from_fn(|context| costs(&cdfs.coeff_br[context]));
+        let luma_increases = [0, 1].map(|is_high| {
+            let contexts: &[[f32; 4]] =
+                if is_high > 0 { &increase_high } else { &increase_low[7..] };
+            std::array::from_fn(|n: usize| {
+                std::array::from_fn(|context| match n {
+                    0 | 5.. => 0,
+                    _ => units_of(contexts[context.min(6)][n - 1], n % 2 == 0),
+                })
+            })
         });
         let chroma = LevelTable {
             levels: std::array::from_fn(|context| match context.checked_sub(HIGH_CONTEXTS) {
@@ -118,9 +197,11 @@ impl CoefficientCosts {
         });
         CoefficientCosts {
             luma,
+            luma_groups,
             chroma,
-            increase_low: std::array::from_fn(|context| costs(&cdfs.coeff_br_lf[context])),
-            increase_high: std::array::from_fn(|context| costs(&cdfs.coeff_br[context])),
+            increase_low,
+            increase_high,
+            luma_increases,
             increase_chroma: std::array::from_fn(|context| costs(&cdfs.coeff_br_uv[context])),
             counts,
             count_extra: costs(&cdfs.eob_extra),
@@ -131,11 +212,25 @@ impl CoefficientCosts {
         }
     }
 
+    /// The costs of levels at a distance from the first coefficient, which is not zero.
+    #[inline(always)]
+    pub fn luma_group(&self, size_context: usize, distance: usize) -> &LevelGroup {
+        let group = match distance {
+            0..=1 => 0,
+            2..=3 => 1,
+            4..=5 => 2,
+            6..=7 => 3,
+            _ => 4,
+        };
+        &self.luma_groups[size_context][group]
+    }
+
     /// The costs of the number of coefficients in a transform. The kind is 0 for luma, 1 for luma in
     /// copied blocks and 2 for chroma.
     pub fn for_counts(&self, kind: usize, coded: TxSize) -> CountCosts {
         let size = coded.width_log2() + coded.height_log2() - 4;
-        CountCosts { classes: self.counts[kind][size], extra: self.count_extra }
+        let extra = self.count_extra;
+        CountCosts { classes: self.counts[kind][size], extra, least_extra: extra[0].min(extra[1]) }
     }
 }
 
@@ -143,6 +238,7 @@ impl CoefficientCosts {
 pub struct CountCosts {
     classes: [f32; 11],
     extra: [f32; 2],
+    least_extra: f32,
 }
 
 impl CountCosts {
@@ -156,20 +252,33 @@ impl CountCosts {
         let extra = (count - 1) >> (class - 2) & 1;
         self.classes[class] + self.extra[extra]
     }
+
+    /// The least that a number between two others can cost, if they are not more than one class apart.
+    #[inline(always)]
+    pub fn least(&self, lowest: usize, highest: usize) -> f32 {
+        let (first, second) = (count_class(lowest).min(10), count_class(highest).min(10));
+        self.classes[first].min(self.classes[second]) + self.least_extra
+    }
 }
 
 /// How many bits follow for a level that is too large for its symbols, where `average` comes from
 /// the levels before.
 #[inline]
 pub fn bits_of_rest(rest: u32, average: u32) -> f32 {
+    length_of_rest(rest, average) as f32
+}
+
+/// The same as a whole number.
+#[inline]
+pub fn length_of_rest(rest: u32, average: u32) -> u32 {
     let bits = average.checked_ilog2().unwrap_or(0).clamp(1, 6);
     let limit = (bits + 4).min(6);
     let prefix = rest >> bits;
     if prefix < limit {
-        return (prefix + 1 + bits) as f32;
+        return prefix + 1 + bits;
     }
     let length = (rest - ((limit - 2) << bits)).ilog2();
-    (limit + 2 * length - bits) as f32
+    limit + 2 * length - bits
 }
 
 /// What the symbols of modes cost.

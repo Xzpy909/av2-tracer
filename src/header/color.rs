@@ -58,7 +58,16 @@ impl ColorInfo {
     /// The matrix coefficients for luma and differences that lose nothing (YCgCo-Re). All samples
     /// have two bits more than red, green and blue.
     pub(crate) const EXACT_DIFFERENCES: u8 = 16;
+
+    /// Whether the transfer function is that of HDR: PQ or HLG.
+    pub(crate) fn is_hdr(&self) -> bool {
+        matches!(self.transfer, PQ | HLG)
+    }
 }
+
+/// Numbers of transfer functions.
+pub(crate) const PQ: u8 = 16;
+pub(crate) const HLG: u8 = 18;
 
 impl Default for ColorInfo {
     /// Nothing is known about the colors, and the samples do not use the full range.

@@ -8,9 +8,11 @@ use super::motion_costs::VectorCosts;
 use crate::block::Vector;
 use crate::encode::copies::Offset;
 use crate::encode::headers::SUPERBLOCK;
+use crate::encode::logarithm::log2;
 use crate::encode::motion::Guesses;
 use crate::encode::pyramid::{Reference, SmallPlane};
 use crate::motion::scale;
+use crate::simd::{dispatch, Bytes, Ints, Simd};
 
 /// The number of squares with 8x8 samples in a row of a superblock.
 pub const SQUARES: usize = SUPERBLOCK / 8;
@@ -117,6 +119,11 @@ impl Field {
         Some((*self.vectors.get(best)?, &self.differences[best]))
     }
 
+    /// The differences for a vector, if it has been tried.
+    pub fn differences_for(&self, vector: Vector) -> Option<&Differences> {
+        self.differences.get(usize::from(self.table[self.find_place(vector)]))
+    }
+
     /// The place of a vector in the table. The last one that was looked at is free if it is new.
     fn find_place(&self, vector: Vector) -> usize {
         let hash = (vector.y as u32).wrapping_mul(0x9E37_79B1) ^ vector.x as u32;
@@ -143,6 +150,8 @@ pub struct MotionSearch {
     samples: Box<[u8; SUPERBLOCK * SUPERBLOCK]>,
     /// The place of the superblock in the frame, in samples.
     place: (i32, i32),
+    /// How many rows and columns of its squares are inside of the frame.
+    visible: (usize, usize),
     /// For each block with more than 8x8 samples, two smaller ones with the same samples together.
     halves: Vec<[u16; 2]>,
     /// What a difference costs in each of the blocks, in bits.
@@ -161,6 +170,7 @@ impl Default for MotionSearch {
         MotionSearch {
             samples: Box::new([0; SUPERBLOCK * SUPERBLOCK]),
             place: (0, 0),
+            visible: (SQUARES, SQUARES),
             halves: Vec::new(),
             prices: Vec::new(),
             expected: Vec::new(),
@@ -184,9 +194,12 @@ impl MotionSearch {
         MotionSearch { halves: halves.collect(), ..Default::default() }
     }
 
-    /// Takes the samples of a superblock.
-    pub fn start(&mut self, current: &SmallPlane, place: (usize, usize)) {
-        self.place = (place.0 as i32, place.1 as i32);
+    /// Takes the samples of a superblock. Its place and the size of the frame are in units of four
+    /// samples.
+    pub fn start(&mut self, current: &SmallPlane, place: (usize, usize), frame: (usize, usize)) {
+        self.place = (4 * place.0 as i32, 4 * place.1 as i32);
+        let visible = |place: usize, size: usize| (size - place).div_ceil(2).min(SQUARES);
+        self.visible = (visible(place.0, frame.0), visible(place.1, frame.1));
         let rows = current.tail(self.place.0, self.place.1).chunks(current.stride);
         for (samples, row) in self.samples.chunks_exact_mut(SUPERBLOCK).zip(rows) {
             samples.copy_from_slice(&row[..SUPERBLOCK]);
@@ -248,12 +261,20 @@ impl MotionSearch {
             return None;
         }
         let stride = reference.halves[0].stride;
-        Some(match reference.at((place[0], place[1])) {
+        let mut differences = match reference.at((place[0], place[1])) {
             (samples, None) => compare(&self.samples, samples, stride),
             (samples, Some(others)) => {
                 compare_with_average(&self.samples, [samples, others], stride)
             }
-        })
+        };
+        // It does not matter what is outside of the frame.
+        let (rows, columns) = self.visible;
+        differences[rows * SQUARES..].fill(0);
+        if columns < SQUARES {
+            let rows = differences.chunks_exact_mut(SQUARES);
+            rows.for_each(|differences| differences[columns..].fill(0));
+        }
+        Some(differences)
     }
 
     /// Finds vectors for all blocks. `starts` are those that could be good.
@@ -350,7 +371,60 @@ impl MotionSearch {
     /// What the differences between a block and the average of the samples that two vectors lead to
     /// cost. Vectors that lead too far away have none.
     pub fn cost_of_pair(&self, sources: [(&Reference, Vector); 2], block: Target) -> Option<f32> {
-        let Target { number, place: (row, column), sides: (rows, columns) } = block;
+        let (sum, _) = self.compare_with_pair(sources, block)?;
+        Some(sum as f32 * self.prices[block.number])
+    }
+
+    /// Like `cost_of`, but closer to the real cost of a block. It matters how even the differences
+    /// are: if most of them are in a small part of a block, they are hard to encode together with the
+    /// rest.
+    pub fn cost_of_block(&self, differences: &Differences, block: Target) -> f32 {
+        let Target { place: (row, column), sides: (rows, columns), .. } = block;
+        let (mut all, mut squares) = (0, 0);
+        for line in differences.chunks_exact(UNITS / 2).skip(row / 2).take(rows / 2) {
+            for &sum in &line[column / 2..(column + columns) / 2] {
+                all += u32::from(sum);
+                squares += u64::from(sum) * u64::from(sum);
+            }
+        }
+        self.cost_of_squares(all, squares, block)
+    }
+
+    /// The same for the average of two predictions, see `cost_of_pair`.
+    pub fn cost_of_block_with_pair(
+        &self,
+        sources: [(&Reference, Vector); 2],
+        block: Target,
+    ) -> Option<f32> {
+        let (sum, squares) = self.compare_with_pair(sources, block)?;
+        Some(self.cost_of_squares(sum, squares, block))
+    }
+
+    /// Estimates the cost of a block with the sum of what `Differences` has for it, and that of the
+    /// squares. The numbers in here pick the best blocks most often, compared with the real estimates
+    /// for the superblocks of some videos.
+    fn cost_of_squares(&self, sum: u32, squares: u64, block: Target) -> f32 {
+        let price = self.prices[block.number];
+        let (rows, columns) = block.sides;
+        let squares = price * price * squares as f32;
+        let plain = 0.075 * squares;
+        // Transforms have at most 32 coefficients in each direction. Finer details get lost in
+        // larger blocks.
+        let count = (16 * rows.min(8) * columns.min(8)) as f32;
+        let lost = if rows.max(columns) > 8 { 0.13 * plain } else { 0.0 };
+        let start = 4.0 + 9.0 * log2((rows * columns) as f32 / 4.0);
+        let coded = 0.12 * price * sum as f32 + 0.25 * count * log2(1.0 + 0.025 * squares / count);
+        plain.min(start + coded + lost)
+    }
+
+    /// Compares a block with the average of the samples that two vectors lead to. Gives the sum of
+    /// the differences, and that of the squares of the sums in squares of 8x8 samples.
+    fn compare_with_pair(
+        &self,
+        sources: [(&Reference, Vector); 2],
+        block: Target,
+    ) -> Option<(u32, u64)> {
+        let Target { place: (row, column), sides: (rows, columns), .. } = block;
         let mut lines: [&[u8]; 4] = [&[]; 4];
         for ((reference, vector), lines) in sources.into_iter().zip(lines.chunks_exact_mut(2)) {
             let [y, x] = self.source_of(vector);
@@ -362,13 +436,10 @@ impl MotionSearch {
         }
         let stride = sources[0].0.halves[0].stride;
         let samples = &self.samples[4 * (row * SUPERBLOCK + column)..];
-        let size = (4 * columns, 4 * rows);
-        let sum = if size.0 % 16 == 0 {
-            compare_with_averages::<16>(samples, lines, stride, size)
-        } else {
-            compare_with_averages::<8>(samples, lines, stride, size)
-        };
-        Some(sum as f32 * self.prices[number])
+        // It does not matter what is outside of the frame.
+        let rows = rows.min((2 * self.visible.0).saturating_sub(row));
+        let columns = columns.min((2 * self.visible.1).saturating_sub(column));
+        Some(compare_with_averages(samples, lines, stride, (4 * columns, 4 * rows)))
     }
 
     /// Where the superblock comes from with a vector: the row and the column in units of a quarter
@@ -384,84 +455,129 @@ pub fn to_vector((y, x): Offset) -> Vector {
     Vector { y: STEPS * y, x: STEPS * x }
 }
 
-/// Compares a superblock with samples in rows with a certain distance.
-fn compare(samples: &[u8; SUPERBLOCK * SUPERBLOCK], others: &[u8], stride: usize) -> Differences {
-    add_up(samples, |row| {
-        let line: Option<&[u8; SUPERBLOCK]> = others[row * stride..].first_chunk();
-        *line.expect("there is a border")
-    })
+dispatch! {
+    /// Compares a superblock with samples in another place, whose rows have a certain distance.
+    fn compare(samples: &[u8; SUPERBLOCK * SUPERBLOCK], other: &[u8], stride: usize) -> Differences
+        = compare_with;
+    /// The same for the average of two places.
+    fn compare_with_average(
+        samples: &[u8; SUPERBLOCK * SUPERBLOCK],
+        others: [&[u8]; 2],
+        stride: usize,
+    ) -> Differences = compare_with_average_with;
+    /// Adds up the absolute differences between a block and the average of two predictions. Each of
+    /// them is the average of two others. The size has a width, which is 8 or a multiple of 16, and
+    /// a height. The second result is the sum of the squares of the sums in squares of 8x8 samples.
+    fn compare_with_averages(
+        samples: &[u8],
+        others: [&[u8]; 4],
+        stride: usize,
+        size: (usize, usize),
+    ) -> (u32, u64) = compare_with_averages_with;
 }
 
-/// Compares a superblock with the average of others.
-fn compare_with_average(
+#[inline(always)]
+fn compare_with<S: Simd>(
+    simd: S,
+    samples: &[u8; SUPERBLOCK * SUPERBLOCK],
+    other: &[u8],
+    stride: usize,
+) -> Differences {
+    add_up::<S, false>(simd, samples, [other; 2], stride)
+}
+
+#[inline(always)]
+fn compare_with_average_with<S: Simd>(
+    simd: S,
     samples: &[u8; SUPERBLOCK * SUPERBLOCK],
     others: [&[u8]; 2],
     stride: usize,
 ) -> Differences {
-    add_up(samples, |row| {
-        let lines = others.map(|others| {
-            let line: Option<&[u8; SUPERBLOCK]> = others[row * stride..].first_chunk();
-            line.expect("there is a border")
-        });
-        std::array::from_fn(|i| ((u16::from(lines[0][i]) + u16::from(lines[1][i]) + 1) >> 1) as u8)
-    })
+    add_up::<S, true>(simd, samples, others, stride)
 }
 
-/// Adds up the absolute differences between a block and the average of two predictions. Each of
-/// them is the average of two others. The width has to be a multiple of `N`.
-fn compare_with_averages<const N: usize>(
-    samples: &[u8],
-    [a, b, c, d]: [&[u8]; 4],
-    stride: usize,
-    (width, height): (usize, usize),
-) -> u32 {
-    let average = |a: u8, b: u8| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
-    // The compiler only finds the best instructions for the differences if the averages are
-    // finished before.
-    let mut line = [0; SUPERBLOCK];
-    let mut sum = 0;
-    for y in 0..height {
-        let start = y * stride;
-        let (a, b) = (&a[start..][..width], &b[start..][..width]);
-        let (c, d) = (&c[start..][..width], &d[start..][..width]);
-        let parts = line.chunks_exact_mut(N).zip(a.chunks_exact(N)).zip(b.chunks_exact(N));
-        for ((((output, a), b), c), d) in parts.zip(c.chunks_exact(N)).zip(d.chunks_exact(N)) {
-            for i in 0..N {
-                output[i] = average(average(a[i], b[i]), average(c[i], d[i]));
-            }
-        }
-        let samples = &samples[y * SUPERBLOCK..][..width];
-        for (samples, line) in samples.chunks_exact(N).zip(line.chunks_exact(N)) {
-            let pairs = samples.iter().zip(line).map(|(&a, &b)| i32::from(a) - i32::from(b));
-            sum += pairs.map(i32::abs).sum::<i32>();
-        }
-    }
-    sum as u32
-}
-
-/// Adds up the differences to other rows. The compiler turns this into vector instructions.
+/// Adds up the differences to other samples, or to the average of two others.
 #[inline(always)]
-fn add_up(
+fn add_up<S: Simd, const IS_AVERAGE: bool>(
+    simd: S,
     samples: &[u8; SUPERBLOCK * SUPERBLOCK],
-    row_of: impl Fn(usize) -> [u8; SUPERBLOCK],
+    [first, second]: [&[u8]; 2],
+    stride: usize,
 ) -> Differences {
+    /// How many samples a vector has.
+    const WIDTH: usize = 32;
     let mut output = [0; SQUARES * SQUARES];
-    let rows = samples.chunks_exact(SUPERBLOCK * 8);
-    for (i, (output, rows)) in output.chunks_exact_mut(SQUARES).zip(rows).enumerate() {
-        let mut sums = [0u64; SQUARES];
-        for (y, row) in rows.chunks_exact(SUPERBLOCK).enumerate() {
-            let other = row_of(8 * i + y);
-            let mut differences = [0; SUPERBLOCK];
-            for ((difference, &a), &b) in differences.iter_mut().zip(row).zip(&other) {
-                *difference = a.abs_diff(b);
+    for (i, output) in output.chunks_exact_mut(SQUARES).enumerate() {
+        for (j, output) in output.chunks_exact_mut(WIDTH / 8).enumerate() {
+            let mut sums = simd.ints(0);
+            for y in 8 * i..8 * (i + 1) {
+                let x = WIDTH * j;
+                let own = simd.load_rows::<WIDTH>(&samples[y * SUPERBLOCK + x..], 0);
+                let mut other = simd.load_rows::<WIDTH>(&first[y * stride + x..], 0);
+                if IS_AVERAGE {
+                    other = other.average(simd.load_rows::<WIDTH>(&second[y * stride + x..], 0));
+                }
+                sums = sums + own.differences(other);
             }
-            for (sum, differences) in sums.iter_mut().zip(differences.chunks_exact(8)) {
-                *sum += differences.iter().map(|&difference| u64::from(difference)).sum::<u64>();
+            let mut numbers = [0; WIDTH / 4];
+            sums.store(&mut numbers);
+            for (output, numbers) in output.iter_mut().zip(numbers.chunks_exact(2)) {
+                *output = numbers[0] as u16;
             }
-        }
-        for (output, sum) in output.iter_mut().zip(sums) {
-            *output = sum as u16;
         }
     }
     output
+}
+
+#[inline(always)]
+fn compare_with_averages_with<S: Simd>(
+    simd: S,
+    samples: &[u8],
+    others: [&[u8]; 4],
+    stride: usize,
+    size: (usize, usize),
+) -> (u32, u64) {
+    /// Does this for some rows at once, with so many samples of each.
+    #[inline(always)]
+    fn add_up<S: Simd, const WIDTH: usize>(
+        simd: S,
+        samples: &[u8],
+        [a, b, c, d]: [&[u8]; 4],
+        stride: usize,
+        (width, height): (usize, usize),
+    ) -> (u32, u64) {
+        let (mut all, mut squares) = (0, 0);
+        for top in (0..height).step_by(8) {
+            for x in (0..width).step_by(WIDTH) {
+                let mut sums = simd.ints(0);
+                for y in (top..top + 8).step_by(32 / WIDTH) {
+                    let own = simd.load_rows::<WIDTH>(&samples[y * SUPERBLOCK + x..], SUPERBLOCK);
+                    let place = y * stride + x;
+                    let a = simd.load_rows::<WIDTH>(&a[place..], stride);
+                    let b = simd.load_rows::<WIDTH>(&b[place..], stride);
+                    let c = simd.load_rows::<WIDTH>(&c[place..], stride);
+                    let d = simd.load_rows::<WIDTH>(&d[place..], stride);
+                    sums = sums + own.differences(a.average(b).average(c.average(d)));
+                }
+                // Every second number is the sum for eight bytes of a row.
+                let mut numbers = [0; 8];
+                sums.store(&mut numbers);
+                let mut parts = [0u32; 4];
+                for i in 0..4 {
+                    parts[i % (WIDTH / 8)] += numbers[2 * i] as u32;
+                }
+                for sum in parts {
+                    all += sum;
+                    squares += u64::from(sum * sum);
+                }
+            }
+        }
+        (all, squares)
+    }
+    // At the end of the frame, blocks can have any number of squares in a row.
+    match size.0 % 32 {
+        0 => add_up::<S, 32>(simd, samples, others, stride, size),
+        16 => add_up::<S, 16>(simd, samples, others, stride, size),
+        _ => add_up::<S, 8>(simd, samples, others, stride, size),
+    }
 }

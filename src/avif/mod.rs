@@ -22,7 +22,7 @@
 mod animation;
 mod av2;
 mod boxes;
-mod color;
+pub(crate) mod color;
 mod encode;
 mod from_rgb;
 mod raster;

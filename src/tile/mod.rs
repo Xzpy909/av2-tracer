@@ -28,11 +28,11 @@ use crate::motion::{MotionField, SavedMotion, SavedVectors};
 use crate::predict::{Buffers, Layer, Mask, Prediction, Predictor, Scale, MASK_STRIDE};
 use crate::symbol::{SymbolDecoder, Symbols};
 use crate::threads::Threads;
-pub(crate) use candidates::MAX_CANDIDATES;
+pub(crate) use candidates::{KnownChoices, MAX_CANDIDATES};
 use candidates::{VectorBank, WarpBank};
 pub(crate) use coefficients::{count_class, diagonal_order, Contexts, Order, NEXT_STATE};
 use compensation::{RefinedBlock, RefinedVectors};
-pub(crate) use context::{keeps_cdfs, start_cdfs, FrameContext, Place};
+pub(crate) use context::{keeps_cdfs, start_cdfs, FrameContext};
 pub(crate) use filters::{bits_of_coefficient, count_units, FilterBank, FilterChoices, UnitFilter};
 use inter::MotionTools;
 pub(crate) use modes::{
@@ -236,6 +236,30 @@ impl Decoded {
         }
     }
 
+    /// Some rows of a frame, in units of four luma samples. Encoders work on several of them at the
+    /// same time. This can use the memory of earlier ones.
+    pub fn for_rows(
+        sequence: &SequenceHeader,
+        header: &FrameHeader,
+        rows: &Range<usize>,
+        mut old: Decoded,
+    ) -> Self {
+        let layout = sequence.info.layout;
+        let [luma, chroma] = std::mem::take(&mut old.transforms);
+        let mut decoded = Self::for_drawing(sequence, header, rows.len(), old);
+        let (columns, (x, y)) = (decoded.blocks.stride(), layout.shifts());
+        decoded.transforms = [
+            luma.resized(rows.len(), columns, TxInfo::default()),
+            chroma.resized(rows.len() >> y, columns >> x, TxInfo::default()),
+        ];
+        decoded.planes.iter_mut().for_each(|samples| samples.band().fill(0));
+        decoded.blocks.band().fill(BlockInfo::default());
+        decoded.chroma.band().fill(ChromaInfo::default());
+        decoded.transforms.iter_mut().for_each(|sizes| sizes.band().fill(TxInfo::default()));
+        decoded.move_to(layout, rows.start);
+        decoded
+    }
+
     /// Goes to other rows of the frame, and forgets the parts and the motion there were.
     pub fn move_to(&mut self, layout: ChromaLayout, row: usize) {
         for (plane, samples) in self.planes.iter_mut().enumerate() {
@@ -244,6 +268,9 @@ impl Decoded {
         }
         self.blocks.move_to(row);
         self.chroma.move_to(row);
+        for (transforms, y) in self.transforms.iter_mut().zip([0, layout.shifts().1]) {
+            transforms.move_to(row >> y);
+        }
         self.motion.move_to(row / 2);
         self.motion.values_mut().for_each(|motion| *motion = SavedVectors::default());
         for (parts, y) in self.parts.iter_mut().zip([0, layout.shifts().1]) {
@@ -258,30 +285,30 @@ impl Decoded {
         self.motions.truncate(1);
     }
 
-    /// Takes over some rows and columns of another frame, whose rows start somewhere else. Blocks
+    /// Takes over some rows and columns of another frame, which can have only these rows. Blocks
     /// still have the numbers that their motion has there.
     pub fn copy_part(
         &mut self,
-        row: usize,
         other: &Decoded,
         rows: Range<usize>,
         columns: Range<usize>,
         layout: ChromaLayout,
     ) {
-        self.blocks.copy_part(row, &other.blocks, rows.clone(), columns.clone());
-        self.chroma.copy_part(row, &other.chroma, rows.clone(), columns.clone());
+        self.blocks.band().copy_columns(&other.blocks, rows.clone(), columns.clone());
+        self.chroma.band().copy_columns(&other.chroma, rows.clone(), columns.clone());
         let shift = |range: &Range<usize>, by: usize| range.start >> by..range.end >> by;
-        self.motion.copy_part(row / 2, &other.motion, shift(&rows, 1), shift(&columns, 1));
+        self.motion.band().copy_columns(&other.motion, shift(&rows, 1), shift(&columns, 1));
         for (plane, (output, samples)) in self.planes.iter_mut().zip(&other.planes).enumerate() {
             let (x, y) = if plane > 0 { layout.shifts() } else { (0, 0) };
-            let (row, rows, columns) = (row >> y, shift(&rows, y), shift(&columns, x));
+            let (rows, columns) = (shift(&rows, y), shift(&columns, x));
             let times_four = |range: &Range<usize>| 4 * range.start..4 * range.end;
-            output.copy_part(4 * row, samples, times_four(&rows), times_four(&columns));
+            output.band().copy_columns(samples, times_four(&rows), times_four(&columns));
             if let Some(output) = self.transforms.get_mut(plane) {
-                output.copy_part(row, &other.transforms[plane], rows.clone(), columns.clone());
+                let other = &other.transforms[plane];
+                output.band().copy_columns(other, rows.clone(), columns.clone());
             }
             if let Some(output) = self.parts.get_mut(plane).filter(|parts| parts.stride() > 0) {
-                output.copy_part(row, &other.parts[plane], rows, columns);
+                output.band().copy_columns(&other.parts[plane], rows, columns);
             }
         }
     }
@@ -537,6 +564,12 @@ pub(crate) trait Coder: Symbols + Sized {
     #[inline(always)]
     fn keep_block(_: &mut Tile<Self>, _: &Block) {}
 
+    /// What the encoder remembers about the vectors and warps for the current block.
+    #[inline(always)]
+    fn known_choices(&self) -> Option<&KnownChoices> {
+        None
+    }
+
     /// The filters that the encoder has chosen for the parts of the frame.
     #[inline(always)]
     fn chosen_filters(&self) -> Option<&FilterChoices> {
@@ -561,7 +594,6 @@ pub(crate) struct Tile<'a, S> {
     pub header: &'a FrameHeader,
     pub layout: ChromaLayout,
     pub output: &'a mut Decoded,
-    pub place: Place,
     pub symbols: S,
     pub cdfs: Box<Cdfs>,
     /// The part of the frame, in units of four luma samples.
@@ -628,7 +660,6 @@ impl<'a, S: Coder> Tile<'a, S> {
             header: frame.header,
             layout: frame.sequence.info.layout,
             output,
-            place: frame.place,
             symbols,
             cdfs: Box::new(frame.cdfs.clone()),
             rows,

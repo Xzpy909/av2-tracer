@@ -33,6 +33,14 @@ title such as `## 1.2.3 "Moonforge" (2030-01-31)` above the lines under "Unrelea
 they belong together, and that no codename comes twice. There is a new version when enough has changed
 to be worth it, not on a schedule.
 
+### Downloads
+
+Each version comes with the programs for Windows, Linux and macOS. To make them, start "Release" by hand
+on the Actions page of GitHub. It builds and tests everything, and makes a draft of a release with the
+files, the codename and the lines of the changelog. Publishing the draft also makes the tag. If GitHub
+has no Mac free, the draft comes without the file for macOS. `.github/build-release.sh` makes one file on
+your own computer.
+
 ### Version 1.0.0
 
 It comes when

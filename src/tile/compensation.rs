@@ -749,8 +749,7 @@ impl<'a, S: Coder> Tile<'a, S> {
             false => (2 * value) >> shift,
         };
         let distance = (distance(vector.x, shift_x), distance(vector.y, shift_y));
-        let above = (4 * self.place.first_row) >> shift_y;
-        self.scales[number].start((part.x, part.y + above), distance)
+        self.scales[number].start((part.x, part.y), distance)
     }
 
     /// Predicts a part of a plane from another frame, without a block that has this motion.
@@ -1125,7 +1124,7 @@ impl<'a, S: Coder> Tile<'a, S> {
                 }
                 let mask = &self.mask[(i << shift_y) * MASK_STRIDE + (j << shift_x)..];
                 let last_column = ((4 * self.header.size.columns) >> shift_x) as i32;
-                let last_row = ((4 * self.place.rows) >> shift_y) as i32;
+                let last_row = ((4 * self.header.size.rows) >> shift_y) as i32;
                 let is_outside = |list: usize, x: usize, y: usize| {
                     let (start_x, start_y): (i32, i32) = starts[list];
                     let (x, y) = (start_x + (j + x) as i32, start_y + (i + y) as i32);
