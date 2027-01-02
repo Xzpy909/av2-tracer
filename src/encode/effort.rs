@@ -123,7 +123,7 @@ impl Effort {
             draft_types: if speed < 5 { 1 } else { 0 },
             margin: if speed < 2 { 0.13 } else { 0.09 },
 
-            enough: if speed < 9 { 9.0 } else { 16.0 },
+            enough: [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 12.0, 12.0, 16.0][speed],
 
             margins: match speed {
                 0 => [(1.5, 30.0); 2],
