@@ -305,7 +305,12 @@ impl Drafter<'_, '_, '_> {
             true => GUESS_DETAILS * details.sum(node) + GUESS_BITS,
             false => TOO_MUCH,
         };
-        let [first, second] = self.tile.symbols.effort.margins;
+        let mut margins = self.tile.symbols.effort.margins;
+        if self.tile.header.screen_content {
+            // Where there are only a few large differences, they say less about the costs.
+            margins = margins.map(|(share, bits)| (2.5 * share, 4.0 * bits));
+        }
+        let [first, second] = margins;
         for (number, node) in blocks.nodes.iter().enumerate() {
             let cost = motion.cost_of_new_vector((number, node));
             survey.compare(blocks, cost.min(without_motion(number, node)));
