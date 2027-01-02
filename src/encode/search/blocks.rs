@@ -119,7 +119,8 @@ impl DetailCheck {
         let right = (node.column + node.size.columns()).div_ceil(self.square.0);
         let sums = &self.sums;
         let sum = sums[bottom][right] - sums[top][right] - sums[bottom][left] + sums[top][left];
-        (sum, (bottom - top) * (right - left))
+        // Rounding errors can make it negative where a block is flat.
+        (sum.max(0.0), (bottom - top) * (right - left))
     }
 }
 
@@ -375,6 +376,15 @@ mod tests {
         assert!(!fits(0, 0, BlockSize::B8X8) && fits(8, 0, BlockSize::B8X8));
         assert!(fits(0, 0, quarter) && fits(8, 0, quarter));
         assert!(!fits(0, 0, BlockSize::B64X64));
+        // A flat square fits between others, whatever their sums are.
+        let mut check = DetailCheck::new(&blocks, (0, 0), 1.0);
+        check.start(
+            |row, column| if row + column == 7 { 0.0 } else { (row + 9 * column) as f32 / 0.7 },
+        );
+        for row in 0..8 {
+            let number = blocks.find(2 * row, 14 - 2 * row, BlockSize::B8X8).unwrap();
+            assert!(check.fits(number, &blocks.nodes[number]));
+        }
         // Without strictness, everything fits.
         assert!((0..blocks.nodes.len()).all(|number| {
             DetailCheck::new(&blocks, (0, 0), 0.0).fits(number, &blocks.nodes[number])

@@ -28,7 +28,7 @@ pub struct Sources<'a> {
 /// Whether a block can be copied from some place. The specification only allows places that are
 /// already decoded, and leaves out some of them to make decoders simpler. The rows and columns of the
 /// tile, the place of the block and that for `is_decoded` are in units of four samples. The latter is
-/// a place in the current superblock.
+/// a place in the current superblock, and only known inside of the tile.
 fn is_allowed(
     (rows, columns): (&Range<usize>, &Range<usize>),
     (row, column): (usize, usize),
@@ -69,11 +69,14 @@ fn is_allowed(
         let is_in_block = (row % UNITS..row % UNITS + size.rows()).contains(&unit.0)
             && (column % UNITS..column % UNITS + size.columns()).contains(&unit.1);
         let is_after = corner_y >= y && corner_x >= x;
+        // Decoders count what comes after the end of the frame as decoded, once they are past it.
+        let is_outside = row / UNITS * UNITS + unit.0 >= rows.end
+            || column / UNITS * UNITS + unit.1 >= columns.end;
         corner_row == own_row
             && match own_column.checked_sub(corner_column) {
                 Some(0) => is_decoded(unit) && !is_after,
                 Some(1..=3) => true,
-                Some(4) => !is_decoded(unit) && !is_in_block,
+                Some(4) => !is_decoded(unit) && !is_outside && !is_in_block,
                 _ => false,
             }
     };
@@ -376,8 +379,9 @@ mod tests {
             let situation =
                 Situation { rows: rows.clone(), columns: columns.clone(), mi_row, mi_col, size };
             let is_decoded = |(row, column): (usize, usize)| {
-                let (y, x) = (mi_row / 16 * 64 + 4 * row, mi_col / 16 * 64 + 4 * column);
-                situation.is_coded(y, x)
+                let (row, column) = (mi_row / 16 * 16 + row, mi_col / 16 * 16 + column);
+                let is_inside = row < rows.end && column < columns.end;
+                is_inside && situation.is_coded(4 * row, 4 * column)
             };
             let [is_local, is_global] = situation.is_valid(offset);
             let place = (mi_row, mi_col);

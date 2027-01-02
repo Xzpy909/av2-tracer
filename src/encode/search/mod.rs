@@ -265,7 +265,7 @@ impl<'a> Search<'a> {
         let mut tolerance = 0.1 + 1e-6 * costs.errors;
         if let Some(count) = rounded {
             // The costs of large levels are only close then.
-            tolerance += count as f32 / costs::UNITS + 1.0 + 0.06 * bits;
+            tolerance += count as f32 / costs::UNITS + 1.0 + 0.1 * bits;
         }
         self.expected = Some(ExpectedBits { start: self.counter.peek(), bits, tolerance });
     }

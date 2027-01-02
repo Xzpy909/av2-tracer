@@ -395,7 +395,7 @@ dispatch! {
         task: &Task,
         costs: &CoefficientCosts,
         counts: &CountCosts,
-        chosen: &mut [u16],
+        chosen: &mut [u32],
     ) -> Option<Choice> = choose_with;
 }
 
@@ -406,7 +406,7 @@ fn choose_with<S: Simd>(
     task: &Task,
     costs: &CoefficientCosts,
     counts: &CountCosts,
-    chosen: &mut [u16],
+    chosen: &mut [u32],
 ) -> Option<Choice> {
     let (width, height) = (task.coded.width(), task.coded.height());
     let Trellis { facts, steps, levels: [last_levels, older_levels], contexts } = room;
@@ -635,12 +635,12 @@ fn choose_with<S: Simd>(
     }
 
     // Go back along the best path.
-    chosen[0] = best_level as u16;
+    chosen[0] = best_level;
     let mut count = 1;
     if let Some(mut state) = best_state {
         for (step, chosen) in steps[1..].iter().zip(&mut chosen[1..]) {
             let (before, level) = step.back(state);
-            *chosen = level as u16;
+            *chosen = level;
             count += 1;
             if step.is_start(state) {
                 break;
