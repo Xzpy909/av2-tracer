@@ -8,6 +8,8 @@ use super::effort::Effort;
 use super::filters::FilterSearch;
 use super::group::KeptFrame;
 use super::importance;
+use super::lines::find_lines;
+use super::logarithm::exp2;
 use super::motion::{guess_motion, Guesses};
 use super::plan::{Plan, Writer};
 use super::progress::ImageProgress;
@@ -76,6 +78,9 @@ pub(super) struct Task<'a> {
     pub others: Option<&'a Others<'a>>,
     /// How much errors matter in each part, because of other frames that depend on it.
     pub importance: Option<&'a Grid<f32>>,
+    /// Whether weak lines need more bits, because otherwise all frames that depend on this one would
+    /// lose them.
+    pub keeps_lines: bool,
     pub sequence: &'a SequenceHeader,
     /// The number of frames since the last key frame.
     pub order: i32,
@@ -331,6 +336,17 @@ impl Task<'_> {
             for (i, weight) in weights.values_mut().enumerate() {
                 let (row, column) = (i / stride / RATIO, i % stride / RATIO);
                 *weight *= importance[(row.min(rows - 1), column.min(columns - 1))];
+            }
+        }
+        if self.keeps_lines {
+            /// How much more errors count in weak lines, as a power of 2.
+            const LINES: f32 = 0.75;
+            let lines = find_lines(&self.original.luma.planes[0], threads);
+            for row in 0..lines.rows() {
+                let weights = weights.row_mut(row, 0..lines.stride()).iter_mut();
+                for (weight, line) in weights.zip(lines.row(row, 0..lines.stride())) {
+                    *weight *= exp2(LINES * line);
+                }
             }
         }
         if let Some(repeats) = repeats {

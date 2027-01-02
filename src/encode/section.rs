@@ -332,6 +332,9 @@ impl Section {
             original,
             others: self.others(index, level).as_ref(),
             importance: Some(&importance),
+            // The other frames mostly show what these have. It would take more data to do the same
+            // there, without much of a difference.
+            keeps_lines: level <= BASE_LEVEL + 1,
             sequence: &self.sequence,
             order,
             quantizer: Some(self.quantizer()),

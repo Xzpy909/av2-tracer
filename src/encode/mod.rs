@@ -12,6 +12,7 @@ mod group;
 mod headers;
 mod importance;
 mod incoming;
+mod lines;
 mod logarithm;
 mod motion;
 mod plan;
@@ -443,6 +444,7 @@ fn encode_picture(
         original: &Original::new(frame, threads),
         others: None,
         importance: None,
+        keeps_lines: false,
         sequence: &sequence,
         order: 0,
         quantizer,
@@ -916,6 +918,7 @@ pub(crate) mod tests {
                     sequence: &sequence,
                     order: 0,
                     importance: None,
+                    keeps_lines: false,
                     quantizer: Some(140),
                     earlier: None,
                     effort: &effort,
