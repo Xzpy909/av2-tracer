@@ -102,6 +102,8 @@ pub(super) struct KeptFrame {
     pub slot: Slot,
     /// Its luma samples, prepared for finding motion.
     pub samples: Reference,
+    /// Whether it is a screen with text.
+    pub is_screen: bool,
 }
 
 /// The same before it is encoded. Others can already plan to be predicted from it.

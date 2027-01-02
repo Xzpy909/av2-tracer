@@ -19,11 +19,19 @@ const RANGE: (usize, usize) = (64, 128);
 /// Vectors have to be shorter than this in each direction.
 const MAX_OFFSET: usize = 8000;
 
-/// Copies are only worth it if they save a certain share of the data. To find this out, it is enough
-/// to look at one of so many rows and columns of squares. Most pictures fail already with a few.
-const MIN_SHARES: [(usize, f32); 2] = [(8, 0.01), (4, 0.02)];
+/// To find out how much of the data copies save, it is enough to look at one of so many rows and
+/// columns of squares. Most pictures fail already with a few.
+const STEPS: [usize; 2] = [8, 4];
 /// There can be even fewer in large pictures, but not less than so many squares.
 const MIN_COUNT: usize = 500;
+
+/// Copies are only worth it if they save a certain share of the data, for both of these steps.
+pub(super) type MinShares = [f32; 2];
+
+pub(super) const PICTURE_SHARES: MinShares = [0.01, 0.02];
+/// Drawings in videos have up to 0.15, but copies do not help there, because most frames are
+/// predicted from others. Screens with text have more than 0.3.
+pub(super) const VIDEO_SHARES: MinShares = [0.1, 0.2];
 
 /// About how many bits it takes to write where a copy comes from.
 const VECTOR_BITS: f32 = 20.0;
@@ -46,7 +54,7 @@ pub(super) struct Repeats {
 }
 
 /// The luma samples of a picture as if they had 8 bits.
-struct Luma {
+pub(super) struct Luma {
     samples: Grid<i16>,
     /// The sum of the 4x4 samples that start at each place.
     quarters: Grid<i16>,
@@ -61,29 +69,24 @@ struct Luma {
 type Place = (usize, usize);
 
 impl Repeats {
-    /// Looks for repeated parts. Gives nothing if there are only a few. The estimates are for a
-    /// certain step between the levels of coefficients.
-    pub fn find(
-        luma: &Grid<u16>,
-        size: (usize, usize),
-        bit_depth: u8,
-        step: f32,
-        threads: &Threads,
-    ) -> Option<Self> {
-        let luma = &Luma::new(luma, size, bit_depth, step);
-        let find = |step: usize| {
-            (find_similar(luma, step, threads), find_equal(luma, SIZE, step, threads))
-        };
-        let count = (luma.width / SIZE / MIN_SHARES[0].0) * (luma.height / SIZE / MIN_SHARES[0].0);
-        let factor = 1 << ((count / MIN_COUNT).max(1).ilog2() / 2);
-        for (step, min_share) in MIN_SHARES.map(|(step, share)| (step * factor, share)) {
-            let (similar, equal) = find(step);
-            if share_of_repeats(luma, [&similar, &equal], step) < min_share {
-                return None;
-            }
+    /// Looks for repeated parts.
+    pub fn find(luma: &Luma, threads: &Threads) -> Self {
+        Repeats {
+            similar: find_similar(luma, 1, threads),
+            equal: find_equal(luma, SIZE, 1, threads),
+            halves: find_equal(luma, HALF, 1, threads),
         }
-        let (similar, equal) = find(1);
-        Some(Repeats { similar, equal, halves: find_equal(luma, HALF, 1, threads) })
+    }
+
+    /// Whether there are enough of them, so that it is worth it to look for all.
+    pub fn are_common(luma: &Luma, min_shares: MinShares, threads: &Threads) -> bool {
+        let count = (luma.width / SIZE / STEPS[0]) * (luma.height / SIZE / STEPS[0]);
+        let factor = 1 << ((count / MIN_COUNT).max(1).ilog2() / 2);
+        STEPS.iter().zip(min_shares).all(|(step, min_share)| {
+            let step = step * factor;
+            let places = [find_similar(luma, step, threads), find_equal(luma, SIZE, step, threads)];
+            share_of_repeats(luma, [&places[0], &places[1]], step) >= min_share
+        })
     }
 
     /// Places that a block could be copied from. Its position and size are in luma samples.
@@ -198,7 +201,14 @@ struct Square {
 }
 
 impl Luma {
-    fn new(luma: &Grid<u16>, (width, height): (usize, usize), bit_depth: u8, step: f32) -> Self {
+    /// Prepares the samples to look for repeated parts. Estimates of their costs are for a certain
+    /// step between the levels of coefficients.
+    pub fn new(
+        luma: &Grid<u16>,
+        (width, height): (usize, usize),
+        bit_depth: u8,
+        step: f32,
+    ) -> Self {
         let samples = luma.map(|&sample| (sample >> (bit_depth - 8)) as i16);
         let stride = samples.stride();
         let rows = samples.values().len() / stride;
@@ -693,8 +703,9 @@ mod tests {
     fn letters_are_found_again() {
         let plane = text(12);
         let threads = &Threads::new(2);
-        let repeats = Repeats::find(&plane, SIZE_OF_PICTURE, 8, 20.0, threads).unwrap();
         let luma = Luma::new(&plane, SIZE_OF_PICTURE, 8, 20.0);
+        assert!(Repeats::are_common(&luma, VIDEO_SHARES, threads));
+        let repeats = Repeats::find(&luma, threads);
         for (places, width) in [(&repeats.equal, SIZE), (&repeats.halves, HALF)] {
             let mut count = 0;
             let columns = places.stride();
@@ -734,7 +745,8 @@ mod tests {
         let (width, height) = SIZE_OF_PICTURE;
         let samples = (0..width * height).map(|_| 100 + random.below(50) as u16).collect();
         let plane = Grid::from_data(width, samples);
-        assert!(Repeats::find(&plane, SIZE_OF_PICTURE, 8, 20.0, &Threads::new(1)).is_none());
+        let luma = Luma::new(&plane, SIZE_OF_PICTURE, 8, 20.0);
+        assert!(!Repeats::are_common(&luma, PICTURE_SHARES, &Threads::new(1)));
     }
 
     /// Hashes that move down are the same as those from the start.

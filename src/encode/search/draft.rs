@@ -109,11 +109,16 @@ impl Found {
         }
     }
 
+    /// The lowest cost of the block with a palette.
+    pub fn cost_of_palette(&self) -> f32 {
+        self.palette.map_or(TOO_MUCH, |palette| palette.0 + self.chroma)
+    }
+
     /// The lowest cost of a copy, a palette, or a prediction from another frame.
     fn special(&self) -> f32 {
         let copy = self.copy.map_or(TOO_MUCH, |copy| copy.0);
         let moved = self.motion.map_or(copy, |motion| motion.cost().min(copy));
-        self.palette.map_or(moved, |palette| (palette.0 + self.chroma).min(moved))
+        self.cost_of_palette().min(moved)
     }
 }
 
@@ -355,10 +360,12 @@ impl Drafter<'_, '_, '_> {
             (_, true) => self.choose_lossless(number, found),
             (_, false) => self.estimate_block(number, found),
         };
-        if let Some(motion) = self.tile.symbols.motion.as_ref().filter(|_| cost < TOO_MUCH) {
-            let bits = motion.bits_of_intra(&self.draft.blocks.nodes[number]);
-            found.mode_bits.iter_mut().for_each(|mode_bits| *mode_bits += bits);
-            cost += bits;
+        let motion = self.tile.symbols.motion.as_ref();
+        let node = &self.draft.blocks.nodes[number];
+        let intra_bits = motion.map_or(0.0, |motion| motion.bits_of_intra(node));
+        if cost < TOO_MUCH {
+            found.mode_bits.iter_mut().for_each(|mode_bits| *mode_bits += intra_bits);
+            cost += intra_bits;
         }
         if self.tile.header.screen_content && is_lossless {
             self.look_for_repeats(number, found);
@@ -366,7 +373,10 @@ impl Drafter<'_, '_, '_> {
             if size != BlockSize::B64X64 {
                 found.copy = self.estimate_copy(number);
             }
-            found.palette = self.estimate_palette(number);
+            if needs_modes {
+                let palette = self.estimate_palette(number);
+                found.palette = palette.map(|(cost, way)| (cost + intra_bits, way));
+            }
         }
         if self.has_color() && (found.palette.is_some() || cost < TOO_MUCH) {
             // Blocks with a palette have the first mode.

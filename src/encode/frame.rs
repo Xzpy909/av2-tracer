@@ -15,7 +15,7 @@ use super::plan::{Plan, Writer};
 use super::progress::ImageProgress;
 use super::pyramid::{Pyramid, Reference};
 use super::quality::{self, bit_price, choose_index, FrameQuality, Segments, Weights};
-use super::repeats::Repeats;
+use super::repeats::{Luma, Repeats, PICTURE_SHARES, VIDEO_SHARES};
 use super::rows::Rows;
 use super::search::{MotionSources, SearchedReference};
 use super::threads::Threads;
@@ -88,6 +88,8 @@ pub(super) struct Task<'a> {
     pub quantizer: Option<i32>,
     /// What the frame can be predicted from. Key frames have nothing.
     pub earlier: Option<Earlier<'a>>,
+    /// Whether this is a screen with text. Without this, the frame itself tells.
+    pub is_screen: Option<bool>,
     pub effort: &'a Effort,
     pub threads: &'a Threads,
     pub progress: &'a ImageProgress,
@@ -104,6 +106,16 @@ pub(super) struct Earlier<'a> {
     pub is_shown: bool,
 }
 
+/// What a frame seems to show.
+#[derive(Default)]
+struct Content {
+    /// Whether many of its parts look the same as others. Then it is mostly text or something else
+    /// on a screen, and has sharp edges and few colors.
+    is_screen: bool,
+    /// These parts, if the frame can have copies.
+    repeats: Option<Repeats>,
+}
+
 /// A frame that was encoded.
 pub(super) struct Encoded {
     /// The payload of its unit.
@@ -114,6 +126,8 @@ pub(super) struct Encoded {
     pub samples: Option<Reference>,
     /// The usual quantizer in the scale for 8 bits.
     pub quantizer: i32,
+    /// Whether this is a screen with text.
+    pub is_screen: bool,
     /// The sequence header that goes with it. For single pictures, this has just the tools that
     /// they use.
     pub sequence: SequenceHeader,
@@ -129,22 +143,22 @@ fn index_of(quantizer: i32, bit_depth: u8) -> usize {
 impl Task<'_> {
     /// Finds the best way to encode the frame, and writes it.
     pub fn run(&self) -> Result<Encoded, EncodeError> {
-        let repeats = self.find_repeats();
+        let content = self.look_at_content();
         // People still see the noise in other frames, so this looks at the frame as it was before.
-        let (weights, quantization) = self.choose_quality(repeats.as_ref());
+        let (weights, quantization) = self.choose_quality(&content);
         let cleaned = self.others.map(|others| {
             let bit_depth = self.original.picture.bit_depth;
             let step = quality::step_size(quantization.base_index, 0, bit_depth);
             clean(self.original, others, step, self.threads)
         });
         let task = Task { original: cleaned.as_ref().unwrap_or(self.original), ..*self };
-        task.encode(repeats, weights, quantization)
+        task.encode(content, weights, quantization)
     }
 
     /// Does this with the chosen quality.
     fn encode(
         &self,
-        repeats: Option<Repeats>,
+        content: Content,
         mut weights: Weights,
         quantization: Quantization,
     ) -> Result<Encoded, EncodeError> {
@@ -152,7 +166,7 @@ impl Task<'_> {
         let Picture { layout, color, bit_depth, planes: ref source, .. } = original.picture;
         let size = self.size();
         let mut sequence = self.sequence.clone();
-        if repeats.is_some() {
+        if content.is_screen && sequence.single_picture {
             sequence.transform.skip_coding = true;
             sequence.transform.intra_identity = true;
             // Copies take all planes if these are divided into the same blocks. Palettes and other
@@ -182,8 +196,8 @@ impl Task<'_> {
             }
             None => headers::key_frame_header(&sequence, self.order, size, quantization)?,
         };
-        if repeats.is_some() {
-            header.screen_content = true;
+        header.screen_content = content.is_screen;
+        if content.repeats.is_some() {
             header.whole_vectors = true;
             let choice_bits = sequence.motion.block_vector_bits;
             header.block_copy = Some(BlockCopy { choice_bits, whole_samples: true });
@@ -225,7 +239,7 @@ impl Task<'_> {
             quality: &quality,
             effort,
             progress,
-            copies: repeats.as_ref().map(|repeats| {
+            copies: content.repeats.as_ref().map(|repeats| {
                 let units = header.superblock_size / 4;
                 let (rows, columns) = (header.size.rows, header.size.columns);
                 (repeats, Finished::new(rows.div_ceil(units), columns.div_ceil(units)))
@@ -265,7 +279,8 @@ impl Task<'_> {
             let size = (4 * header.size.columns, 4 * header.size.rows);
             Reference::new(&stored.picture.planes[0], size, bit_depth, threads)
         });
-        Ok(Encoded { payload, stored, samples, quantizer, sequence })
+        let is_screen = header.screen_content;
+        Ok(Encoded { payload, stored, samples, quantizer, is_screen, sequence })
     }
 
     /// The width and height of the frame.
@@ -286,15 +301,18 @@ impl Task<'_> {
         })
     }
 
-    /// Finds the parts of a picture that look the same as others, if there are many.
-    fn find_repeats(&self) -> Option<Repeats> {
+    /// Finds out whether many parts of the frame look the same as others, such as letters.
+    fn look_at_content(&self) -> Content {
+        if let Some(is_screen) = self.is_screen {
+            return Content { is_screen, repeats: None };
+        }
         let Picture { layout, color, bit_depth, ref planes, .. } = self.original.picture;
         // Small color planes do not have copies, so they need blocks of their own.
         let can_have_copies = self.sequence.partition.separate_chroma
             || layout.planes() == 1
             || layout.shifts() == (0, 0);
-        if !self.sequence.single_picture || !can_have_copies {
-            return None;
+        if !can_have_copies {
+            return Content::default();
         }
         let step = match self.quantizer {
             Some(quantizer) => quality::step_size(index_of(quantizer, bit_depth), 0, bit_depth),
@@ -305,12 +323,16 @@ impl Task<'_> {
             ColorInfo::EXACT_DIFFERENCES => bit_depth - 2,
             _ => bit_depth,
         };
-        Repeats::find(&planes[0], self.size(), luma_bits, step, self.threads)
+        let luma = Luma::new(&planes[0], self.size(), luma_bits, step);
+        let min_shares = if self.sequence.single_picture { PICTURE_SHARES } else { VIDEO_SHARES };
+        let is_screen = Repeats::are_common(&luma, min_shares, self.threads);
+        let has_copies = is_screen && self.earlier.is_none();
+        Content { is_screen, repeats: has_copies.then(|| Repeats::find(&luma, self.threads)) }
     }
 
     /// Chooses how much errors count in each part of the frame, and the usual steps between the
     /// levels of coefficients.
-    fn choose_quality(&self, repeats: Option<&Repeats>) -> (Weights, Quantization) {
+    fn choose_quality(&self, content: &Content) -> (Weights, Quantization) {
         let (sequence, threads, size) = (self.sequence, self.threads, self.size());
         let Picture { color, layout, bit_depth, planes: ref source, .. } = self.original.picture;
         let Some(quantizer) = self.quantizer else {
@@ -319,8 +341,8 @@ impl Task<'_> {
             return (Weights { luma, color: None }, Quantization::default());
         };
         let is_picture = sequence.single_picture;
-        let masking = match (repeats, is_picture) {
-            (Some(_), _) => Masking::TEXT,
+        let masking = match (content.is_screen, is_picture) {
+            (true, _) => Masking::TEXT,
             (_, true) => Masking::PHOTO,
             (_, false) => Masking::VIDEO,
         };
@@ -352,11 +374,11 @@ impl Task<'_> {
                 }
             }
         }
-        if let Some(repeats) = repeats {
+        if let Some(repeats) = &content.repeats {
             let step = quality::step_size(usual, 0, bit_depth);
             repeats.raise_weights(&source[0], size, bit_depth, step, &mut weights, threads);
         }
-        let texture = (is_picture && repeats.is_none())
+        let texture = (is_picture && !content.is_screen)
             .then(|| fine_texture(&source[0], &weights, size, bit_depth));
         let index = choose_index(usual, &mut weights, bit_depth);
         let mut quantization = quality::quantization(sequence, &color, index, usual, texture);

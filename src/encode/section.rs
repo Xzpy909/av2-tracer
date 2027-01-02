@@ -328,7 +328,7 @@ impl Section {
         let kept: Vec<(usize, &KeptFrame)> = kept.collect();
         let refreshes = slot.map_or(0, |slot| 1 << slot);
         let original = &self.frames[index];
-        let Encoded { payload, stored, samples, quantizer, .. } = Task {
+        let Encoded { payload, stored, samples, quantizer, is_screen, .. } = Task {
             original,
             others: self.others(index, level).as_ref(),
             importance: Some(&importance),
@@ -339,6 +339,11 @@ impl Section {
             order,
             quantizer: Some(self.quantizer()),
             earlier: (!is_key).then_some(Earlier { references: &kept, refreshes, is_shown }),
+            // The frames in the middle of a group look like those around them.
+            is_screen: kept
+                .first()
+                .filter(|_| level > BASE_LEVEL)
+                .map(|(_, frame)| frame.is_screen),
             effort: &Effort::new(self.settings.speed, Kind::Video),
             threads,
             progress: &ImageProgress::default(),
@@ -362,7 +367,7 @@ impl Section {
                 is_waiting: false,
                 grain: None,
             };
-            planned.keep(KeptFrame { slot, samples });
+            planned.keep(KeptFrame { slot, samples, is_screen });
         }
         (data, output, facts)
     }

@@ -117,8 +117,9 @@ pub(super) fn sequence_header(
         screen_content: Choice::PerFrame,
         integer_motion: Choice::PerFrame,
         transform: TransformTools {
-            skip_coding: false,
-            intra_identity: false,
+            // Single pictures only have these if they need them.
+            skip_coding: !single_picture,
+            intra_identity: !single_picture,
             intra_secondary: effort.secondary_sets > 0,
             inter_secondary: false,
             chroma_dct_only: false,

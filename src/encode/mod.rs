@@ -449,6 +449,7 @@ fn encode_picture(
         order: 0,
         quantizer,
         earlier: None,
+        is_screen: None,
         effort: &effort,
         threads,
         progress,
@@ -745,6 +746,39 @@ pub(crate) mod tests {
         }
     }
 
+    /// Text that moves up. Key frames have palettes and copies, and the others have palettes.
+    #[test]
+    fn videos_of_screens() {
+        const LINES: usize = 130;
+        for (layout, bit_depth) in ALL_LAYOUTS.into_iter().zip([10, 8, 10, 8]) {
+            let all = screen_frame(190, LINES + 4 * 50, bit_depth, layout);
+            let cut = |top: usize| {
+                let planes = all.planes().enumerate().map(|(i, plane)| -> Vec<u16> {
+                    let shift = if i > 0 { layout.shifts().1 } else { 0 };
+                    let rows = plane.rows().skip(top >> shift).take(LINES >> shift);
+                    rows.flatten().copied().collect()
+                });
+                let planes: Vec<Vec<u16>> = planes.collect();
+                let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
+                Frame::new(190, LINES, bit_depth, layout, all.color(), &planes).unwrap()
+            };
+            let frames: Vec<Frame> = (0..5).map(|i| cut(50 * i)).collect();
+            for (quantizer, speed) in [(60, 1), (100, 5), (160, 8)] {
+                let settings = EncoderSettings { quantizer, speed, ..Default::default() };
+                let packets = check_video(&frames, settings);
+                let contents = packets.iter().flat_map(|packet| &packet.contents);
+                let sizes: Vec<usize> = contents.map(|frame| frame.size).collect();
+                let picture = check_picture(&frames[0], Some(quantizer.into()), speed);
+                let results = format!("{layout:?}, {quantizer}: {sizes:?} bytes, {picture} alone");
+                // With planes of the same size, only pictures can copy blocks of all planes at once.
+                assert!(layout == ChromaLayout::Yuv444 || 4 * sizes[0] < 5 * picture, "{results}");
+                // All lines are new in the next frame, which cannot copy them.
+                let is_gray = layout == ChromaLayout::Monochrome;
+                assert!(!is_gray || 2 * sizes[1] < 3 * sizes[0], "{results}");
+            }
+        }
+    }
+
     /// Where nothing moves and only the noise is new, most frames need hardly any data.
     #[test]
     fn still_scenes() {
@@ -948,6 +982,7 @@ pub(crate) mod tests {
                     keeps_lines: false,
                     quantizer: Some(140),
                     earlier: None,
+                    is_screen: None,
                     effort: &effort,
                     threads: &Threads::new(2),
                     progress: &progress,
