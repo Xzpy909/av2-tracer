@@ -151,7 +151,7 @@ const fn repeat(value: u8) -> u64 {
 pub struct LevelChooser {
     trellis: Trellis,
     levels: Vec<u8>,
-    chosen: Vec<u16>,
+    chosen: Vec<u32>,
 }
 
 impl Default for LevelChooser {
@@ -369,7 +369,7 @@ impl LevelChooser {
                     }
                 }
             }
-            self.chosen[i] = chosen as u16;
+            self.chosen[i] = chosen;
             if chosen > 0 {
                 self.levels[index] = chosen.min(5) as u8;
                 average = match is_chroma && place.is_low {
@@ -411,12 +411,12 @@ impl LevelChooser {
         let mut state = 0;
         let chosen = self.chosen[..choice.count].iter().zip(places);
         for (&level, place) in chosen.rev() {
-            let mut value = i32::from(level);
+            let mut value = level as i32;
             if task.has_states {
                 if value > 0 {
                     value = 2 * value - i32::from(state >> 1 & 1);
                 }
-                state = NEXT_STATE[usize::from(state)][usize::from(level) & 1];
+                state = NEXT_STATE[usize::from(state)][level as usize & 1];
             }
             let position = usize::from(place.position);
             values[position] = if task.coefficients[position] < 0.0 { -value } else { value };

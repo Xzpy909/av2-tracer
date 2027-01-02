@@ -136,8 +136,8 @@ impl Eye {
         /// less than that, it is not more than their variance.
         const ERROR: f32 = 0.05;
         /// The squares of the steps are at least this much of the usual ones, and at most this much
-        /// of those for luma. Some games would spend a lot on their colors otherwise, and only some
-        /// scores would rise.
+        /// of those for luma, if the usual ones are not larger. Some games would spend a lot on their
+        /// colors otherwise, and only some scores would rise.
         const FINEST: f32 = 0.7;
         const COARSEST: f32 = 4.0;
         /// The limits for how much more errors count in some places than in others. Dark areas would
@@ -189,7 +189,7 @@ impl Eye {
             if !(step.is_finite() && step > 0.0) {
                 continue;
             }
-            output.steps[plane - 1] = step.clamp(FINEST * usual[plane], COARSEST);
+            output.steps[plane - 1] = step.clamp(FINEST * usual[plane], COARSEST.max(usual[plane]));
             // What is outside of the frame is like the blocks next to it.
             let stride = weights.stride();
             for (i, weight) in output.weights[plane - 1].values_mut().enumerate() {
@@ -377,6 +377,15 @@ mod tests {
     /// Judges a frame that has one color with a bit of noise on its left side, and another one on
     /// the right. Without noise, there is only the color on the left.
     fn judge(layout: ChromaLayout, colors: [[usize; 3]; 2], noise: usize) -> ColorQuality {
+        judge_with(USUAL, layout, colors, noise)
+    }
+
+    fn judge_with(
+        usual: [f32; 2],
+        layout: ChromaLayout,
+        colors: [[usize; 3]; 2],
+        noise: usize,
+    ) -> ColorQuality {
         let (width, height) = (128, 64);
         let mut random = Random::new(1);
         let planes = [0, 1, 2].map(|plane| -> Vec<u16> {
@@ -393,7 +402,7 @@ mod tests {
         // There are some more weights than blocks.
         let [visible, weights] = [2.0, 1.0].map(|weight| Grid::new(32, 32, weight));
         let threads = Threads::new(2);
-        eye(layout, color).unwrap().judge(&original, [&visible, &weights], 20.0, USUAL, &threads)
+        eye(layout, color).unwrap().judge(&original, [&visible, &weights], 20.0, usual, &threads)
     }
 
     #[test]
@@ -426,6 +435,18 @@ mod tests {
             let nothing = judge(layout, [gray; 2], 0);
             assert_eq!(nothing.steps, USUAL);
             assert!(nothing.weights[0].values().all(|&weight| weight == 1.0));
+        }
+    }
+    #[test]
+    fn usual_steps_can_be_coarse() {
+        // They are for 4:4:4 videos with a lot of texture in luma.
+        for usual in [[3.0, 2.5], [5.0, 4.2], [14.0, 10.0]] {
+            for colors in [[110, 128, 128], [80, 160, 120], [80, 120, 160]] {
+                let steps = judge_with(usual, ChromaLayout::Yuv444, [colors; 2], 20).steps;
+                for (step, usual) in steps.into_iter().zip(usual) {
+                    assert!(step >= 0.69 * usual && step <= usual.max(4.0), "{step}, {usual}");
+                }
+            }
         }
     }
 }
