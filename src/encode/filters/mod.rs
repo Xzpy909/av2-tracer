@@ -16,6 +16,10 @@ use crate::header::{FrameHeader, SequenceHeader};
 use crate::tile::Decoded;
 use std::ops::Range;
 
+/// Frames with a smaller share of blocks with coefficients get no filters. Everything else comes
+/// from frames that are filtered already, so this would hardly change anything.
+const LEAST_NEW: f32 = 0.06;
+
 /// Looks for the best filters of a frame.
 pub(super) struct FilterSearch<'a> {
     pub sequence: &'a SequenceHeader,
@@ -32,6 +36,10 @@ pub(super) struct FilterSearch<'a> {
 impl FilterSearch<'_> {
     /// Filters a frame. Its header gets the settings, and `decoded` what the tiles say about them.
     pub fn run(&self, header: &mut FrameHeader, decoded: &mut Decoded) {
+        if share_of_new(header, decoded) < LEAST_NEW {
+            header.filters.deblocking = [None; 4];
+            return;
+        }
         let mut planes = std::mem::take(&mut decoded.planes);
         // The usual strength comes from the quantizer. Others help so little that the filters after
         // this one make up for it.
@@ -66,6 +74,41 @@ impl FilterSearch<'_> {
         decoded.planes = planes;
     }
 
+    /// How much better some planes are than others, in bits.
+    fn gain(&self, header: &FrameHeader, planes: &[Grid<u16>], others: &[Grid<u16>]) -> f32 {
+        let (rows, columns) = (4 * header.size.rows, 4 * header.size.columns);
+        let error = |a: &[u16], b: &[u16]| -> i32 {
+            let square = |(&a, &b): (&u16, &u16)| i32::from(a as i16 - b as i16).pow(2);
+            a.iter().zip(b).map(square).sum()
+        };
+        let squares = (0..rows.div_ceil(WEIGHT_SIZE)).collect();
+        let gains = self.threads.in_parallel(squares, |square: usize| {
+            let mut gain = 0.0;
+            for (plane, source) in self.source.iter().enumerate() {
+                let (shift_x, shift_y) = match plane {
+                    0 => (0, 0),
+                    _ => self.sequence.info.layout.shifts(),
+                };
+                let end = (WEIGHT_SIZE * (square + 1)).min(rows);
+                let weights = self.visibility.of(plane);
+                let weights = weights.row(square, 0..columns.div_ceil(WEIGHT_SIZE));
+                for y in (WEIGHT_SIZE * square) >> shift_y..end >> shift_y {
+                    let parts = [source, &planes[plane], &others[plane]].map(|samples| {
+                        samples.row(y, 0..columns >> shift_x).chunks(WEIGHT_SIZE >> shift_x)
+                    });
+                    let [source, own, other] = parts;
+                    for (((source, own), other), weight) in source.zip(own).zip(other).zip(weights)
+                    {
+                        let change = error(source, other) - error(source, own);
+                        gain += self.weights[plane] * weight * change as f32;
+                    }
+                }
+            }
+            gain
+        });
+        gains.iter().sum()
+    }
+
     /// How much errors in a plane count at a place, which is that of the same part of luma.
     #[inline]
     fn visibility_at(&self, plane: usize, (x, y): (usize, usize)) -> f32 {
@@ -83,6 +126,13 @@ impl FilterSearch<'_> {
         let all = context.regions.iter().flat_map(of_region).collect();
         self.threads.in_parallel(all, |(region, rows)| work(region, &rows))
     }
+}
+
+/// The share of blocks with coefficients.
+fn share_of_new(header: &FrameHeader, decoded: &Decoded) -> f32 {
+    let (rows, columns) = (header.size.rows, header.size.columns);
+    let blocks = (0..rows).flat_map(|row| decoded.blocks.row(row, 0..columns));
+    blocks.filter(|block| !block.skip).count() as f32 / (rows * columns) as f32
 }
 
 /// The sum of the squared differences between two rows of samples.
