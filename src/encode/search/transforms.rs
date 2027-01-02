@@ -180,7 +180,7 @@ pub fn choose_luma(tile: &mut Tile<Search>, block: &Block, place: (usize, usize)
     let costs = choose_type(search, &types, size, &contexts, zero_bits, has_states, count, output);
     search.error_cost += lost + costs.errors;
     if cfg!(debug_assertions) {
-        search.expect_bits(costs);
+        search.expect_bits(costs, has_states.then(|| tile.coefficients[0].count));
     }
 }
 

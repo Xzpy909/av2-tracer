@@ -257,11 +257,16 @@ impl<'a> Search<'a> {
         factor * (whole - coded).max(0.0) * self.scales[plane].weight
     }
 
-    /// Makes sure that the coefficients that come next take as many bits as they should.
-    fn expect_bits(&mut self, costs: Costs) {
-        // Large numbers are not exact.
-        let tolerance = 0.1 + 1e-6 * costs.errors;
+    /// Makes sure that the coefficients that come next take as many bits as they should. `rounded`
+    /// is the number of coefficients if their costs are whole numbers of units.
+    fn expect_bits(&mut self, costs: Costs, rounded: Option<usize>) {
         let bits = costs.all - costs.errors;
+        // Large numbers are not exact.
+        let mut tolerance = 0.1 + 1e-6 * costs.errors;
+        if let Some(count) = rounded {
+            // The costs of large levels are only close then.
+            tolerance += count as f32 / costs::UNITS + 1.0 + 0.06 * bits;
+        }
         self.expected = Some(ExpectedBits { start: self.counter.peek(), bits, tolerance });
     }
 
