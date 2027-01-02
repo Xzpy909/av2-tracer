@@ -2,6 +2,7 @@
 
 use super::bits::BitWriter;
 use super::effort::Effort;
+use super::quality::usual_segments;
 use crate::block::Precision;
 use crate::error::EncodeError;
 use crate::header::{
@@ -9,8 +10,8 @@ use crate::header::{
     CandidateOrder, Cdef, Choice, ChromaLayout, ChromaPosition, ColorInfo, Cropping, FilterSources,
     FilterTools, Filters, FrameFields, FrameHeader, FrameKind, GuidedFilter, InterHeader,
     IntraTools, Layers, MotionTools, PartitionTools, Quantization, Restoration, RestorationKind,
-    SampleOffsets, Segmentation, SequenceHeader, Slot, Slots, StreamInfo, TileInfo, TileLimits,
-    TransformTools, WienerFilter, FRAME_FILTER_COUNTS, WIENER_RANGES,
+    SampleOffsets, Segment, Segmentation, SequenceHeader, Slot, Slots, StreamInfo, TileInfo,
+    TileLimits, TransformTools, WienerFilter, FRAME_FILTER_COUNTS, WIENER_RANGES,
 };
 
 /// The width and height of superblocks.
@@ -94,8 +95,8 @@ pub(super) fn sequence_header(
             max_aspect_ratio: effort.max_ratio,
         },
         max_segments: 8,
-        segments: None,
-        segments_can_change: false,
+        segments: (!single_picture).then(usual_segments),
+        segments_can_change: !single_picture,
         intra: IntraTools {
             matrix: false,
             edge_filter: true,
@@ -229,7 +230,11 @@ pub(super) fn write_sequence(sequence: &SequenceHeader) -> Vec<u8> {
         w.flag(partition.max_aspect_ratio == 4);
     }
     w.flag(sequence.max_segments == 16);
-    w.flag(false); // Segments
+    w.flag(sequence.segments.is_some());
+    if let Some(segments) = &sequence.segments {
+        w.flag(sequence.segments_can_change);
+        write_segments(w, &segments[..sequence.max_segments]);
+    }
     let intra = &sequence.intra;
     w.flag(intra.matrix);
     w.flag(intra.edge_filter);
@@ -694,19 +699,29 @@ fn write_segmentation(
     if !segmentation.enabled {
         return;
     }
-    for segment in &segmentation.segments[..sequence.max_segments] {
-        w.flag(segment.quantizer_change.is_some());
-        if let Some(change) = segment.quantizer_change {
-            w.signed(change, 10);
-        }
-        w.flag(segment.skip);
-        w.flag(segment.global_motion);
+    let is_known = sequence.segments == Some(segmentation.segments);
+    if sequence.segments_can_change {
+        w.flag(is_known);
+    }
+    if !is_known {
+        write_segments(w, &segmentation.segments[..sequence.max_segments]);
     }
     if has_map {
         w.flag(segmentation.updates);
         if segmentation.updates {
             w.flag(segmentation.temporal);
         }
+    }
+}
+
+fn write_segments(w: &mut BitWriter, segments: &[Segment]) {
+    for segment in segments {
+        w.flag(segment.quantizer_change.is_some());
+        if let Some(change) = segment.quantizer_change {
+            w.signed(change, 10);
+        }
+        w.flag(segment.skip);
+        w.flag(segment.global_motion);
     }
 }
 
@@ -1091,6 +1106,10 @@ mod tests {
                             segmentation.segments.iter_mut().enumerate().take(i + 1)
                         {
                             segment.quantizer_change = Some(20 * number as i32 - 6);
+                        }
+                        if i == 1 {
+                            segmentation.segments = usual_segments();
+                            segmentation.last_active = 7;
                         }
                     }
                     let header =

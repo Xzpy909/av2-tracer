@@ -182,15 +182,42 @@ pub(super) struct Segments {
     matrices: Vec<[Option<Vec<f32>>; 2]>,
 }
 
+/// The segments for all frames of a video. The header of the video has them, so that each frame only
+/// has to say that it uses them.
+pub(super) fn usual_segments() -> SegmentFeatures {
+    let segments = -FINER_SEGMENTS..MAX_SEGMENTS - FINER_SEGMENTS;
+    features(segments.map(|segment| SPACING * segment))
+}
+
+/// Segments with changes of the quantizer index.
+fn features(changes: impl Iterator<Item = i32>) -> SegmentFeatures {
+    let mut segments = SegmentFeatures::default();
+    for (segment, change) in segments.iter_mut().zip(changes) {
+        *segment = Segment { quantizer_change: Some(change), ..Default::default() };
+    }
+    segments
+}
+
 impl Segments {
-    /// Chooses segments for the weights that the blocks of a frame can have.
-    pub fn new(quantization: &Quantization, weights: &Grid<f32>, bit_depth: u8) -> Self {
+    /// Chooses segments for the weights that the blocks of a frame can have. If `uses_all` is set,
+    /// these are `usual_segments`, unless a frame needs none or cannot have all of them.
+    pub fn new(
+        quantization: &Quantization,
+        weights: &Grid<f32>,
+        bit_depth: u8,
+        uses_all: bool,
+    ) -> Self {
         let max = max_index(bit_depth) as i32;
         let base = quantization.base_index as i32;
         let lowest = weights.values().copied().fold(f32::INFINITY, f32::min);
         let highest = weights.values().copied().fold(0.0, f32::max);
-        let first = wanted_segment(highest).clamp(-FINER_SEGMENTS, 0);
-        let last = wanted_segment(lowest).clamp(0, MAX_SEGMENTS - 1 - FINER_SEGMENTS);
+        let limits = [-FINER_SEGMENTS, MAX_SEGMENTS - 1 - FINER_SEGMENTS];
+        let mut first = wanted_segment(highest).clamp(limits[0], 0);
+        let mut last = wanted_segment(lowest).clamp(0, limits[1]);
+        let can_have_all = limits.iter().all(|limit| (1..=max).contains(&(base + limit * SPACING)));
+        if uses_all && can_have_all && first < last {
+            [first, last] = limits;
+        }
         // Nothing would be lost with an index of 0.
         let change = |segment: i32| (base + segment * SPACING).clamp(base.min(1), max) - base;
         let changes: Vec<i32> = (first..=last).map(change).collect();
@@ -225,13 +252,9 @@ impl Segments {
         if self.changes.len() == 1 {
             return Segmentation::default();
         }
-        let mut segments = SegmentFeatures::default();
-        for (segment, &change) in segments.iter_mut().zip(&self.changes) {
-            *segment = Segment { quantizer_change: Some(change), ..Default::default() };
-        }
         Segmentation {
             enabled: true,
-            segments,
+            segments: features(self.changes.iter().copied()),
             updates: true,
             last_active: self.changes.len() - 1,
             ..Default::default()
@@ -307,7 +330,7 @@ mod tests {
             }
             let sequence = sequence(bit_depth, ChromaLayout::Yuv444);
             let quantization = quantization(&sequence, &YUV, index, index, Some(1.0));
-            let segments = Segments::new(&quantization, &weights, bit_depth);
+            let segments = Segments::new(&quantization, &weights, bit_depth, false);
             let header = segments.header();
             assert!(header.enabled && header.last_active == 7);
             for (i, &weight) in weights.values().enumerate() {
@@ -336,7 +359,7 @@ mod tests {
             let quantization = quantization(&sequence, &YUV, index, index, None);
             let changes = |weights: [f32; 2]| {
                 let weights = Grid::from_data(2, weights.to_vec());
-                let segments = Segments::new(&quantization, &weights, 8);
+                let segments = Segments::new(&quantization, &weights, 8, false);
                 assert_eq!(segments.changes[segments.usual], 0);
                 let indexes = segments.changes.iter().map(|change| index as i32 + change);
                 assert!(indexes.clone().all(|index| (0..=255).contains(&index)));
@@ -349,6 +372,27 @@ mod tests {
             assert_eq!(changes([2.0, 0.25]), 4);
             assert_eq!(changes([1000.0, 0.0001]), 8);
         }
+    }
+
+    #[test]
+    fn videos_have_the_same_segments_in_all_frames() {
+        let sequence = sequence(10, ChromaLayout::Yuv420);
+        let find = |index: usize, weights: [f32; 2]| {
+            let quantization = quantization(&sequence, &YUV, index, index, None);
+            let weights = Grid::from_data(2, weights.to_vec());
+            let segments = Segments::new(&quantization, &weights, 10, true);
+            (segments.header(), segments.usual)
+        };
+        for index in [37, 120, 255] {
+            let (header, usual) = find(index, [1.0, 1.5]);
+            assert_eq!((header.segments, header.last_active, usual), (usual_segments(), 7, 3));
+            assert_eq!(header.segments[usual].quantizer_change, Some(0));
+            // One is enough here.
+            assert!(!find(index, [1.0, 1.1]).0.enabled);
+        }
+        // This would be without any loss in the first segments.
+        let (header, usual) = find(36, [1.0, 1.5]);
+        assert!(header.enabled && header.segments != usual_segments() && usual < 3);
     }
 
     #[test]
@@ -416,7 +460,7 @@ mod tests {
             let sequence = sequence(bit_depth, ChromaLayout::Yuv420);
             let quantization = quantization(&sequence, &YUV, index, index, Some(1.4));
             let weights = Grid::from_data(2, vec![1.0, 0.1]);
-            let segments = Segments::new(&quantization, &weights, bit_depth);
+            let segments = Segments::new(&quantization, &weights, bit_depth, false);
             let size = TxSize::new(4, 3);
             for (segment, plane) in [(0, 0), (0, 1), (1, 2)] {
                 let level = quantization.large_matrix_levels[plane];

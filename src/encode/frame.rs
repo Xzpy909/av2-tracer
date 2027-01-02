@@ -188,7 +188,9 @@ impl Task<'_> {
             let choice_bits = sequence.motion.block_vector_bits;
             header.block_copy = Some(BlockCopy { choice_bits, whole_samples: true });
         }
-        let segments = Segments::new(&header.quantization, &weights.luma, bit_depth);
+        let has_usual_segments = sequence.segments.is_some();
+        let segments =
+            Segments::new(&header.quantization, &weights.luma, bit_depth, has_usual_segments);
         header.segmentation = segments.header();
         weights.hide_outside(size);
         let quality = FrameQuality { weights, segments };

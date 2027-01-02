@@ -745,6 +745,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// Where nothing moves and only the noise is new, most frames need hardly any data.
+    #[test]
+    fn still_scenes() {
+        let mut random = Random::new(3);
+        let picture = rectangles(240, &mut random);
+        let layout = ChromaLayout::Yuv420;
+        let (width, height) = (230, 140);
+        let mut noisy = |_| {
+            let planes = [(width, height), (width / 2, height / 2), (width / 2, height / 2)];
+            let planes = planes.map(|(width, height)| -> Vec<u8> {
+                let places =
+                    (0..height).flat_map(|row| (0..width).map(move |column| (row, column)));
+                places.map(|place| (picture[place] as usize + random.below(3)) as u8).collect()
+            });
+            let planes = planes.each_ref().map(Vec::as_slice);
+            Frame::new(width, height, 8, layout, ColorInfo::default(), &planes).unwrap()
+        };
+        let frames: Vec<Frame> = (0..17).map(&mut noisy).collect();
+        for speed in [2, 5, 8] {
+            let packets = check_video(&frames, EncoderSettings { speed, ..Default::default() });
+            let contents = packets.iter().flat_map(|packet| &packet.contents);
+            let sizes: Vec<usize> = contents.map(|frame| frame.size).collect();
+            // Most of this is the header.
+            assert!(sizes[1..].iter().all(|&size| size < 20), "speed {speed}: {sizes:?}");
+        }
+    }
+
     #[test]
     fn key_frames() {
         let frames = moving_frames(7, (64, 64), 8, ChromaLayout::Yuv420);
