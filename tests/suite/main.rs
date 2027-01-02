@@ -8,5 +8,6 @@ mod formats;
 mod image_encoder;
 mod images;
 mod pixels;
+mod random;
 mod reference;
 mod videos;

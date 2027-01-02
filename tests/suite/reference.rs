@@ -4,6 +4,7 @@
 
 use crate::encoder::{cut, encode, encode_video, ivf, noise, pan, FORMATS as ENCODER_FORMATS};
 use crate::image_encoder;
+use crate::random::for_clips;
 use crate::videos::{decode, raw_samples, video};
 use av2_tracer::avif::{self, EncodeOptions, Image, Options, Pixels, Upsampling};
 use av2_tracer::{ChromaLayout, Frame, Packet};
@@ -227,6 +228,23 @@ fn encoder_with_motion() {
                     }
                 }
             });
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs the reference software"]
+fn encoder_with_random_clips() {
+    for_clips(0..1000, |clip| {
+        let (file, expected) = clip.encode();
+        let path = format!("{}/random-{}", env!("CARGO_TARGET_TMPDIR"), clip.number);
+        let raw = format!("{path}.yuv");
+        std::fs::write(&path, file).unwrap();
+        run("avmdec", &["--rawvideo", "-o", &raw, &path]);
+        let samples = std::fs::read(&raw).unwrap();
+        assert!(samples == expected, "{}: avmdec gives something else", clip.name);
+        for path in [path, raw] {
+            std::fs::remove_file(path).unwrap();
         }
     });
 }
