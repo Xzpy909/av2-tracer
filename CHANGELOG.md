@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.1.0 "Ant" (2027-01-02)
+
+The first version. Programs that were built before it also say 0.1.0, but without a codename.
+
 - Decodes AV2 videos in IVF and OBU files, with 8 or 10 bits, in all chroma layouts and with all coding
   tools of the specification (`Decoder`, `av2dec`). It uses several threads (`Decoder::set_threads`,
   `--threads`), and AVX2 if the processor has it.

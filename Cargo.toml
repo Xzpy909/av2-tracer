@@ -11,9 +11,8 @@ categories = ["multimedia::video", "multimedia::images", "encoding"]
 exclude = [".github", "assets", "docs", "CLAUDE.md"]
 
 [package.metadata]
-# Each version has a new one, also if only the last number changes. The programs show it. The owner
-# chooses the first one together with the first version after 0.1.0.
-codename = ""
+# Each version has a new one, also if only the last number changes. The programs show it.
+codename = "Ant"
 
 [[example]]
 name = "av2enc"
