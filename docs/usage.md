@@ -111,8 +111,8 @@ because the encoder works on groups of 16 frames and looks at what follows. `enc
 the frames that are ready, and `packet.contents` tells how much data each of them needs.
 
 Players can only start at key frames, which are stored as pictures of their own. They need much more
-data than the frames that are predicted from others, so there is only one every 240 frames.
-`settings.key_distance` changes that.
+data than the frames that are predicted from others, so there is only one at the start of each scene,
+and in long scenes one every 240 frames. `settings.key_distance` changes that.
 
 **The quantizer** is the one of AV2, with the same range for 8 and 10 bits. Its steps are not those of
 AV1: the size of the errors doubles with every 24 more, everywhere on the scale. So smaller numbers lose
@@ -144,12 +144,13 @@ The last tables in [Speed and size of the encoder](encoder-benchmarks.md) show t
 ## Threads
 
 By default, the encoder and the decoder have one thread per CPU core. `EncoderSettings::threads`,
-`avif::EncodeOptions::threads` and `Decoder::set_threads` change that. The result does not depend on it. Use 1 if your program
-already works on several files at once.
+`avif::EncodeOptions::threads` and `Decoder::set_threads` change that. The result does not depend on it.
+Use 1 if your program already works on several files at once.
 
-The threads work on several rows of blocks with 64x64 samples at the same time, so small images cannot
-make use of many cores. In the decoder, one thread reads the data of each tile while others draw the
-blocks, so videos without tiles cannot make use of many cores either.
+The encoder works on several rows of blocks with 64x64 samples at the same time, and for videos also on
+several frames. So only small images cannot make use of many cores. In the decoder, one thread reads
+the data of each tile while others draw the blocks, so videos without tiles cannot make use of many
+cores.
 
 ## Examples
 

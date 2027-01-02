@@ -50,24 +50,32 @@ supported. AVIF images with AV1 are refused:
   also without any loss
 - Videos with 8 or 10 bits, in all chroma layouts
 
-A video starts with a key frame, which is stored as a picture of its own. There is another one after
+Each scene starts with a key frame, which is stored as a picture of its own. There is another one after
 240 frames. The others are encoded in groups of 16: first the last frame of a group, then the one in
-the middle, and so on. So most frames are predicted from both sides.
+the middle, and so on. So most frames are predicted from both sides. Groups start and end together with
+fades, so some of them have fewer frames, or up to 32.
 
 - Blocks with 8x8 to 64x64 samples come from one place in another frame, or from the average of two.
   The encoder looks for them in up to six frames, with a precision of a quarter of a sample and three
   filters for places between the samples.
 - Blocks can take the vectors of others nearby, or say how theirs are different. For two frames, one
   difference can be enough.
-- The more other frames are predicted from a part of a frame, the more bits it gets.
+- The more other frames are predicted from a part of a frame, the more bits it gets. The encoder looks
+  16 frames beyond the end of a group for this.
+- Key frames and the last frames of groups lose most of their noise. The encoder mixes them with the
+  frames around them, as far as these show the same things.
+- A frame that looks the same as the one before is shown again, which needs only a few bytes.
+- Screens with much text have the tools for letters that pictures have, see below. In the frames after
+  a key frame, these are only the palettes.
+- In HDR (PQ and HLG), errors count more in bright areas, where these have few levels. How precise the
+  colors are depends on how well people see changes of each color.
 
 This is missing in videos so far:
 
 - Most special tools of AV2 for motion, such as warps, masks, optical flow and interpolated frames. In
   this encoder, those that were tried saved less than 0.2 %.
-- What av1-tracer also has: key frames at the start of new scenes, less noise in frames that others
-  are predicted from, film grain, palettes and copies for videos of screens, a target for the bitrate,
-  and metadata for HDR.
+- What av1-tracer also has: blocks with 128x128 samples, film grain, a target for the bitrate, and
+  metadata for HDR.
 
 For key frames and pictures, the encoder has most of what AV2 offers:
 
@@ -78,8 +86,8 @@ For key frames and pictures, the encoder has most of what AV2 offers:
 - More bits for smooth and dark areas, where people see errors best, and fewer for texture. The same
   goes for coarse structures and fine details, which have different steps between their levels
   (quantizer matrices, only for pictures)
-- Palettes, and copies of letters, icons and other shapes that repeat. The encoder looks for them in
-  images, but not in videos so far. If the color planes are smaller (4:2:0 and 4:2:2), only luma has them.
+- Palettes, and copies of letters, icons and other shapes that repeat. The encoder finds out by itself
+  which frames need them. If the color planes are smaller (4:2:0 and 4:2:2), only luma has them.
 - Deblocking, CDEF, and loop restoration with Wiener filters. Videos also have CCSO and the guided
   detail filter, which improve the PSNR, but do not make pictures look better.
 - [Speed levels](encoder-benchmarks.md) and threads

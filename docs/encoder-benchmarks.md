@@ -1,6 +1,7 @@
 # Speed and size of the encoder
 
-None of these pictures and videos were used to choose settings while the encoder was developed.
+Unless it says something else, none of these pictures and videos were used to choose settings while the
+encoder was developed.
 
 ## Photos
 
@@ -105,35 +106,43 @@ If nothing may get lost (`--lossless`), the 8 files together have this size:
 
 These are 8 clips with 33 frames, 480x270 pixels and 10 bits per sample: a concert, a game, a lesson,
 a music video, news, sports, a television show and somebody who talks to the camera. The table compares
-our files with those from av1-tracer 0.2.0 at the same speed level. Both have one thread.
+our files with those from av1-tracer 0.4.0 at the same speed level. Both have one thread.
 
 | Speed | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
 | ---: | ---: | ---: | ---: | ---: |
-| 2 | 3.6 times | +1.8 % | +2.1 % | -2.4 % |
-| 5 | 3.6 times | +3.0 % | +4.5 % | -1.6 % |
+| 2 | 1.7 times | -0.3 % | -0.7 % | -4.8 % |
+| 5 | 1.5 times | +2.2 % | +2.4 % | -3.1 % |
 
-PSNR is measured in all frames, with 6 parts for luma and one for each color plane, and the other scores
-in every eighth frame.
+All frames are measured. The PSNR has 6 parts for luma and one for each color plane.
 
-So for now, the videos are about as large as with AV1. Those with much motion are up to 13 % smaller, and
-those that hardly move are up to 11 % larger. One reason is that av1-tracer removes noise from frames
-that many others are predicted from. This encoder does not do that yet. Without it, the files from
-av1-tracer would be 2 to 3 % larger.
+So for now, most videos are about as large as with AV1. It depends on what they show. This is the size at
+speed 5 with the same SSIMULACRA2. These clips were also used to choose settings of the encoder:
 
-One thread needs about 10 seconds per megapixel at the default speed.
+| Videos | Size |
+| --- | ---: |
+| 5 recorded screens with text, 1280x720 | -20 % |
+| 23 short pieces of anime, 640x360 | -6 % |
+| 4 pieces of anime that hardly move, 129 frames | -4 % |
+| 16 mixed clips from cameras, games and cartoons | +0.5 % |
+
+The worst ones are 22 % larger: one with a very fast camera, and a recorded screen that was made smaller,
+so that its letters are not sharp. av1-tracer also has blocks with 128x128 samples in videos, which saved
+2 to 13 % there. This encoder does not use them yet.
+
+One thread needs about 2 seconds per megapixel at the default speed.
 
 Compared with that, the other speed levels need this much time, and make files with this size at the same
-quality. This was measured with 17 frames and small parts of these clips (256x144 pixels):
+quality. This was measured with 17 frames and small parts of the 8 clips (256x144 pixels):
 
 | Speed | Time | Size |
 | ---: | ---: | ---: |
-| 0 | 2.6 times | -3.1 % |
-| 1 | 1.6 times | -1.1 % |
+| 0 | 3.7 times | -3.4 % |
+| 1 | 1.7 times | -1.5 % |
 | 2 | 1 | |
-| 3 | 0.78 times | +1.4 % |
-| 4 | 0.49 times | +3.8 % |
-| 5 | 0.42 times | +4.5 % |
-| 6 | 0.33 times | +6.7 % |
-| 7 | 0.28 times | +8.1 % |
-| 8 | 0.26 times | +11.7 % |
-| 9 | 0.22 times | +17.1 % |
+| 3 | 0.81 times | +1.2 % |
+| 4 | 0.50 times | +4.1 % |
+| 5 | 0.45 times | +5.2 % |
+| 6 | 0.38 times | +7.7 % |
+| 7 | 0.30 times | +10.0 % |
+| 8 | 0.22 times | +14.1 % |
+| 9 | 0.21 times | +19.2 % |
