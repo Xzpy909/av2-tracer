@@ -1,6 +1,7 @@
 //! How well the parts of a frame should look, and what bits may cost for that.
 
 use super::logarithm::{exp2, log2};
+use super::visibility::WEIGHT_SIZE;
 use crate::block::TxSize;
 use crate::grid::Grid;
 use crate::header::{
@@ -8,6 +9,7 @@ use crate::header::{
     Segmentation, SequenceHeader, MATRIX_NONE,
 };
 use crate::transform::{all_matrices, matrix_offset, quantizer_step};
+use std::iter;
 
 /// How much the sum of all squared errors may grow to save one bit. The unit is the square of the
 /// step between the levels of coefficients. If a frame is predicted from others, most of its bits
@@ -143,6 +145,19 @@ impl Weights {
             _ => &self.luma,
         }
     }
+
+    /// Errors outside of the frame do not count at all. Blocks can have samples there.
+    pub fn hide_outside(&mut self, (width, height): (usize, usize)) {
+        let (rows, columns) = (height.div_ceil(WEIGHT_SIZE), width.div_ceil(WEIGHT_SIZE));
+        for weights in iter::once(&mut self.luma).chain(self.color.iter_mut().flatten()) {
+            let stride = weights.stride();
+            let start = rows * stride;
+            weights.values_mut().skip(start).for_each(|weight| *weight = 0.0);
+            for row in 0..rows {
+                weights.row_mut(row, columns..stride).fill(0.0);
+            }
+        }
+    }
 }
 
 /// How well the parts of a frame should look.
@@ -263,6 +278,19 @@ mod tests {
 
     fn sequence(bit_depth: u8, layout: ChromaLayout) -> SequenceHeader {
         sequence_header((64, 64), bit_depth, layout, None, &Effort::new(2, Kind::Picture))
+    }
+
+    #[test]
+    fn nothing_outside_counts() {
+        let grid = Grid::new(4, 5, 2.0);
+        let mut weights = Weights { luma: grid.clone(), color: Some([grid.clone(), grid]) };
+        weights.hide_outside((25, 16));
+        for weights in (0..3).map(|plane| weights.of(plane)) {
+            for place in (0..4).flat_map(|row| (0..5).map(move |column| (row, column))) {
+                let is_inside = place.0 < 2 && place.1 < 4;
+                assert_eq!(weights[place], if is_inside { 2.0 } else { 0.0 }, "{place:?}");
+            }
+        }
     }
 
     #[test]

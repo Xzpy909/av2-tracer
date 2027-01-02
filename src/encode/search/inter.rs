@@ -152,8 +152,8 @@ impl MotionDraft {
         self.previews.start();
         self.cells.load(tile, root);
 
-        let place = (4 * root.row, 4 * root.column);
-        self.search.start(sources.current, place);
+        let size = (tile.header.size.rows, tile.header.size.columns);
+        self.search.start(sources.current, (root.row, root.column), size);
         let bit_depth = tile.sequence.info.bit_depth;
         let step = tile.symbols.segments.usual_steps[0] / f32::from(1u16 << (bit_depth - 8));
         self.search.prices.clear();
@@ -162,7 +162,7 @@ impl MotionDraft {
             if !tile.is_visible(&Part::for_draft(place, node.size)) {
                 return 0.0;
             }
-            let weight = Search::average(&tile.symbols.weights.luma, place, node.size);
+            let weight = Search::average_weight(&tile.symbols.weights.luma, place, node.size);
             DIFFERENCE_PRICE * weight.sqrt() / step
         }));
         let effort = &tile.symbols.effort;

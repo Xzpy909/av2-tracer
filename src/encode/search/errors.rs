@@ -24,12 +24,15 @@ const SHARED: f32 = 0.3;
 /// The parts of a block in a plane that have weights of their own.
 pub struct Parts {
     plane: usize,
+    /// Those inside of the frame.
     rows: Range<usize>,
     columns: Range<usize>,
     /// How many samples each of them has.
     width: usize,
     height: usize,
-    /// The average weight of the block.
+    /// How many samples a row of the whole block has.
+    stride: usize,
+    /// The average weight of the parts.
     average: f32,
 }
 
@@ -46,23 +49,28 @@ impl Parts {
         let (rows, columns) = (row..row + size.rows(), column..column + size.columns());
         let is_whole = |range: &Range<usize>| range.start % UNITS == 0 && range.end % UNITS == 0;
         let (shift_x, shift_y) = tile.shifts(plane);
+        let frame = &tile.header.size;
+        let parts = |range: Range<usize>, end: usize| {
+            range.start / UNITS..range.end.min(end.next_multiple_of(UNITS)) / UNITS
+        };
         (is_whole(&rows) && is_whole(&columns)).then(|| Parts {
             plane,
-            rows: rows.start / UNITS..rows.end / UNITS,
-            columns: columns.start / UNITS..columns.end / UNITS,
+            rows: parts(rows, frame.rows),
+            columns: parts(columns, frame.columns),
             width: WEIGHT_SIZE >> shift_x,
             height: WEIGHT_SIZE >> shift_y,
-            average: Search::average(tile.symbols.weights.of(plane), (row, column), size),
+            stride: size.width() >> shift_x,
+            average: Search::average_weight(tile.symbols.weights.of(plane), (row, column), size),
         })
     }
 
     /// The sum of the squares of differences, each multiplied with the weight of its part.
     pub fn energy(&self, weights: &Grid<f32>, differences: &[f32]) -> f32 {
-        let stride = self.columns.len() * self.width;
         let mut sum = 0.0;
-        for (row, lines) in self.rows.clone().zip(differences.chunks_exact(self.height * stride)) {
+        let lines = differences.chunks_exact(self.height * self.stride);
+        for (row, lines) in self.rows.clone().zip(lines) {
             let mut errors = [0.0; MOST_PARTS];
-            add_energies(lines, stride, self.width, &mut errors);
+            add_energies(lines, self.stride, self.width, &mut errors);
             sum += self.weigh(weights, row, errors);
         }
         sum
@@ -123,8 +131,15 @@ mod tests {
 
     #[test]
     fn parts_have_their_own_weights() {
-        let parts =
-            Parts { plane: 1, rows: 1..3, columns: 2..5, width: 4, height: 8, average: 2.0 };
+        let parts = Parts {
+            plane: 1,
+            rows: 1..3,
+            columns: 2..5,
+            width: 4,
+            height: 8,
+            stride: 12,
+            average: 2.0,
+        };
         let mut weights = Grid::new(4, 6, 1.0);
         weights[(2, 3)] = 5.0;
         let mut differences = vec![0.0; 16 * 12];

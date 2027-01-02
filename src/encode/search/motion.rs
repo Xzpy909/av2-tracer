@@ -150,6 +150,8 @@ pub struct MotionSearch {
     samples: Box<[u8; SUPERBLOCK * SUPERBLOCK]>,
     /// The place of the superblock in the frame, in samples.
     place: (i32, i32),
+    /// How many rows and columns of its squares are inside of the frame.
+    visible: (usize, usize),
     /// For each block with more than 8x8 samples, two smaller ones with the same samples together.
     halves: Vec<[u16; 2]>,
     /// What a difference costs in each of the blocks, in bits.
@@ -168,6 +170,7 @@ impl Default for MotionSearch {
         MotionSearch {
             samples: Box::new([0; SUPERBLOCK * SUPERBLOCK]),
             place: (0, 0),
+            visible: (SQUARES, SQUARES),
             halves: Vec::new(),
             prices: Vec::new(),
             expected: Vec::new(),
@@ -191,9 +194,12 @@ impl MotionSearch {
         MotionSearch { halves: halves.collect(), ..Default::default() }
     }
 
-    /// Takes the samples of a superblock.
-    pub fn start(&mut self, current: &SmallPlane, place: (usize, usize)) {
-        self.place = (place.0 as i32, place.1 as i32);
+    /// Takes the samples of a superblock. Its place and the size of the frame are in units of four
+    /// samples.
+    pub fn start(&mut self, current: &SmallPlane, place: (usize, usize), frame: (usize, usize)) {
+        self.place = (4 * place.0 as i32, 4 * place.1 as i32);
+        let visible = |place: usize, size: usize| (size - place).div_ceil(2).min(SQUARES);
+        self.visible = (visible(place.0, frame.0), visible(place.1, frame.1));
         let rows = current.tail(self.place.0, self.place.1).chunks(current.stride);
         for (samples, row) in self.samples.chunks_exact_mut(SUPERBLOCK).zip(rows) {
             samples.copy_from_slice(&row[..SUPERBLOCK]);
@@ -255,12 +261,20 @@ impl MotionSearch {
             return None;
         }
         let stride = reference.halves[0].stride;
-        Some(match reference.at((place[0], place[1])) {
+        let mut differences = match reference.at((place[0], place[1])) {
             (samples, None) => compare(&self.samples, samples, stride),
             (samples, Some(others)) => {
                 compare_with_average(&self.samples, [samples, others], stride)
             }
-        })
+        };
+        // It does not matter what is outside of the frame.
+        let (rows, columns) = self.visible;
+        differences[rows * SQUARES..].fill(0);
+        if columns < SQUARES {
+            let rows = differences.chunks_exact_mut(SQUARES);
+            rows.for_each(|differences| differences[columns..].fill(0));
+        }
+        Some(differences)
     }
 
     /// Finds vectors for all blocks. `starts` are those that could be good.
@@ -422,8 +436,10 @@ impl MotionSearch {
         }
         let stride = sources[0].0.halves[0].stride;
         let samples = &self.samples[4 * (row * SUPERBLOCK + column)..];
-        let size = (4 * columns, 4 * rows);
-        Some(compare_with_averages(samples, lines, stride, size))
+        // It does not matter what is outside of the frame.
+        let rows = rows.min((2 * self.visible.0).saturating_sub(row));
+        let columns = columns.min((2 * self.visible.1).saturating_sub(column));
+        Some(compare_with_averages(samples, lines, stride, (4 * columns, 4 * rows)))
     }
 
     /// Where the superblock comes from with a vector: the row and the column in units of a quarter
@@ -558,9 +574,10 @@ fn compare_with_averages_with<S: Simd>(
         }
         (all, squares)
     }
-    match size.0 {
-        8 => add_up::<S, 8>(simd, samples, others, stride, size),
+    // At the end of the frame, blocks can have any number of squares in a row.
+    match size.0 % 32 {
+        0 => add_up::<S, 32>(simd, samples, others, stride, size),
         16 => add_up::<S, 16>(simd, samples, others, stride, size),
-        _ => add_up::<S, 32>(simd, samples, others, stride, size),
+        _ => add_up::<S, 8>(simd, samples, others, stride, size),
     }
 }

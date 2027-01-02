@@ -145,7 +145,7 @@ impl Task<'_> {
     fn encode(
         &self,
         repeats: Option<Repeats>,
-        weights: Weights,
+        mut weights: Weights,
         quantization: Quantization,
     ) -> Result<Encoded, EncodeError> {
         let Task { original, effort, threads, progress, .. } = *self;
@@ -190,6 +190,7 @@ impl Task<'_> {
         }
         let segments = Segments::new(&header.quantization, &weights.luma, bit_depth);
         header.segmentation = segments.header();
+        weights.hide_outside(size);
         let quality = FrameQuality { weights, segments };
         let earlier = self.earlier.iter().flat_map(|earlier| earlier.references);
         let references: Vec<Slot> = earlier.map(|(_, frame)| frame.slot.clone()).collect();
@@ -393,7 +394,7 @@ fn roughen(
             let count = (rows.len() * columns.len()) as f32;
             let weights = quality.weights.of(plane);
             let weights = rows.flat_map(|row| weights.row(row, columns.clone()));
-            step / (weights.sum::<f32>() / count).sqrt()
+            step / (weights.sum::<f32>() / count).max(f32::MIN_POSITIVE).sqrt()
         };
         search::draft::roughen(source, rows, step_of, max)
     });
