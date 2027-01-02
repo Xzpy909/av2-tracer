@@ -48,7 +48,7 @@ impl MotionDraft {
             }
         }
         ways.sort_by(|a, b| a.0.total_cmp(&b.0));
-        ways.truncate(effort.motions);
+        keep_best(&mut ways, effort.motions, |way| way.1);
         let mut ranking = Vec::with_capacity(ways.len() + OTHER_FILTERS.len());
         for (_, bits, motion) in ways {
             ranking.push(self.look_at(tile, block, bits, motion));
@@ -110,7 +110,7 @@ impl MotionDraft {
     }
 
     /// Lists all ways that make sense, given those that were found in the draft.
-    fn list_motions(&self, tile: &Tile<Search>, block: &Block, found: &[Way]) -> Vec<Motion> {
+    pub fn list_motions(&self, tile: &Tile<Search>, block: &Block, found: &[Way]) -> Vec<Motion> {
         // The references of these ways, and those of the blocks around
         let mut wanted: Vec<[i8; 2]> = Vec::with_capacity(8);
         let mut add = |references: [i8; 2]| {
@@ -237,6 +237,16 @@ impl MotionDraft {
     }
 }
 
+/// Keeps the first ways of a list, and the one that takes the fewest bits. A comparison of samples
+/// overrates faint noise. So without that one, blocks in which nothing moves would get tiny motions.
+pub fn keep_best<T>(ways: &mut Vec<T>, count: usize, bits: impl Fn(&T) -> f32) {
+    let cheapest = (0..ways.len()).min_by(|&a, &b| bits(&ways[a]).total_cmp(&bits(&ways[b])));
+    if let Some(cheapest) = cheapest.filter(|&cheapest| cheapest >= count && count > 1) {
+        ways.swap(count - 1, cheapest);
+    }
+    ways.truncate(count);
+}
+
 /// The number of the candidate that takes the fewest bits. Later ones take about one more bit each.
 fn lowest<T>(candidates: &[T], bits: impl Fn(&T) -> f32) -> usize {
     let bits = |&index: &usize| bits(&candidates[index]) + index as f32;
@@ -272,7 +282,7 @@ fn nearest_from(vector: Vector, expected: Vector) -> Vector {
 
 /// The bits that it takes to write the motion of a block. This also corrects the vectors if one of
 /// them follows from the other.
-fn bits_of_motion(tile: &mut Tile<Search>, block: &Block, motion: &mut Motion) -> f32 {
+pub fn bits_of_motion(tile: &mut Tile<Search>, block: &Block, motion: &mut Motion) -> f32 {
     let mut block = *block;
     Modes { motion: Some(*motion), ..Default::default() }.apply(&mut block);
     tile.symbols.counter.take();
@@ -285,4 +295,23 @@ fn bits_of_motion(tile: &mut Tile<Search>, block: &Block, motion: &mut Motion) -
     );
     motion.vectors = block.motion.vectors;
     tile.symbols.counter.take()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cheapest_way_stays() {
+        let keep = |mut ways: Vec<i32>, count: usize| {
+            keep_best(&mut ways, count, |&way| (way % 10) as f32);
+            ways
+        };
+        assert_eq!(keep(vec![17, 28, 35, 49, 51, 62], 4), [17, 28, 35, 51]);
+        // It is already there, there is place for all, or only for the first one.
+        assert_eq!(keep(vec![17, 21, 35, 49], 3), [17, 21, 35]);
+        assert_eq!(keep(vec![17, 28], 4), [17, 28]);
+        assert_eq!(keep(vec![17, 21], 1), [17]);
+        assert_eq!(keep(vec![], 3), []);
+    }
 }

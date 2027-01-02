@@ -23,6 +23,7 @@ mod previews;
 mod ranking;
 mod samples;
 mod secondary;
+mod still;
 mod survey;
 mod transforms;
 mod trellis;
@@ -370,28 +371,30 @@ impl Coder for Search<'_> {
 
 /// Decides about all blocks of a superblock, for luma, chroma or both.
 fn search_tree(tile: &mut Tile<Search>, root: &Part, tree: Tree) {
-    let modes = &tile.cdfs.modes;
-    let costs =
-        (CoefficientCosts::new(&tile.cdfs.coeffs), ModeCosts::new(modes), PaletteCosts::new(modes));
     let motion_count = tile.output.motions.len();
     let search = &mut tile.symbols;
     if tree != Tree::Chroma {
         search.progress.add_superblock();
     }
-    search.costs = Some(Box::new(costs));
     search.stage = Stage::Trying;
     search.counter.adapts = false;
     let area = Area::new((root.row, root.column), root.size, tree);
     let mut before = SavedEdges::default();
     tile.save_edges(&area, &mut before);
-    match tree {
-        Tree::Chroma => chroma::draft_chroma(tile, root),
-        _ => draft::draft_luma(tile, root, tree),
+    if tree != Tree::Shared || !still::take_whole(tile, root) {
+        let modes = &tile.cdfs.modes;
+        let costs = CoefficientCosts::new(&tile.cdfs.coeffs);
+        let costs = (costs, ModeCosts::new(modes), PaletteCosts::new(modes));
+        tile.symbols.costs = Some(Box::new(costs));
+        match tree {
+            Tree::Chroma => chroma::draft_chroma(tile, root),
+            _ => draft::draft_luma(tile, root, tree),
+        }
+        let Effort { slack, chroma_slack, .. } = tile.symbols.effort;
+        let slack = if tree == Tree::Chroma { chroma_slack } else { slack };
+        let cost = search_part(tile, root, tree, slack, TOO_MUCH);
+        debug_assert!(cost < TOO_MUCH);
     }
-    let Effort { slack, chroma_slack, .. } = tile.symbols.effort;
-    let slack = if tree == Tree::Chroma { chroma_slack } else { slack };
-    let cost = search_part(tile, root, tree, slack, TOO_MUCH);
-    debug_assert!(cost < TOO_MUCH);
     tile.restore_edges(&area, &before);
     tile.output.motions.truncate(motion_count);
     let search = &mut tile.symbols;

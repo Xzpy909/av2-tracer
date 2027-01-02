@@ -39,6 +39,10 @@ pub(super) struct Effort {
     /// How much lower than expected the estimates for blocks are.
     pub margin: f32,
 
+    /// If a superblock can be taken from other frames with known vectors, and no coefficient would be
+    /// worth more bits than this, the encoder does not look for anything else.
+    pub enough: f32,
+
     /// For blocks with motion: how much more than the best way a way to split a superblock may seem
     /// to cost, so that the draft looks at its blocks closely. First this is a guess from the
     /// differences between samples with new vectors, and then with all ways to predict the blocks.
@@ -119,6 +123,8 @@ impl Effort {
             draft_types: if speed < 5 { 1 } else { 0 },
             margin: if speed < 2 { 0.13 } else { 0.09 },
 
+            enough: if speed < 9 { 9.0 } else { 16.0 },
+
             margins: match speed {
                 0 => [(1.5, 30.0); 2],
                 1 => [(0.8, 12.0); 2],
@@ -140,7 +146,7 @@ impl Effort {
             references: [6, 4, 3, 3, 2, 2, 2, 2, 2, 2][speed],
             vectors: [600, 400, 300, 200, 150, 100, 80, 60, 40, 30][speed],
             centers: [64, 32, 24, 16, 12, 8, 6, 4, 3, 2][speed],
-            motions: [6, 6, 5, 4, 4, 4, 2, 2, 2, 1][speed],
+            motions: [6, 6, 5, 4, 4, 4, 2, 2, 2, 2][speed],
             tried_motions: [4, 3, 3, 2, 2, 2, 1, 1, 1, 1][speed],
             motion_filters: speed < 6,
             motion_transforms: [3, 3, 3, 3, 3, 3, 2, 1, 0, 0][speed],

@@ -11,10 +11,12 @@ use super::motion_costs::{Kind, MotionCosts};
 use super::neighbors::{Cell, Cells, KnownVectors, Neighbors};
 use super::pairs::PairSearch;
 use super::previews::{Origin, Previews};
+use super::ranking::keep_best;
 use super::{try_block, Search, TOO_MUCH};
 use crate::block::{reference, BlockSize, InterpolationFilter, TxSize, TxType, Vector};
 use crate::encode::plan::{Modes, Motion};
 use crate::encode::transform::transform;
+use crate::encode::visibility::WEIGHT_SIZE;
 use crate::tile::{Block, Part, Tile, Tree};
 
 /// The most ways that are remembered for a block.
@@ -236,7 +238,8 @@ impl MotionDraft {
         ways.sort_by(|a, b| a.cost.total_cmp(&b.cost));
         let (list, count) = &mut self.lists[number];
         *count = ways.len().min(tile.symbols.effort.motions).min(MOST_LISTED);
-        list[..*count].copy_from_slice(&ways[..*count]);
+        keep_best(&mut ways, *count, |way| way.bits);
+        list[..*count].copy_from_slice(&ways);
         self.ways = ways;
         let Some(best) = list[..*count].first() else { return TOO_MUCH };
         let sources = sources(tile);
@@ -387,6 +390,7 @@ impl MotionDraft {
                 };
                 if let Some(way) = search.run() {
                     ways.extend(search.run_joint(&way));
+                    ways.extend(search.expected().filter(|other| other.vectors != way.vectors));
                     ways.push(way);
                 }
             }
@@ -496,31 +500,147 @@ impl MotionDraft {
         tile: &mut Tile<Search>,
         (row, column): (usize, usize),
         size: BlockSize,
-        (first, second): Origins,
+        origins: Origins,
     ) -> Estimate {
         let mut sum = Estimate::default();
         let (shift_x, shift_y) = tile.layout.shifts();
         let block_size = size;
-        let size = TxSize::new(
-            size.largest_transform().width_log2() - shift_x,
-            size.largest_transform().height_log2() - shift_y,
-        );
+        let size = transform_in_plane(size, (shift_x, shift_y));
         let place = ((4 * column) >> shift_x, (4 * row) >> shift_y);
         for plane in 1..tile.layout.planes() {
-            let sides = (size.width(), size.height());
-            tile.preview((plane, place), sides, first, &mut self.mixed[..]);
-            if let Some(second) = second {
-                tile.preview((plane, place), sides, second, &mut self.second[..]);
-                mix(&mut self.mixed[..], &self.second[..], sides);
-            }
             let parts = Parts::new(tile, plane, (row, column), block_size);
-            let samples = &self.mixed[..];
+            let samples = self.predict_color(tile, (plane, place), size, origins);
             let estimate = compare(&mut tile.symbols, plane, (place, parts), size, samples);
             sum.coded += estimate.coded.min(estimate.plain) + 1.0;
             sum.plain += estimate.plain;
         }
         sum
     }
+
+    /// Predicts the samples of a color plane for a block, in rows of 64. The place is a column and
+    /// a row there.
+    fn predict_color(
+        &mut self,
+        tile: &mut Tile<Search>,
+        place: (usize, (usize, usize)),
+        size: TxSize,
+        (first, second): Origins,
+    ) -> &[u16] {
+        let sides = (size.width(), size.height());
+        tile.preview(place, sides, first, &mut self.mixed[..]);
+        if let Some(second) = second {
+            tile.preview(place, sides, second, &mut self.second[..]);
+            mix(&mut self.mixed[..], &self.second[..], sides);
+        }
+        &self.mixed[..]
+    }
+
+    /// What the errors of a block cost with some motion and without coefficients. This stops if it
+    /// is more than `limit`. The block must have whole parts.
+    pub(super) fn cost_of_errors(
+        &mut self,
+        tile: &mut Tile<Search>,
+        block: &Block,
+        origins: Origins,
+        limit: f32,
+    ) -> f32 {
+        let place = (block.row, block.column);
+        let mut cost = 0.0;
+        for plane in 0..tile.layout.planes() {
+            let Some(parts) = Parts::new(tile, plane, place, block.size) else { return TOO_MUCH };
+            let (shift_x, shift_y) = tile.shifts(plane);
+            let size = transform_in_plane(block.size, (shift_x, shift_y));
+            let place = ((4 * block.column) >> shift_x, (4 * block.row) >> shift_y);
+            let samples = match plane {
+                0 => self.predict_luma(tile, (block.row, block.column), block.size, origins),
+                _ => self.predict_color(tile, (plane, place), size, origins),
+            };
+            let Search { source, whole, weights, scales, .. } = &mut tile.symbols;
+            subtract(&source[plane], place, samples, size, &mut whole[..]);
+            cost += parts.energy(weights.of(plane), &whole[..]) * scales[plane].usual_weight;
+            if cost >= limit {
+                break;
+            }
+        }
+        cost
+    }
+
+    /// How much the errors of a single coefficient cost at most if a block has some motion, but no
+    /// coefficients. This looks at transforms with 8x8 samples and at the largest ones. It stops if
+    /// it finds more than `limit`.
+    pub(super) fn largest_error(
+        &mut self,
+        tile: &mut Tile<Search>,
+        block: &Block,
+        origins: Origins,
+        limit: f32,
+    ) -> f32 {
+        let mut largest = 0.0f32;
+        for plane in 0..tile.layout.planes() {
+            let (shift_x, shift_y) = tile.shifts(plane);
+            let size = transform_in_plane(block.size, (shift_x, shift_y));
+            let (width, height) = (size.width(), size.height());
+            let place = ((4 * block.column) >> shift_x, (4 * block.row) >> shift_y);
+            let samples = match plane {
+                0 => self.predict_luma(tile, (block.row, block.column), block.size, origins),
+                _ => self.predict_color(tile, (plane, place), size, origins),
+            };
+            let search = &mut tile.symbols;
+            subtract(&search.source[plane], place, samples, size, &mut search.whole[..]);
+            search.shrink(size, plane);
+            let area = size.coded().width() * size.coded().height();
+            let output = &mut search.coefficients[0][..];
+            transform(size, TxType::DctDct, &search.shrunk[..], output, &mut search.buffers);
+            let weight = search.scales[plane].weight;
+            largest = largest.max(largest_square(&output[..area]) * weight);
+
+            let weights = search.weights.of(plane);
+            let usual_weight = search.scales[plane].usual_weight;
+            let mut samples = [0.0; 64];
+            for i in 0..width * height / 64 {
+                let (row, column) = (8 * (i / (width / 8)), 8 * (i % (width / 8)));
+                let place = ((place.1 + row) << shift_y, (place.0 + column) << shift_x);
+                let weight = weights[(place.0 / WEIGHT_SIZE, place.1 / WEIGHT_SIZE)];
+                if weight == 0.0 {
+                    continue;
+                }
+                let rows = search.whole[row * width + column..].chunks(width);
+                for (samples, row) in samples.chunks_exact_mut(8).zip(rows) {
+                    samples.copy_from_slice(&row[..8]);
+                }
+                transform(TxSize::new(3, 3), TxType::DctDct, &samples, output, &mut search.buffers);
+                largest = largest.max(largest_square(&output[..64]) * weight * usual_weight);
+                if largest > limit {
+                    return largest;
+                }
+            }
+        }
+        largest
+    }
+
+    /// Forgets the predictions for the last superblock.
+    pub(super) fn start_previews(&mut self) {
+        self.previews.start();
+    }
+}
+
+/// The square of the largest coefficient.
+fn largest_square(coefficients: &[f32]) -> f32 {
+    let larger = |largest: f32, &value: &f32| {
+        let square = value * value;
+        if square > largest {
+            square
+        } else {
+            largest
+        }
+    };
+    coefficients.iter().fold(0.0, larger)
+}
+
+/// The largest transform of a block in a plane.
+fn transform_in_plane(size: BlockSize, (shift_x, shift_y): (usize, usize)) -> TxSize {
+    let size = size.largest_transform();
+    TxSize::new(size.width_log2() - shift_x, size.height_log2() - shift_y)
 }
 
 /// Copies samples from rows of 64 to others.
